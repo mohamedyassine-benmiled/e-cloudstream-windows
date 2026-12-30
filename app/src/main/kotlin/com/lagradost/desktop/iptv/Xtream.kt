@@ -28,8 +28,11 @@ import java.time.format.FormatStyle
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
-/** Why an Xtream server did not let the user in, or did not answer as one */
-internal enum class XtreamProblem { BadAddress, WrongLogin, Refused, Expired, Banned, Disabled, Unreachable, NotXtream, ServerError }
+/**
+ * Why an Xtream server did not let the user in, or did not answer as one. [Timeout]: the server was reached and accepted the connection, but did
+ * not finish answering in time (a long list, a stalled panel) - different from [Unreachable], where there is no working connection at all.
+ */
+internal enum class XtreamProblem { BadAddress, WrongLogin, Refused, Expired, Banned, Disabled, Unreachable, Timeout, NotXtream, ServerError }
 
 /** A message for the person using the app. It never holds an address with the login in it, nor the exception it came from (whose text may). */
 internal class XtreamException(val problem: XtreamProblem, message: String) : IOException(message)
@@ -56,7 +59,8 @@ internal data class XtreamLogin(val server: String, val user: String, val pass: 
      * answered about the login (wrong password, expired, banned...) keeps its own message.
      */
     fun httpsOnly(cause: XtreamException): XtreamException {
-        if (schemeTyped || (cause.problem != XtreamProblem.Unreachable && cause.problem != XtreamProblem.NotXtream)) return cause
+        if (schemeTyped) return cause
+        if (cause.problem != XtreamProblem.Unreachable && cause.problem != XtreamProblem.NotXtream && cause.problem != XtreamProblem.Timeout) return cause
         return XtreamException(
             cause.problem,
             "${cause.message} Only https:// was tried, so your login is never sent unencrypted. " +
@@ -181,6 +185,13 @@ internal object Xtream {
                 } catch (_: LinkageError) {
                     // the TLS stack could not start (a missing or broken security provider): nothing was sent
                     throw unreachable(p)
+                } catch (e: java.io.InterruptedIOException) {
+                    // an interrupted request is a cancelled one (another source was picked), not a server that is slow
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    val message = e.message.orEmpty()
+                    // no connection was made at all (connect timeout): that server is unreachable, not busy with a long answer
+                    if (message.startsWith("failed to connect", true) || message.startsWith("connect timed out", true)) throw unreachable(p)
+                    throw timeout(p)
                 } catch (e: IOException) {
                     // an interrupted request is a cancelled one (another source was picked), not a server that is down
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
@@ -195,6 +206,10 @@ internal object Xtream {
 
     private fun unreachable(p: IptvPlaylist) =
         XtreamException(XtreamProblem.Unreachable, "${hostOf(p)} could not be reached. Check the server address and port; the server may also be down or blocked on this network.")
+
+    /** The server accepted the connection but did not finish its answer in time */
+    private fun timeout(p: IptvPlaylist) =
+        XtreamException(XtreamProblem.Timeout, "${hostOf(p)} took too long to answer. The connection or the list may be too large for it right now.")
 
     private fun wrongLogin() = XtreamException(XtreamProblem.WrongLogin, "The user name or password is wrong")
 

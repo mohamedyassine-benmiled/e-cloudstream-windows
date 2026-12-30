@@ -218,36 +218,44 @@ private fun PlaylistCard(p: IptvPlaylist) {
     }
 }
 
-/** Changes the server, user name or password of a login; its id and name stay, so its place on Home, bookmarks and history stay too */
+/**
+ * Changes the password of a login. Only the password: its id, name, server, user name and with them its place on Home, bookmarks, history and
+ * lists already read stay. Another server or user name has other titles, so it is a login of its own.
+ */
 private fun showEditLogin(p: IptvPlaylist) {
     Overlays.show(Overlays.Dialog(title = "Edit login", close = "Close", width = 480.dp) { dismiss -> EditLoginBody(p, dismiss) })
 }
+
+private const val EDIT_PASSWORD_ONLY =
+    "Only the password can be changed. To use another server or user name, add it as a new login; this login's name, place on Home, bookmarks and history stay as they are."
 
 @Composable
 private fun EditLoginBody(p: IptvPlaylist, dismiss: () -> Unit) {
     val c = Fluent.colors
     val scope = rememberCoroutineScope()
-    var server by remember { mutableStateOf(p.url) }
-    var user by remember { mutableStateOf(p.user.orEmpty()) }
     var pass by remember { mutableStateOf(p.pass.orEmpty()) }
     var showPass by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
+    val server = p.url
+    val user = p.user.orEmpty()
     fun submit() {
-        if (busy || server.isBlank() || user.isBlank() || pass.isEmpty()) return
+        if (busy || pass.isEmpty()) return
         busy = true
         note = null
-        val (s, u, pw) = Triple(server, user, pass)
+        val pw = pass
         scope.launch {
-            val r = withContext(Dispatchers.IO) { IptvPlaylists.signIn(s, u, pw, editing = p.id) }
+            // server and user name go as they are saved: this login cannot move to another server or account
+            val r = withContext(Dispatchers.IO) { IptvPlaylists.signIn(server, user, pw, editing = p.id) }
             busy = false
             r.onSuccess { dismiss() }.onFailure { note = reason(it) }
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        FText("The name stays the same, so its place on Home, bookmarks and history are kept.", style = Fluent.type.caption, color = c.textSecondary, maxLines = 3)
-        TextBox(server, { v -> val link = XtreamLogin.fromLink(v); if (link != null) { server = link.server; user = link.user; pass = link.pass } else server = v }, Modifier.fillMaxWidth(), placeholder = SERVER_HINT, leadingIcon = Icons.Link, enabled = !busy, onSubmit = ::submit, height = 36.dp)
-        TextBox(user, { user = it }, Modifier.fillMaxWidth(), placeholder = "User name", leadingIcon = Icons.Person, enabled = !busy, onSubmit = ::submit, height = 36.dp)
+        FText(EDIT_PASSWORD_ONLY, style = Fluent.type.caption, color = c.textSecondary, maxLines = 4)
+        // server and user name are fixed here: shown, not editable
+        TextBox(server, {}, Modifier.fillMaxWidth(), placeholder = "Server", leadingIcon = Icons.Link, enabled = false, height = 36.dp)
+        TextBox(user, {}, Modifier.fillMaxWidth(), placeholder = "User name", leadingIcon = Icons.Person, enabled = false, height = 36.dp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextBox(pass, { pass = it }, Modifier.weight(1f), placeholder = "Password", leadingIcon = Icons.Lock, enabled = !busy, onSubmit = ::submit, height = 36.dp, clearable = false, visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation())
             Button(if (showPass) "Hide" else "Show", { showPass = !showPass }, kind = ButtonKind.Subtle, icon = if (showPass) Icons.Hide else Icons.Eye, height = 36.dp, enabled = !busy)
@@ -255,7 +263,7 @@ private fun EditLoginBody(p: IptvPlaylist, dismiss: () -> Unit) {
         if (server.trim().startsWith("http://", ignoreCase = true)) FText(UNENCRYPTED, style = Fluent.type.caption, color = c.caution, maxLines = 3)
         note?.let { FText(it, style = Fluent.type.caption, color = c.critical, maxLines = 6, translate = false) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Button(if (busy) "Signing in…" else "Sign in", ::submit, Modifier.weight(1f), ButtonKind.Accent, enabled = !busy && server.isNotBlank() && user.isNotBlank() && pass.isNotEmpty())
+            Button(if (busy) "Signing in…" else "Sign in", ::submit, Modifier.weight(1f), ButtonKind.Accent, enabled = !busy && pass.isNotEmpty())
             Button("Cancel", { dismiss() }, Modifier.weight(1f), enabled = !busy)
             if (busy) Box(Modifier.size(24.dp)) { ProgressRing(size = 20.dp, strokeWidth = 2.dp) }
         }

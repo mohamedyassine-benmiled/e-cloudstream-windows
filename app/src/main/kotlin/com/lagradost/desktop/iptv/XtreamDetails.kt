@@ -92,10 +92,12 @@ internal object XtreamTitles {
         val all = root?.get("episodes")?.takeIf { it.isContainerNode } ?: return emptyList()
         val seasons = root.get("seasons")?.takeIf { it.isArray }
         val found = ArrayList<Pair<Int, JsonNode>>()
+        // an episode is an object with an id: "id" on most panels, "stream_id" on others (a flat list of episodes may only carry stream_id)
+        fun isEpisode(node: JsonNode) = node.isObject && (node.has("id") || node.has("stream_id"))
         fun group(node: JsonNode?, season: Int) {
             if (node == null) return
-            if (node.isObject && node.has("id")) found += (node.text("season")?.toIntOrNull() ?: season) to node
-            else if (node.isContainerNode) node.forEach { if (it.isObject) found += (it.text("season")?.toIntOrNull() ?: season) to it }
+            if (isEpisode(node)) found += (node.text("season")?.toIntOrNull() ?: season) to node
+            else if (node.isContainerNode) node.forEach { if (isEpisode(it)) found += (it.text("season")?.toIntOrNull() ?: season) to it }
         }
         if (all.isObject) all.fields().forEach { (key, node) -> group(node, key.trim().toIntOrNull() ?: 1) }
         else all.forEachIndexed { i, node -> group(node, if (node.isArray) seasons?.get(i)?.text("season_number")?.toIntOrNull() ?: (i + 1) else 1) }
@@ -106,7 +108,7 @@ internal object XtreamTitles {
             val numbers = list.map { e -> e.text("episode_num", "episode")?.toIntOrNull()?.takeIf { it >= 0 && taken.add(it) } }
             var next = (taken.maxOrNull() ?: 0) + 1
             list.forEachIndexed { i, e ->
-                val id = e.text("id", "stream_id") ?: return@forEachIndexed
+                val id = e.text("id", "stream_id")?.takeIf { it.isNotEmpty() } ?: return@forEachIndexed
                 val info = e.obj("info")
                 val number = numbers[i] ?: next++
                 out += XtreamEpisode(

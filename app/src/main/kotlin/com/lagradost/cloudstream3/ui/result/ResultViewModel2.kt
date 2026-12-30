@@ -2398,8 +2398,10 @@ class ResultViewModel2 : ViewModel() {
                     (it.season?.times(10_000) ?: 0) + (it.episode ?: 0)
                 }.withIndex()) {
                     val episodeIndex = episode.episode ?: (index + 1)
-                    val id =
-                        mainId + (episode.season?.times(100_000) ?: 0) + episodeIndex + 1
+                    // desktop: an IPTV episode is saved under its stable stream id, not under the number the provider shows (which moves when
+                    // episodes are added or reordered); every other provider keeps the engine's id
+                    val id = com.lagradost.desktop.iptv.IptvIds.episodeId(mainId, episode.data)
+                        ?: (mainId + (episode.season?.times(100_000) ?: 0) + episodeIndex + 1)
                     if (!existingEpisodes.contains(id)) {
                         existingEpisodes.add(id)
                         val seasonData =

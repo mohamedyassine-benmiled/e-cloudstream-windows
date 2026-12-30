@@ -3,6 +3,7 @@ package com.lagradost.desktop.iptv
 import android.util.Log
 import androidx.compose.runtime.mutableStateMapOf
 import com.lagradost.desktop.runtime.AndroidRuntime
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
@@ -47,13 +49,31 @@ internal class XtreamCatalog private constructor(private val file: File, val at:
 
     private val byName = rows.associateBy { it.name }
 
+    /** The playlist revision this list was read for; changed in place when a password edit carries the list over to the new revision */
+    @Volatile internal var rev: Long = 0L
+
+    /**
+     * Where the list that took this file's place is (the open list of the same playlist and kind). A reader that still holds this catalogue
+     * after a renewal reads on from there instead of failing on a file that is gone.
+     */
+    @Volatile internal var renewed: (() -> XtreamCatalog?)? = null
+
     /** Where a page starts, for the pages already read (a page is found by counting lines from there) */
     private val pageStarts = ConcurrentHashMap<Pair<String, Int>, Long>()
 
     fun hasNext(name: String, page: Int): Boolean = (byName[name]?.count ?: 0) > FIRST_PAGE + (page - 1) * PAGE
 
-    /** Page 1 has [FIRST_PAGE] titles, the others [PAGE]; empty after the last one */
-    fun page(name: String, page: Int): List<XtreamItem> {
+    /** After a renewal: the catalogue that took over from this one, or null when there is none (playlist removed, list empty) */
+    private fun successor(): XtreamCatalog? = renewed?.invoke()?.takeIf { it !== this }
+
+    /** Page 1 has [FIRST_PAGE] titles, the others [PAGE]; empty after the last one (or when the playlist is gone) */
+    fun page(name: String, page: Int): List<XtreamItem> = try {
+        pageInFile(name, page)
+    } catch (_: IOException) {
+        successor()?.page(name, page) ?: emptyList()
+    }
+
+    private fun pageInFile(name: String, page: Int): List<XtreamItem> {
         val row = byName[name] ?: return emptyList()
         RandomAccessFile(file, "r").use { f ->
             if (page <= 1) return lines(f, row.head, row.headEnd, FIRST_PAGE).first.mapNotNull(::parse)
@@ -74,7 +94,13 @@ internal class XtreamCatalog private constructor(private val file: File, val at:
     }
 
     /** The titles with every word of [query] in their name; those that start with it come first */
-    fun search(query: String, limit: Int): List<XtreamItem> {
+    fun search(query: String, limit: Int): List<XtreamItem> = try {
+        searchInFile(query, limit)
+    } catch (_: IOException) {
+        successor()?.search(query, limit) ?: emptyList()
+    }
+
+    private fun searchInFile(query: String, limit: Int): List<XtreamItem> {
         val words = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (words.isEmpty()) return emptyList()
         val first = ArrayList<XtreamItem>()
@@ -91,7 +117,13 @@ internal class XtreamCatalog private constructor(private val file: File, val at:
         return (first + others).distinctBy { it.id }.take(limit)
     }
 
-    fun find(id: String): XtreamItem? {
+    fun find(id: String): XtreamItem? = try {
+        findInFile(id)
+    } catch (_: IOException) {
+        successor()?.find(id)
+    }
+
+    private fun findInFile(id: String): XtreamItem? {
         var found: XtreamItem? = null
         val start = "$id\t"
         scan { line ->
@@ -296,16 +328,27 @@ internal object XtreamLists {
     private const val FRESH_MS = 24 * 3_600_000L
     private const val RETRY_MS = 10 * 60_000L
 
+    /** How long one whole-list request may take before the slower category-by-category read is tried (seconds; tests shorten it) */
+    internal var wholeListSeconds: Long = 300
+    /** How long one category request of that fallback may take */
+    internal var categorySeconds: Long = 60
+
     /** Titles read so far of the lists being read now, by "playlist/kind" (Settings shows it) */
     val progress = mutableStateMapOf<String, Int>()
 
     // not the scope of who asks: leaving Home while a long list is read must not throw away what is already here
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** The list open for a playlist and kind, for the playlist's current revision only */
     private val open = ConcurrentHashMap<String, XtreamCatalog>()
+    /** Reads going on, by "playlist/kind@revision": a read started before an edit or removal never lands after it */
     private val running = HashMap<String, Deferred<XtreamCatalog>>()
     private val failedAt = ConcurrentHashMap<String, Long>()
     /** One long list at a time per login */
     private val oneByOne = ConcurrentHashMap<String, Mutex>()
+    /** Old list files that could not be deleted yet (something still has them open); tried again later */
+    private val pendingDeletes = ConcurrentHashMap.newKeySet<File>()
+    /** Serialises publishing, dropping and carrying a list over to a new revision against each other */
+    private val lock = Any()
 
     internal var root: () -> File = { File(AndroidRuntime.cacheDir(), "iptv") }
 
@@ -315,41 +358,61 @@ internal object XtreamLists {
         folder(id).listFiles { f -> f.name.startsWith("${kind.name}-") && f.name.endsWith(".list") }.orEmpty()
             .sortedByDescending { it.nameWithoutExtension.substringAfterLast('-').toLongOrNull() ?: 0L }
 
-    /** The list if it is already open: no disk, no network */
-    fun peek(id: String, kind: XtreamKind): XtreamCatalog? = open[key(id, kind)]
+    /** The list if it is already open for the playlist as it is now: no disk, no network */
+    fun peek(id: String, kind: XtreamKind): XtreamCatalog? = open[key(id, kind)]?.takeIf { it.rev == IptvPlaylists.revision(id) }
 
-    /** The list that was read before, however old; null when there is none */
+    /** The list that was read before, however old; null when there is none for the playlist as it is now */
     suspend fun stored(p: IptvPlaylist, kind: XtreamKind): XtreamCatalog? = peek(p.id, kind) ?: withContext(Dispatchers.IO) {
-        written(p.id, kind).firstNotNullOfOrNull { XtreamCatalog.open(it) }?.also { open.putIfAbsent(key(p.id, kind), it) }
+        val rev = IptvPlaylists.revision(p.id)
+        if (rev == 0L) return@withContext null
+        val k = key(p.id, kind)
+        val found = written(p.id, kind).firstNotNullOfOrNull { XtreamCatalog.open(it) } ?: return@withContext null
+        found.rev = rev
+        found.renewed = { open[k] }
+        if (IptvPlaylists.revision(p.id) != rev) return@withContext found
+        open.putIfAbsent(k, found) ?: found
     }
 
     /** The list: the stored one at once (an old one is renewed behind it), else read from the server */
     suspend fun of(p: IptvPlaylist, kind: XtreamKind): XtreamCatalog {
+        retryDeletes()
         val have = stored(p, kind) ?: return refresh(p, kind).await()
         val now = System.currentTimeMillis()
         if (now - have.at > FRESH_MS && now - (failedAt[key(p.id, kind)] ?: 0L) > RETRY_MS) refresh(p, kind)
         return have
     }
 
-    /** Reads the list from the server; who asks while it is being read gets the same one */
+    /**
+     * Reads the list from the server for the playlist as it is now. Who asks while the same revision is being read gets the same job; a refresh
+     * while an older list is open starts a new read at once (the old list stays until the new one is published).
+     */
     fun refresh(p: IptvPlaylist, kind: XtreamKind): Deferred<XtreamCatalog> = synchronized(running) {
-        val key = key(p.id, kind)
-        running[key]?.takeIf { it.isActive } ?: scope.async {
+        val k = key(p.id, kind)
+        val rev = IptvPlaylists.revision(p.id)
+        val run = "$k@$rev"
+        running[run]?.takeIf { it.isActive } ?: scope.async {
             try {
-                oneByOne.getOrPut(p.id) { Mutex() }.withLock { read(p, kind) }
+                oneByOne.getOrPut(p.id) { Mutex() }.withLock { read(p, kind, rev) }
             } catch (t: Throwable) {
-                failedAt[key] = System.currentTimeMillis()
+                if (t is CancellationException) throw t
+                // a read of an old revision is not a failure of the playlist as it is now
+                if (IptvPlaylists.isCurrent(p.id, rev)) failedAt[k] = System.currentTimeMillis()
                 Log.w(TAG, "${kind.name.lowercase()} of ${p.name} not read: ${(t as? XtreamException)?.message ?: t.javaClass.simpleName}")
                 throw t
             } finally {
-                progress.remove(key)
+                // (a read of an old revision must not wipe the progress of the one that took its place)
+                if (IptvPlaylists.isCurrent(p.id, rev)) progress.remove(k)
+                synchronized(running) { running.remove(run) }
             }
-        }.also { running[key] = it }
+        }.also { running[run] = it }
     }
 
-    private suspend fun read(p: IptvPlaylist, kind: XtreamKind): XtreamCatalog {
-        val key = key(p.id, kind)
-        progress[key] = 0
+    private suspend fun read(p: IptvPlaylist, kind: XtreamKind, rev: Long): XtreamCatalog {
+        val k = key(p.id, kind)
+        val stillWanted = { IptvPlaylists.isCurrent(p.id, rev) }
+        currentCoroutineContext().ensureActive()
+        if (!stillWanted()) throw CancellationException("The playlist changed")
+        progress[k] = 0
         // without the names of the categories the titles are still worth showing
         val categories = try { Xtream.categories(p, kind.categories) } catch (e: XtreamException) {
             if (e.problem != XtreamProblem.ServerError && e.problem != XtreamProblem.NotXtream) throw e
@@ -358,51 +421,103 @@ internal object XtreamLists {
         val fields = setOf(kind.idField, "name", "title", kind.pictureField, "category_id", "container_extension", "rating", "year", "releaseDate", "release_date", "added", "last_modified")
         val at = System.currentTimeMillis()
         val target = File(folder(p.id), "${kind.name}-$at.list")
-        suspend fun file(produce: suspend ((Map<String, String>) -> Unit) -> Unit) = XtreamCatalog.write(target, kind, categories, at, { progress[key] = it }, produce)
+        suspend fun file(produce: suspend ((Map<String, String>) -> Unit) -> Unit) = XtreamCatalog.write(target, kind, categories, at, { progress[k] = it }, produce)
         val list = try {
-            file { row -> Xtream.call(p, mapOf("action" to kind.list), seconds = 300) { Xtream.readRows(it, fields, row) } }
+            file { row -> Xtream.call(p, mapOf("action" to kind.list), seconds = wholeListSeconds) { Xtream.readRows(it, fields, row) } }
         } catch (e: XtreamException) {
-            // some servers give up on the whole list (too long for them) but answer category by category
-            if (categories.isEmpty() || (e.problem != XtreamProblem.ServerError && e.problem != XtreamProblem.NotXtream)) throw e
-            file { row -> byCategory(p, kind, categories, fields, e, row) }
+            // a server that refuses, stalls on or breaks over the whole list often still answers category by category; a wrong or refused login or
+            // a server that cannot be reached at all is not asked again for every category
+            if (categories.isEmpty() || !canFallBack(e.problem)) throw e
+            currentCoroutineContext().ensureActive()
+            if (!stillWanted()) throw CancellationException("The playlist changed")
+            // every category has to answer: if one fails the whole read fails and the list read before stays
+            file { row -> byCategory(p, kind, categories, fields, row) }
         }
-        // the login was removed or points to another server since (see forget)
-        if (!currentCoroutineContext().isActive) { target.delete(); currentCoroutineContext().ensureActive() }
-        if (list.total == 0) target.delete()
-        else {
-            open[key] = list
-            // another thread may still read the old file (Windows keeps it then): it goes with the next list
-            written(p.id, kind).filter { it != target }.forEach { it.delete() }
+        // the playlist was removed, or edited and started over, while the list was being read: nothing of this may land
+        var published = false
+        synchronized(lock) {
+            if (stillWanted()) {
+                if (list.total == 0) {
+                    // the server answered and the list is empty: the titles read before go, and the source with them
+                    open.remove(k)
+                    written(p.id, kind).forEach { retire(it) }
+                } else {
+                    list.rev = rev
+                    list.renewed = { open[k] }
+                    open[k] = list
+                    // old files: a reader still on one moves on to this list (see renewed); a file Windows keeps open is tried again later
+                    written(p.id, kind).filter { it != target }.forEach { retire(it) }
+                }
+                published = true
+            }
         }
-        failedAt.remove(key)
-        Log.i(TAG, "${kind.name.lowercase()} of ${p.name}: ${list.total} titles in ${list.rows.size} rows")
-        // a list that came back empty is the server saying this login has none: its source goes
-        IptvPlaylists.offers(p.id, kind, list.total > 0)
+        if (!published) {
+            target.delete()
+            // (the playlist was removed meanwhile: do not leave an empty folder behind)
+            target.parentFile?.delete()
+            throw CancellationException("The playlist changed")
+        }
+        // older files that were still held open (Windows) get another try now that this read is done
+        retryDeletes()
+        failedAt.remove(k)
+        if (list.total == 0) {
+            Log.i(TAG, "${kind.name.lowercase()} of ${p.name}: none")
+            IptvPlaylists.offers(p.id, kind, false, rev)
+        } else {
+            Log.i(TAG, "${kind.name.lowercase()} of ${p.name}: ${list.total} titles in ${list.rows.size} rows")
+            IptvPlaylists.offers(p.id, kind, true, rev)
+        }
         return list
     }
 
-    private suspend fun byCategory(
-        p: IptvPlaylist, kind: XtreamKind, categories: List<Pair<String, String>>, fields: Set<String>, whole: XtreamException, row: (Map<String, String>) -> Unit,
-    ) {
-        var answered = false
-        categories.forEachIndexed { i, (id, _) ->
-            try {
-                Xtream.call(p, mapOf("action" to kind.list, "category_id" to id), seconds = 120) { input -> Xtream.readRows(input, fields) { r -> row(r + ("category_id" to id)) } }
-                answered = true
-            } catch (_: XtreamException) {
-                // the first categories all fail: the server is down, not only slow with long lists
-                if (!answered && i >= 2) throw whole
+    private fun canFallBack(problem: XtreamProblem) =
+        problem == XtreamProblem.ServerError || problem == XtreamProblem.NotXtream || problem == XtreamProblem.Timeout
+
+    /** Every category has to answer; an empty category is an answer too. A failure here fails the whole fallback. */
+    private suspend fun byCategory(p: IptvPlaylist, kind: XtreamKind, categories: List<Pair<String, String>>, fields: Set<String>, row: (Map<String, String>) -> Unit) {
+        for ((id, _) in categories) {
+            currentCoroutineContext().ensureActive()
+            Xtream.call(p, mapOf("action" to kind.list, "category_id" to id), seconds = categorySeconds) { input ->
+                Xtream.readRows(input, fields) { r -> row(r + ("category_id" to id)) }
             }
         }
-        if (!answered) throw whole
+    }
+
+    /** Deletes an old list file now, or keeps it to try again when nothing has it open any more */
+    private fun retire(file: File) {
+        if (file.exists() && !file.delete()) pendingDeletes += file
+    }
+
+    private fun retryDeletes() {
+        if (pendingDeletes.isEmpty()) return
+        pendingDeletes.removeIf { !it.exists() || it.delete() }
+    }
+
+    /**
+     * A password edit keeps the identity of a login, so the lists read for its previous revision stay valid: readers on the old ones go on with
+     * the new revision, reads started for the old revision are stopped and never land, and the next refresh starts from the new revision.
+     */
+    internal fun onPlaylistEdited(id: String, oldRev: Long, newRev: Long) {
+        val jobs = ArrayList<Deferred<XtreamCatalog>>()
+        synchronized(running) { XtreamKind.entries.forEach { kind -> running.remove("${key(id, kind)}@$oldRev")?.let(jobs::add) } }
+        jobs.forEach { it.cancel() }
+        synchronized(lock) {
+            XtreamKind.entries.forEach { kind -> open[key(id, kind)]?.takeIf { it.rev == oldRev }?.rev = newRev }
+        }
     }
 
     fun forget(id: String) {
-        XtreamKind.entries.forEach { k ->
-            open.remove(key(id, k))
-            failedAt.remove(key(id, k))
-            synchronized(running) { running.remove(key(id, k)) }?.cancel()
+        progress.keys.removeIf { it.startsWith("$id/") }
+        val jobs = ArrayList<Deferred<XtreamCatalog>>()
+        synchronized(running) { running.keys.filter { it.startsWith("$id/") }.forEach { running.remove(it)?.let(jobs::add) } }
+        jobs.forEach { it.cancel() }
+        synchronized(lock) {
+            XtreamKind.entries.forEach { kind ->
+                open.remove(key(id, kind))
+                failedAt.remove(key(id, kind))
+            }
+            runCatching { folder(id).deleteRecursively() }
         }
-        runCatching { folder(id).deleteRecursively() }
+        retryDeletes()
     }
 }
