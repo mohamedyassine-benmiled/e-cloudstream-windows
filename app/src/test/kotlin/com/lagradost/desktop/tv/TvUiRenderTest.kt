@@ -16,27 +16,36 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.newLiveSearchResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.desktop.DesktopBootstrap
+import com.lagradost.desktop.iptv.IptvPlaylist
+import com.lagradost.desktop.iptv.IptvPlaylists
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.tmdb.TmdbInfo
 import com.lagradost.desktop.tv.TvEpisodes
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentTheme
+import com.lagradost.desktop.ui.fluent.InputMode
 import com.lagradost.desktop.ui.tv.LocalTvArtwork
 import com.lagradost.desktop.ui.tv.LocalTvPageActive
+import com.lagradost.desktop.ui.tv.TV_ROW_CAST
+import com.lagradost.desktop.ui.tv.TV_ROW_EPISODES
+import com.lagradost.desktop.ui.tv.TV_ROW_SIMILAR
+import com.lagradost.desktop.ui.tv.TvCastModel
 import com.lagradost.desktop.ui.tv.TvDetailAction
 import com.lagradost.desktop.ui.tv.TvDetailsContent
 import com.lagradost.desktop.ui.tv.TvDetailsModel
-import com.lagradost.desktop.ui.tv.TvCastModel
+import com.lagradost.desktop.ui.tv.TvDubModel
 import com.lagradost.desktop.ui.tv.TvEpisodeModel
 import com.lagradost.desktop.ui.tv.TvHomeEntry
 import com.lagradost.desktop.ui.tv.TvHomeHero
 import com.lagradost.desktop.ui.tv.TvHomeRows
+import com.lagradost.desktop.ui.tv.TvIptvSettings
 import com.lagradost.desktop.ui.tv.TvNav
 import com.lagradost.desktop.ui.tv.TvNavBar
 import com.lagradost.desktop.ui.tv.TvOverlayHost
@@ -44,14 +53,13 @@ import com.lagradost.desktop.ui.tv.TvOverlays
 import com.lagradost.desktop.ui.tv.TvSearchContent
 import com.lagradost.desktop.ui.tv.TvSettingItem
 import com.lagradost.desktop.ui.tv.TvSettingsContent
-import com.lagradost.desktop.ui.tv.tvCardKey
 import com.lagradost.desktop.ui.tv.gridLines
+import com.lagradost.desktop.ui.tv.tvCardKey
 import com.lagradost.desktop.ui.tv.verticalLines
 import com.lagradost.desktop.ui.screens.player.TvPlayerPreview
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect
-
 import org.jetbrains.skia.Surface
 import org.junit.Test
 import java.io.File
@@ -61,7 +69,9 @@ import kotlin.test.assertTrue
 
 /**
  * Draws the TV pages off screen at 1366 x 768 and 1920 x 1080 with made-up titles and made-up artwork (no network, no window), into
- * app/build/tv-ui. The pictures are there to look at the layout, the focus and the contrast of TV mode.
+ * app/build/tv-ui. The pictures are there to look at the layout, the focus and the contrast of TV mode. Every picture is drawn after a
+ * series of frames, so focus changes, effects (the hosted IPTV panel asks for the address box) and short animations have settled.
+ * Names carry a -v3 suffix: the earlier renders are not overwritten.
  */
 class TvUiRenderTest {
     private val outDir = File("build/tv-ui")
@@ -129,7 +139,14 @@ class TvUiRenderTest {
             }
         }
         try {
-            val image = scene.render(0L)
+            // frames of 20 ms, up to ~600 ms: focus requests (the hosted IPTV panel asks for its address box after two frames),
+            // LaunchedEffects and the 110 ms focus animations all settle before the picture is taken
+            var nanos = 0L
+            var image = scene.render(nanos)
+            repeat(30) {
+                nanos += 20_000_000L
+                image = scene.render(nanos)
+            }
             val data = image.encodeToData(EncodedImageFormat.PNG) ?: error("PNG could not be encoded")
             outDir.mkdirs()
             File(outDir, "${name}_${width}x${height}.png").writeBytes(data.bytes)
@@ -155,8 +172,10 @@ class TvUiRenderTest {
     private val continueTitles = listOf("Harbor Lights", "The Quiet Orbit", "Paper Lanterns", "North of Winter")
     private val trending = listOf("The Lantern Keepers", "Salt and Thunder", "Glasshouse", "The Long Meridian", "Copper Sky", "Field Notes", "A Small Eternity")
     private val fresh = listOf("Midnight Compass", "The Cartographer", "Tides of Marrow", "Silver Line", "Echo Garden")
+    private val saved = listOf("The Lantern Keepers", "Harbor Lights", "Glasshouse", "North of Winter", "Salt and Thunder", "Copper Sky")
 
     private fun homeEntries(): List<TvHomeEntry> = listOf(
+        TvHomeEntry.Row("mylist", "My list", saved.mapIndexed { i, n -> movie(n, 400 + i) }, landscape = false, seeAll = {}),
         TvHomeEntry.Row("continue", "Continue watching", continueTitles.mapIndexed { i, n -> movie(n, 100 + i, if (i % 2 == 0) TvType.TvSeries else TvType.Movie) }, landscape = true, seeAll = {}),
         TvHomeEntry.Row("row:Trending now", "Trending now", trending.mapIndexed { i, n -> movie(n, i) }, landscape = false, seeAll = {}),
         TvHomeEntry.Row("row:New releases", "New releases", fresh.mapIndexed { i, n -> movie(n, 50 + i) }, landscape = false, seeAll = {}),
@@ -176,26 +195,27 @@ class TvUiRenderTest {
     fun drawsTheTvPagesAtBothSizes() {
         ensureRuntime()
         TvMode.setForTest(true)
+        val syntheticIptv = IptvPlaylist(id = "tv-preview-playlist", name = "Harbour IPTV", url = "https://iptv.example.test/harbour.m3u", enabled = true)
         try {
-            // 1. Home, the focus on the third card of "Trending now"
+            // 1. Home, the focus on the first card of My list (the saved titles, now loaded with all watch types by default)
             val entries = homeEntries()
             val homeCursor = TvCursor()
             homeCursor.sync(entries.map { e -> TvLine(e.key, (e as TvHomeEntry.Row).cards.indices.map { tvCardKey(it, e.cards[it]) }) })
-            homeCursor.focus("row:Trending now", tvCardKey(2, trending[2].let { movie(it, 2) }))
+            homeCursor.focus("mylist", tvCardKey(0, (entries[0] as TvHomeEntry.Row).cards[0]))
             TvNav.sync(listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile"))
             TvNav.reset()
             TvNav.sync(listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile"))
-            both("home") {
+            both("home-v3") {
                 CompositionLocalProvider(LocalTvPageActive provides true) {
                     Column(Modifier.fillMaxSize()) {
                         TvNavBar(previewSource = "DemoFlix", previewProfile = "Alex")
-                        TvHomeHero((entries[1] as TvHomeEntry.Row).cards[2], "CloudStream", null, previewInfo = lanternInfo)
+                        TvHomeHero((entries[0] as TvHomeEntry.Row).cards[0], "CloudStream", null, previewInfo = lanternInfo)
                         TvHomeRows(homeCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
                     }
                 }
             }
 
-            // 2. Title page of a series of 1000 episodes: range 5 of 10 shown, the focus on episode 412 (current, in progress)
+            // 2. Title page of a series of 1000 episodes: dub chips, season 4 of 10, range 5 of 10 shown, the focus on episode 403 in view
             val total = 1000
             val rangeIndex = 4
             val rangeStart = TvEpisodes.startOf(rangeIndex)
@@ -203,59 +223,64 @@ class TvUiRenderTest {
                 val num = i + 1
                 val watched = num < 412
                 val progress = if (num == 412) 0.36f else if (watched) 1f else 0f
-                TvEpisodeModel("e$num", "E$num", listOf("The Glass Harbor", "A Thousand Promises", "Salt on the Stairs", "The Keeper's Ledger", "Low Tide")[i % 5] + if (num > 412) " (Part ${(i % 3) + 1})" else "", "gen:still:ep$num", progress, watched, num == 412)
+                TvEpisodeModel(
+                    "e$num", "E$num", listOf("The Glass Harbor", "A Thousand Promises", "Salt on the Stairs", "The Keeper's Ledger", "Low Tide")[i % 5] + if (num > 412) " (Part ${(i % 3) + 1})" else "",
+                    "gen:still:ep$num", progress, watched, num == 412,
+                )
             }
             val detailModel = TvDetailsModel(
                 title = "The Lantern Keepers", logo = null, backdrop = "gen:backdrop:The Lantern Keepers",
                 facts = listOf("2024", "Series", "★ 8.4", "TV-14", "52 min"),
                 plot = "On a harbour of glass and fog, a family of lighthouse tenders keeps a thousand promises lit, one episode at a time. As the old lamp flickers, the youngest keeper finds a ledger that names every ship the harbour ever lost.",
                 actions = listOf(TvDetailAction("play", "Resume S4 · E12", "▶", primary = true), TvDetailAction("trailer", "Trailer", "◉"), TvDetailAction("library", "In library", "✓", active = true), TvDetailAction("watched", "Mark watched", "◯")),
+                dubs = listOf(TvDubModel("d0", "Subbed", DubStatus.Subbed), TvDubModel("d1", "Dubbed", DubStatus.Dubbed)), selectedDubIndex = 0,
                 seasons = (1..10).map { "S$it" to it }, selectedSeasonIndex = 3,
                 ranges = TvEpisodes.chips(total)!!, selectedRangeIndex = rangeIndex, jumpLabel = "Jump to E412", nextEpisodeKey = "e412",
                 episodes = episodes,
-                cast = listOf(TvCastModel("c0", "Mara Ellison", "Keeper Ada", "gen:person:Mara"), TvCastModel("c1", "Tomas Vey", "Keeper Orin", "gen:person:Tomas"), TvCastModel("c2", "Ines Marlow", "The Surveyor", "gen:person:Ines"), TvCastModel("c3", "Devon Hale", "Old Pebble", "gen:person:Devon"), TvCastModel("c4", "Rhea Sol", "Captain Quill", "gen:person:Rhea")),
+                cast = listOf(TvCastModel("cast:0", "Mara Ellison", "Keeper Ada", "gen:person:Mara"), TvCastModel("cast:1", "Tomas Vey", "Keeper Orin", "gen:person:Tomas"), TvCastModel("cast:2", "Ines Marlow", "The Surveyor", "gen:person:Ines"), TvCastModel("cast:3", "Devon Hale", "Old Pebble", "gen:person:Devon"), TvCastModel("cast:4", "Rhea Sol", "Captain Quill", "gen:person:Rhea")),
                 similar = trending.drop(1).mapIndexed { i, n -> movie(n, 200 + i) },
                 episodesNote = "100 shown · 11 watched · 89 unwatched",
             )
             val detailsCursor = TvCursor()
             val detailRows = listOf(
                 TvLine("fixed:actions", detailModel.actions.map { it.id }),
+                TvLine("fixed:dubs", detailModel.dubs.map { it.id }),
                 TvLine("fixed:seasons", detailModel.seasons.indices.map { "s$it" }),
                 TvLine("fixed:ranges", detailModel.ranges.indices.map { "r$it" } + "jump"),
-                TvLine("scroll:0", episodes.map { it.key }, first = "e412"),
-                TvLine("scroll:1", detailModel.cast.map { it.key }),
-                TvLine("scroll:2", detailModel.similar.indices.map { "m|${detailModel.similar[it].url}|${detailModel.similar[it].apiName}" }),
+                TvLine(TV_ROW_EPISODES, episodes.map { it.key }, first = "e412"),
+                TvLine(TV_ROW_CAST, detailModel.cast.map { it.key }),
+                TvLine(TV_ROW_SIMILAR, detailModel.similar.indices.map { "m$it" }),
             )
             detailsCursor.sync(detailRows)
-            // the screenshot is one frame (no scroll animation): focus an episode that is in view, so the ring is seen
-            detailsCursor.focus("scroll:0", "e403")
-            both("details-1000-episodes") {
-                TvDetailsContent(detailModel, detailsCursor, active = true, onAction = {}, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+            // focus an episode that is in view, so the ring is seen
+            detailsCursor.focus(TV_ROW_EPISODES, "e403")
+            both("details-1000-episodes-v3") {
+                TvDetailsContent(detailModel, detailsCursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
             }
 
-            // 3. Player controls over a made-up frame; and the source menu open
-            both("player-controls") {
+            // 3. Player controls over a made-up frame: the bar and the Skip prompt, and the source menu open on the playing line
+            both("player-controls-v3") {
                 TvPlayerPreview(
                     controlsVisible = true, title = "The Lantern Keepers", subtitle = "S4 · E12 “The Glass Harbor” · Northwind HD · 1080p",
-                    playing = true, hasSkip = true, hasNext = true, focusBar = "playpause", positionMs = 2_535_000L, durationMs = 3_510_000L,
+                    playing = true, hasSkip = true, hasNext = true, focusBar = "skip", positionMs = 2_535_000L, durationMs = 3_510_000L,
                 )
             }
-            both("player-controls-source-menu") {
+            both("player-controls-source-menu-v3") {
                 TvPlayerPreview(
                     controlsVisible = true, title = "The Lantern Keepers", subtitle = "S4 · E12 “The Glass Harbor” · Northwind HD · 1080p",
                     playing = true, hasSkip = true, hasNext = true, focusBar = null,
-                    menuTitle = "Quality and source", menuItems = listOf("Northwind HD · 1080p" to "Playing", "Mirror Stream · 720p" to "Last used", "Archive Copy · 480p" to null), selectedMenu = 0, focusMenu = 1,
+                    menuTitle = "Quality and source", menuItems = listOf("Northwind HD · 1080p" to "Playing", "Mirror Stream · 720p" to "Last used", "Archive Copy · 480p" to null), selectedMenu = 0, focusMenu = 0,
                     positionMs = 2_535_000L, durationMs = 3_510_000L,
                 )
             }
 
-            // 4. Search and the on-screen keyboard (over the results of an earlier search)
+            // 4. Search and the on-screen keyboard (over the results of an earlier search); the keyboard is on its symbols page with the URL punctuation
             val results = (trending + fresh + continueTitles).mapIndexed { i, n -> movie(n, 300 + i, if (i % 3 == 0) TvType.TvSeries else TvType.Movie) }
             val searchCursor = TvCursor()
             searchCursor.sync(listOf(TvLine("field", listOf("query"))) + gridLines("results", results.indices.map { "r|${results[it].url}|${results[it].apiName}|${results[it].name}" }, 5))
             searchCursor.focus("field", "query")
             TvOverlays.keyboard(title = "Search", initial = "lantern k", hint = "Titles, genres, people…", doneLabel = "Search", onDone = {}, onCancel = {})
-            both("search-keyboard") {
+            both("search-keyboard-v3") {
                 CompositionLocalProvider(LocalTvPageActive provides true) {
                     Box(Modifier.fillMaxSize()) {
                         TvSearchContent(query = "lantern k", submitted = "lantern", results = results, loading = false, failed = null, cursor = searchCursor, active = true, onCard = {})
@@ -265,26 +290,43 @@ class TvUiRenderTest {
             }
             TvOverlays.reset()
 
-            // 5. Settings, the focus on the accent colour
+            // 5. Settings, the focus on the accent colour (with the TV mode's own entries: spoiler titles, IPTV and playlists)
             val settingsCursor = TvCursor()
             val settings = listOf(
                 TvSettingItem("tv", "TV mode", "On, Off, or Automatic inside a TV desktop (Plasma Bigscreen)", "On", header = "General"),
                 TvSettingItem("accent", "Accent colour", "The one colour of buttons, bars and the chosen item", "Blue (Cinema)", swatch = Color(0xFF00A4DC)),
                 TvSettingItem("performance", "Performance", "Light is used in TV mode unless another mode is chosen", "Automatic"),
                 TvSettingItem("autoplay", "Autoplay next episode", "Starts the next episode when one ends", "On", header = "Playback"),
-                TvSettingItem("spoilers", "Hide spoilers in episode lists", "Titles and pictures of episodes ahead are covered", "On"),
+                TvSettingItem("spoilers", "Hide spoilers in episode lists", "Stills of episodes ahead are covered and their descriptions hidden", "On"),
+                TvSettingItem("spoilerTitles", "Hide titles of unreached episodes", "An episode ahead shows only its number instead of its name", "Off"),
                 TvSettingItem("smooth", "Smooth motion", "Stops 24 and 25 fps video from juddering", "On"),
-                TvSettingItem("source", "Home source", "The extension whose rows fill Home", "Choose source", header = "Sources and profiles"),
-                TvSettingItem("extensions", "Extensions and repositories", "Add repositories, delete extensions", "Open"),
-                TvSettingItem("profiles", "Profiles", "Who is watching: choose, add or edit", "Profile"),
+                TvSettingItem("source", "Home source", "The extension whose rows fill Home", "DemoFlix", header = "Sources and profiles"),
+                TvSettingItem("iptv", "IPTV and playlists", "M3U addresses and Xtream logins: add, remove, switch off", "Open"),
+                TvSettingItem("extensions", "Extensions and repositories", "Add repositories, install extensions, extension settings", "Open"),
+                TvSettingItem("profiles", "Profiles", "Who is watching: choose, add or edit", "Alex"),
                 TvSettingItem("about", "About CloudStream", "Version", "1.6.1", header = "About"),
             )
             settingsCursor.sync(verticalLines("set", settings.map { it.id }))
             settingsCursor.focus("set:1", "accent")
-            both("settings") {
+            both("settings-v3") {
                 TvSettingsContent(settings, settingsCursor, active = true, onPick = {})
             }
+
+            // 6. Settings > IPTV and playlists: the hosted playlist cards of the desktop page, the address box under the real Compose focus
+            IptvPlaylists.load()
+            IptvPlaylists.playlists.removeAll { it.id == syntheticIptv.id }
+            IptvPlaylists.playlists.add(syntheticIptv)
+            try {
+                both("iptv-settings-v3") {
+                    CompositionLocalProvider(LocalTvPageActive provides true) {
+                        Box(Modifier.fillMaxSize()) { TvIptvSettings(onBack = {}) }
+                    }
+                }
+            } finally {
+                IptvPlaylists.playlists.removeAll { it.id == syntheticIptv.id }
+            }
         } finally {
+            InputMode.keyboard = false
             TvOverlays.reset()
             TvNav.reset()
             TvMode.setForTest(false)
