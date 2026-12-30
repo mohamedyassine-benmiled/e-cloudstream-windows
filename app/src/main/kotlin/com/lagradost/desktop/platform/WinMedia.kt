@@ -33,8 +33,12 @@ object WinMedia {
     }
     @Volatile private var awakeActive = false
 
-    /** Keeps the screen on and the PC awake */
+    /** Keeps the screen on and the PC awake (on Linux through systemd-inhibit: [LinuxKeepAwake]) */
     fun keepAwake(on: Boolean) {
+        if (!com.lagradost.desktop.DesktopPlatform.isWindows) {
+            LinuxKeepAwake.set(on)
+            return
+        }
         if (!on && !awakeActive) return
         awakeActive = on
         val flags = if (on) ES_CONTINUOUS or ES_SYSTEM_REQUIRED or ES_DISPLAY_REQUIRED else ES_CONTINUOUS

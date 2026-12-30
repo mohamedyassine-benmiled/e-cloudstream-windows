@@ -36,7 +36,40 @@ object TvInput {
     )
 
     private val layers = ArrayList<Layer>()
-    private var reader = TvPressReader()
+    private var clock: () -> Long = System::currentTimeMillis
+    private var reader = TvPressReader(clock)
+    private var paused = false
+
+    /**
+     * Which layer's long OK counts: the first one from the top that has a long-OK action, down to the first modal layer (a keyboard, a menu,
+     * the player): those keep the keys and their own rule decides. A non-modal shell layer above the page does not hide the page's long OK.
+     */
+    internal fun longOkFor(order: List<Layer>): Boolean {
+        for (layer in order) {
+            if (layer.longOk()) return true
+            if (layer.modal) return false
+        }
+        return false
+    }
+
+    /**
+     * Something of the app took the keys (a dialog, the PIN lock): a key held while it opened must not count as held when the keys come
+     * back, and the first press after it opened starts a new streak.
+     */
+    fun pause() {
+        if (!paused) {
+            paused = true
+            reader = TvPressReader(clock)
+        }
+    }
+
+    /** The keys of TV mode are back (the dialog closed): the reader starts fresh */
+    fun resume() {
+        if (paused) {
+            paused = false
+            reader = TvPressReader(clock)
+        }
+    }
 
     fun add(layer: Layer): () -> Unit {
         layers.add(layer)
@@ -65,7 +98,13 @@ object TvInput {
             if (layer.modal) break
         }
         if (key == null) return false
-        val press = reader.read(key, down, order.first().longOk()) ?: return true
+        val press = reader.read(key, down, longOkFor(order))
+        if (press == null) {
+            // a key going up, or a repeat of a held OK that is taken once: on the way down the layer had its say, a modal layer keeps the
+            // whole press (keyboard, menu, player), while a page that does not take keys must let the release of OK reach the focused control
+            // of the app (a button or switch is pressed when Enter is let go)
+            return if (down) true else order.first().modal
+        }
         for (layer in order) {
             if (layer.onKey(press)) return true
             if (layer.modal) return true
@@ -75,7 +114,9 @@ object TvInput {
 
     internal fun resetForTest(now: () -> Long = System::currentTimeMillis) {
         layers.clear()
+        clock = now
         reader = TvPressReader(now)
+        paused = false
     }
 }
 

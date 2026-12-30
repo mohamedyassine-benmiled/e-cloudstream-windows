@@ -31,6 +31,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -105,10 +106,11 @@ internal fun TvCard(
     landscape: Boolean,
     onClick: () -> Unit,
     subtitle: String? = null,
+    modifier: Modifier = Modifier,
 ) {
     val c = Fluent.colors
-    val thumb = if (landscape) card.posterUrl?.let { if (card.type?.isMovieType() == true || true) it else it } else card.posterUrl
-    Column(Modifier.width(width).padding(vertical = 3.dp)) {
+    val thumb = card.posterUrl
+    Column(modifier.width(width).padding(vertical = 3.dp)) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
                 .tvFocus(focused, TvCardShape, if (landscape) 1.05f else 1.07f)
@@ -166,7 +168,7 @@ internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackTe
         Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.55f to Color(0x66101010), 1f to Color.Transparent)))
         Column(Modifier.align(Alignment.BottomStart).padding(start = TvGutter, end = TvGutter, bottom = 8.dp).fillMaxWidth(0.72f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             val title = info?.title ?: card?.name ?: fallbackTitle
-            TvText(title, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f)
+            TvText(title, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f, modifier = Modifier.testTag("tv-home-hero-title"))
             val facts = buildList {
                 val year = info?.date?.take(4)?.takeIf { it.length == 4 } ?: Regex("""\((19|20)\d\d\)""").find(card?.name.orEmpty())?.value?.trim('(', ')')
                 year?.let { add(it) }
@@ -200,14 +202,24 @@ internal fun TvHomeRows(
     onCard: (TvHomeEntry.Row, Int, SearchResponse) -> Unit,
 ) {
     val c = Fluent.colors
-    val listState = rememberLazyListState()
-    // the focused row comes to the top of the rows area and stays there (its own place in it is remembered by the cursor)
+    // Restored or initial focus: the list starts on the focused row, so the first frame already has it at the top of the rows area (title,
+    // cards, labels and the focus ring inside the area). Later moves scroll smoothly; a refreshed list jumps at once, so the focused item is
+    // never left half below the edge.
+    val initialIndex = remember { entries.indexOfFirst { it.key == cursor.row }.coerceAtLeast(0) }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
+    var placed by remember { mutableStateOf(false) }
+    var lastEntries by remember { mutableStateOf(entries) }
     LaunchedEffect(cursor.row, entries) {
-        val row = cursor.row ?: return@LaunchedEffect
-        val at = entries.indexOfFirst { it.key == row }
-        if (at >= 0) listState.animateScrollToItem(at)
+        val at = entries.indexOfFirst { it.key == cursor.row }
+        if (at < 0) return@LaunchedEffect
+        val entriesChanged = entries !== lastEntries
+        lastEntries = entries
+        val instant = !placed || entriesChanged
+        placed = true
+        if (listState.firstVisibleItemIndex == at && listState.firstVisibleItemScrollOffset == 0) return@LaunchedEffect
+        if (instant) listState.scrollToItem(at) else listState.animateScrollToItem(at)
     }
-    LazyColumn(state = listState, modifier = modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 24.dp)) {
+    LazyColumn(state = listState, modifier = modifier.fillMaxSize().testTag("tv-home-rows"), contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 4.dp, bottom = 24.dp)) {
         itemsIndexed(entries, key = { _, e -> e.key }) { _, entry ->
             when (entry) {
                 is TvHomeEntry.Row -> {
@@ -224,6 +236,7 @@ internal fun TvHomeRows(
                                 card, focused, width, entry.landscape,
                                 onClick = { onCard(entry, index, card) },
                                 subtitle = if (entry.key == "continue") resumeSubtitle(card) else null,
+                                modifier = Modifier.testTag("tv-card-${entry.key}-${card.name}"),
                             )
                         }
                     }
@@ -269,7 +282,7 @@ internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
             val cached = HomeLayout.cachedMixed(apiName)
             value = cached
             if (cached.isEmpty()) {
-                val got = runCatching { HomeLayout.loadMixed(apiName) }.getOrDefault(emptyList())
+                val got = tvCatching { HomeLayout.loadMixed(apiName) }.getOrDefault(emptyList())
                 ensureActive()
                 value = got
             }
@@ -335,15 +348,27 @@ internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
     }
 }
 
-@Composable
-internal fun cursorLines(entries: List<TvHomeEntry>): List<TvLine> = remember(entries) {
+/** The card of [row] the cursor names ([TvCursor.item] is a card key, not an index), null when it is not a card of that row */
+internal fun tvHomeCardAt(row: TvHomeEntry.Row, item: String?): Int? {
+    if (item == null) return null
+    return row.cards.indices.firstOrNull { tvCardKey(it, row.cards[it]) == item }
+}
+
+/** The card under the cursor: its row and the card of it, null on a message row or an empty page */
+internal fun tvHomeFocused(entries: List<TvHomeEntry>, cursor: TvCursor): Pair<TvHomeEntry.Row, Int>? {
+    val row = entries.firstOrNull { it.key == cursor.row } as? TvHomeEntry.Row ?: return null
+    val at = tvHomeCardAt(row, cursor.item) ?: return null
+    return row to at
+}
+
+/** The cursor lines of Home: the cards of every row (messages have their one action), in the order of the rows */
+internal fun cursorLines(entries: List<TvHomeEntry>): List<TvLine> =
     entries.map { e ->
         when (e) {
             is TvHomeEntry.Row -> TvLine(e.key, e.cards.indices.map { tvCardKey(it, e.cards[it]) })
             is TvHomeEntry.Message -> TvLine(e.key, if (e.action != null) listOf("action") else emptyList())
         }
     }
-}
 
 /** TV mode's Home */
 @Composable
@@ -352,7 +377,8 @@ internal fun TvHome() {
     val cursor = rememberEntryState("tv.cursor") { TvCursor() }
     LaunchedEffect(Unit) {
         vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = false)
-        vm.reloadStored()
+        // saved titles (the My list row): all watch types when nothing was chosen yet, so the row is there on a fresh install too
+        tvLoadSaved(vm)
     }
     androidx.compose.runtime.DisposableEffect(Route.Home) {
         val unregister = Navigator.registerRetryHandler(Route.Home) {
@@ -366,15 +392,12 @@ internal fun TvHome() {
     SideEffect { cursor.sync(lines) }
     val active = LocalTvPageActive.current
     val focusedCard by remember(cursor, entries) {
-        derivedStateOf {
-            val row = entries.firstOrNull { it.key == cursor.row }
-            if (row is TvHomeEntry.Row) cursor.item?.toIntOrNull()?.let { row.cards.getOrNull(it) } else null
-        }
+        derivedStateOf { tvHomeFocused(entries, cursor)?.let { (row, at) -> row.cards[at] } }
     }
     val focusedRow = entries.firstOrNull { it.key == cursor.row }
     val reload: () -> Unit = { HomeLayout.clearMixedCache(); vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) }
-    fun activateCard(row: TvHomeEntry.Row, card: SearchResponse) {
-        openCard(card)
+    fun activateCard(row: TvHomeEntry.Row, index: Int) {
+        row.cards.getOrNull(index)?.let { openCard(it) }
     }
     fun menuFor(row: TvHomeEntry.Row, index: Int, card: SearchResponse) {
         val r = card as? DataStoreHelper.ResumeWatchingResult
@@ -398,16 +421,14 @@ internal fun TvHome() {
                 else false
             }
             TvKey.Ok -> {
-                val row = focusedRow
-                if (row is TvHomeEntry.Row) {
-                    val at = cursor.item?.toIntOrNull()
-                    if (at != null) row.cards.getOrNull(at)?.let { activateCard(row, it) }
-                } else if (row is TvHomeEntry.Message) row.action?.invoke()
+                val card = tvHomeFocused(entries, cursor)
+                if (card != null) activateCard(card.first, card.second)
+                else if (focusedRow is TvHomeEntry.Message) focusedRow.action?.invoke()
                 true
             }
             TvKey.Menu -> {
-                val row = focusedRow
-                if (row is TvHomeEntry.Row) cursor.item?.toIntOrNull()?.let { row.cards.getOrNull(it)?.let { c -> menuFor(row, it, c) } }
+                val card = tvHomeFocused(entries, cursor)
+                if (card != null) menuFor(card.first, card.second, card.first.cards[card.second])
                 true
             }
             else -> false
@@ -419,6 +440,6 @@ internal fun TvHome() {
             fallbackTitle = "CloudStream",
             fallbackText = if (focusedRow is TvHomeEntry.Message) focusedRow.text else "Pick something to watch",
         )
-        TvHomeRows(cursor, entries, active, Modifier.weight(1f)) { row, index, card -> activateCard(row, card) }
+        TvHomeRows(cursor, entries, active, Modifier.weight(1f)) { row, index, _ -> activateCard(row, index) }
     }
 }

@@ -1,5 +1,18 @@
 package com.lagradost.desktop.ui.shell
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import com.lagradost.desktop.tv.TvCursor
+import com.lagradost.desktop.tv.TvLine
+import com.lagradost.desktop.ui.tv.TvText
+import com.lagradost.desktop.ui.tv.tvFocus
+
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
@@ -89,13 +102,50 @@ object PinLock {
                 secondary = if (other != null) "Other profile" else null,
                 onSecondary = { if (!answered) { answered = true; other?.invoke() } },
                 onClose = { answer(null) },
-            ) { dismiss -> PinPad(expected) { pin -> dismiss(); answer(pin) } }
+            ) { dismiss ->
+                PinPad(
+                    expected,
+                    onDone = { pin -> dismiss(); answer(pin) },
+                    onCancel = { dismiss(); answer(null) },
+                    otherLabel = if (other != null) "Other profile" else null,
+                    onOther = if (other != null) ({ dismiss(); if (!answered) { answered = true; other.invoke() } }) else null,
+                )
+            }
         )
     }
 }
 
+/** The rows of the PIN pad of TV mode: 1-9, then Delete, 0 and Cancel (and Other profile when there is one) */
+internal fun tvPinPadLines(other: Boolean): List<TvLine> = buildList {
+    add(TvLine("pin:1", listOf("1", "2", "3"), group = "pad"))
+    add(TvLine("pin:2", listOf("4", "5", "6"), group = "pad"))
+    add(TvLine("pin:3", listOf("7", "8", "9"), group = "pad"))
+    add(TvLine("pin:actions", listOf("delete", "0", "cancel")))
+    if (other) add(TvLine("pin:extra", listOf("other")))
+}
+
+internal fun tvPinKeyLabel(id: String, otherLabel: String?): String = when (id) {
+    "delete" -> "Delete"
+    "cancel" -> "Cancel"
+    "other" -> otherLabel ?: "Other profile"
+    else -> id
+}
+
+private fun tvPinMove(key: Key): com.lagradost.desktop.tv.TvMove? = when (key) {
+    Key.DirectionUp -> com.lagradost.desktop.tv.TvMove.Up
+    Key.DirectionDown -> com.lagradost.desktop.tv.TvMove.Down
+    Key.DirectionLeft -> com.lagradost.desktop.tv.TvMove.Left
+    Key.DirectionRight -> com.lagradost.desktop.tv.TvMove.Right
+    else -> null
+}
+
+/**
+ * The 4 digit PIN box. Typed on a keyboard (digits or the number pad, Backspace to correct), and in TV mode also on a digit pad the arrows of
+ * a remote move on: 1-9, Delete, 0, Cancel and (when another profile can be opened) Other profile. The pad takes the keys itself, so the
+ * arrows never wander off to the buttons of the dialog.
+ */
 @Composable
-private fun PinPad(expected: String?, onDone: (String) -> Unit) {
+internal fun PinPad(expected: String?, onDone: (String) -> Unit, onCancel: () -> Unit = {}, otherLabel: String? = null, onOther: (() -> Unit)? = null) {
     val c = Fluent.colors
     var typed by remember { mutableStateOf("") }
     // a new PIN: the first entry waits here until the second one matches it
@@ -106,6 +156,19 @@ private fun PinPad(expected: String?, onDone: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    val tvMode = com.lagradost.desktop.tv.TvMode.active
+    val cursor = remember { TvCursor() }
+    val padLines = remember(otherLabel) { tvPinPadLines(otherLabel != null) }
+    var placed by remember { mutableStateOf(false) }
+    SideEffect {
+        if (tvMode) {
+            cursor.sync(padLines)
+            if (!placed) {
+                placed = true
+                cursor.focus("pin:1", "1")
+            }
+        }
+    }
 
     fun fail(text: String) {
         message = text; typed = ""; wrong++
@@ -129,14 +192,34 @@ private fun PinPad(expected: String?, onDone: (String) -> Unit) {
 
     fun back() { typed = typed.dropLast(1) }
 
+    fun pressKey(id: String) {
+        when (id) {
+            "delete" -> back()
+            "cancel" -> onCancel()
+            "other" -> onOther?.invoke()
+            else -> if (id.length == 1) press(id[0])
+        }
+    }
+
     Column(
-        Modifier.fillMaxWidth().focusRequester(focus).focusable().onPreviewKeyEvent { e ->
+        Modifier.fillMaxWidth().testTag("tv-pin-pad").focusRequester(focus).focusable().onPreviewKeyEvent { e ->
             if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
             val digit = digitOf(e.key)
-            when {
-                digit != null -> { press(digit); true }
-                e.key == Key.Backspace -> { back(); true }
-                else -> false
+            if (!tvMode) {
+                when {
+                    digit != null -> { press(digit); true }
+                    e.key == Key.Backspace -> { back(); true }
+                    else -> false
+                }
+            } else {
+                val move = tvPinMove(e.key)
+                when {
+                    move != null -> { cursor.move(move); true }
+                    e.key == Key.Enter || e.key == Key.NumPadEnter || e.key == Key.DirectionCenter -> { cursor.item?.let(::pressKey); true }
+                    e.key == Key.Backspace -> { back(); true }
+                    digit != null -> { press(digit); true }
+                    else -> false
+                }
             }
         },
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -148,11 +231,33 @@ private fun PinPad(expected: String?, onDone: (String) -> Unit) {
                 Box(Modifier.size(14.dp).background(if (i < typed.length) c.text else c.control, CircleShape))
             }
         }
-        // typed on the keyboard (digits or the number pad, Backspace to correct): no on-screen pad (the owner's wish)
-        FText("Type the PIN on your keyboard", style = Fluent.type.caption, color = c.textTertiary)
+        if (tvMode) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                for (line in padLines) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (id in line.items) {
+                            val focused by remember(cursor, line.key, id) { androidx.compose.runtime.derivedStateOf { cursor.isAt(line.key, id) } }
+                            val wide = id == "delete" || id == "cancel" || id == "other"
+                            Box(
+                                Modifier.width(if (wide) 88.dp else 62.dp).height(44.dp)
+                                    .tvFocus(focused, RoundedCornerShape(8.dp), 1.06f).clip(RoundedCornerShape(8.dp))
+                                    .background(if (focused) c.button else Color(0xFF262626))
+                                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(line.key, id); pressKey(id) }
+                                    .testTag("tv-pin-$id"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TvText(tvPinKeyLabel(id, otherLabel), size = if (wide) 12f else 17f, weight = if (focused) FontWeight.Bold else FontWeight.Medium, color = if (focused) c.onButton else Color.White, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // typed on the keyboard (digits or the number pad, Backspace to correct): no on-screen pad on a desktop
+            FText("Type the PIN on your keyboard", style = Fluent.type.caption, color = c.textTertiary)
+        }
     }
 }
-
 private fun digitOf(key: Key): Char? = when (key) {
     Key.Zero, Key.NumPad0 -> '0'
     Key.One, Key.NumPad1 -> '1'

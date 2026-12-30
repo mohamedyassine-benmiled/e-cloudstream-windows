@@ -30,6 +30,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
@@ -71,10 +73,37 @@ internal fun tvDialogOpen(): Boolean = hasPlayerModalDialog()
 fun tvKey(e: KeyEvent): Boolean? {
     if (!TvMode.active) return null
     if (Navigator.current.route is Route.Setup) return null
+    // TV mode is driven by keys: while one of the app's own controls has the focus (in a dialog, or the hosted playlist panel) its focus ring
+    // shows whatever the pointer did before
+    if (e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown) {
+        when (e.key) {
+            androidx.compose.ui.input.key.Key.DirectionUp, androidx.compose.ui.input.key.Key.DirectionDown,
+            androidx.compose.ui.input.key.Key.DirectionLeft, androidx.compose.ui.input.key.Key.DirectionRight,
+            androidx.compose.ui.input.key.Key.Enter, androidx.compose.ui.input.key.Key.NumPadEnter,
+            -> com.lagradost.desktop.ui.fluent.InputMode.keyboard = true
+            else -> {}
+        }
+    }
     // our own menus, questions and keyboard lie over everything, dialogs included (the keyboard opened from a dialog's text box)
     if (TvOverlays.isOpen) return TvInput.handle(e)
-    // a dialog of the app has the keys: Compose's focus moves inside it, Esc closes it
-    if (tvDialogOpen()) return null
+    // a dialog of the app has the keys: Compose's focus moves inside it, Back closes it (NativeApp maps the TV Back keys to Escape there).
+    // The reader starts fresh when the keys come back, so a key held while the dialog opened is not taken for held now
+    if (tvDialogOpen()) {
+        TvInput.pause()
+        return null
+    }
+    // a locked profile: the lock cover and its PIN pad have the keys (real Compose focus), nothing of the page beneath them
+    if (com.lagradost.desktop.ui.shell.PinLock.covered) {
+        TvInput.pause()
+        return null
+    }
+    // a real text field of the app (a hosted text box, a login form of an extension) takes Backspace itself: only Back (Esc or the Back key)
+    // is the way out of it
+    if (e.key == androidx.compose.ui.input.key.Key.Backspace && com.lagradost.desktop.ui.fluent.InputMode.textInputFocused) {
+        TvInput.resume()
+        return null
+    }
+    TvInput.resume()
     if (Navigator.current.route is Route.Player) return TvInput.handle(e, from = TvInput.PLAYER)
     return TvInput.handle(e)
 }
@@ -99,12 +128,18 @@ fun TvShell() {
     val dialogsOpen = rememberDialogsOpen()
     val overlayOpen = TvOverlays.current != null
     val navFocused = TvNav.focused
-    // the IPTV playlists decide whether Live TV has a place in the navigation; their sources (live, films, series) are made available to the
-    // source picker, Home and Search as soon as TV mode starts
-    LaunchedEffect(Unit) { runCatching { IptvPlaylists.load() } }
-    LaunchedEffect(Unit) { runCatching { IptvPlaylists.syncProviders() } }
+    // the IPTV playlists decide whether Live TV has a place in the navigation (only a login that offers live TV counts); their sources
+    // (live, films, series) are made available to the source picker, Home and Search as soon as TV mode starts
+    LaunchedEffect(Unit) { tvCatching { IptvPlaylists.load() } }
+    LaunchedEffect(Unit) { tvCatching { IptvPlaylists.syncProviders() } }
     val liveTv = runCatching { IptvPlaylists.playlists.any { it.enabled && it.live != false } }.getOrDefault(false)
-    TvNav.sync(if (liveTv) listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile") else listOf("home", "search", "library", "downloads", "settings", "source", "profile"))
+    // after composition, never during it: TvNav.sync writes the cursor's snapshot state, and writing a state read in the same composition
+    // (TvCursor.sync reads its lines while it replaces them) makes Compose recompose the shell again and again
+    val navItems = remember(liveTv) {
+        if (liveTv) listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile")
+        else listOf("home", "search", "library", "downloads", "settings", "source", "profile")
+    }
+    androidx.compose.runtime.SideEffect { TvNav.sync(navItems) }
     LaunchedEffect(route) {
         if (route is Route.Player || route is Route.Setup) TvNav.leave()
     }
@@ -125,7 +160,9 @@ fun TvShell() {
                 }
             }
         }
-        // the app's dialogs (profile picker, extension questions) and its toasts
+        // the app's dialogs: extension settings and login forms (Android dialogs drawn by the runtime), engine questions, Fluent dialogs, toasts
+        com.lagradost.desktop.ui.FluentRequestDialogs()
+        com.lagradost.desktop.ui.LegacyOverlays()
         DialogLayer()
         ToastLayer()
         // our own menus, questions and the on-screen keyboard lie over everything, a dialog's text box included

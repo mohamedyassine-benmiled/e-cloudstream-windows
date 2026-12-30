@@ -240,6 +240,27 @@ internal fun EditTextNode(view: EditText, modifier: Modifier) {
         view.onEditorAction(if (imeOption == 0 || imeOption == EditorInfo.IME_ACTION_UNSPECIFIED) EditorInfo.IME_ACTION_DONE else imeOption)
     }
 
+    // TV mode: OK opens the on-screen keyboard of TV mode for this field (a password field hides what is typed), the arrows leave the field
+    val tvFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    fun tvFieldKey(e: androidx.compose.ui.input.key.KeyEvent): Boolean {
+        val tv = TvTextInput.keyHandler ?: return false
+        if (e.type != KeyEventType.KeyDown) return false
+        val dir = when (e.key) {
+            Key.DirectionUp -> androidx.compose.ui.focus.FocusDirection.Up
+            Key.DirectionDown -> androidx.compose.ui.focus.FocusDirection.Down
+            Key.DirectionLeft -> androidx.compose.ui.focus.FocusDirection.Left
+            Key.DirectionRight -> androidx.compose.ui.focus.FocusDirection.Right
+            else -> null
+        }
+        if (dir != null) { runCatching { tvFocusManager.moveFocus(dir) }; return true }
+        if (e.key == Key.Enter || e.key == Key.NumPadEnter) {
+            runCatching { tvFocusManager.clearFocus() }
+            tv(e, view.textState().toString(), password, { next -> view.onUserTextChanged(next) }, { runCatching { focusRequester.requestFocus() } })
+            return true
+        }
+        return false
+    }
+
     val style = TextLayoutSupport.styleOf(view)
     val hint = view.getHint()
     val hintColor = Color(view.getHintTextColors().colorFor(view, ThemeBridge.textColorSecondary))
@@ -267,8 +288,12 @@ internal fun EditTextNode(view: EditText, modifier: Modifier) {
             },
             modifier = Modifier
                 .focusRequester(focusRequester)
-                .onFocusChanged { view.dispatchFocusChanged(it.isFocused) }
+                .onFocusChanged {
+                    view.dispatchFocusChanged(it.isFocused)
+                    TvTextInput.onFieldFocus?.invoke(view, it.isFocused)
+                }
                 .onPreviewKeyEvent { e ->
+                    if (tvFieldKey(e)) return@onPreviewKeyEvent true
                     if (e.type == KeyEventType.KeyDown && singleLine && (e.key == Key.Enter || e.key == Key.NumPadEnter)) {
                         editorAction()
                         true

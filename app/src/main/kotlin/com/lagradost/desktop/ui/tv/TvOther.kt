@@ -1,6 +1,8 @@
 package com.lagradost.desktop.ui.tv
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -73,6 +75,7 @@ import com.lagradost.desktop.ui.screens.home.openCard
 import com.lagradost.desktop.ui.screens.home.playCard
 import com.lagradost.desktop.ui.screens.home.resumeSubtitle
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import java.io.File
 
 /** A heading of a page: its title and a line about it */
@@ -168,24 +171,37 @@ private fun TvCardGridPage(
     onOpen: (SearchResponse) -> Unit,
     onMenu: ((SearchResponse) -> Unit)? = null,
     loadMore: (suspend () -> Boolean)? = null,
+    /** a line of its own above the cards (the watch type chips of Library): its keys, what OK on one does and how it is drawn */
+    topLine: TvLine? = null,
+    onTop: ((String) -> Unit)? = null,
+    top: (@Composable () -> Unit)? = null,
 ) {
     val columns = tvColumns()
-    val ids = remember(cards) { cards.indices.map { "${cards[it].url}|${cards[it].apiName}|${cards[it].name}" } }
-    val lines = remember(ids) { gridLines("cards", ids, columns) }
+    // repeated titles (the same address twice in a row, an account with two editions of one title) get numbered keys: a lazy grid
+    // crashes on two items with one key
+    val ids = remember(cards) { tvUniqueIds(cards.indices.map { "${cards[it].url}|${cards[it].apiName}|${cards[it].name}" }) }
+    val lines = remember(ids, topLine, columns) { listOfNotNull(topLine) + gridLines("cards", ids, columns) }
     SideEffect { cursor.sync(lines) }
     val focusIndex by remember(cursor, ids) { derivedStateOf { if (cursor.row?.startsWith("cards:") == true) ids.indexOf(cursor.item ?: "") else -1 } }
+    // the next page is asked for in the page's own scope: moving the cursor cancels the effect, not the load that was already on its way
+    val pageScope = androidx.compose.runtime.rememberCoroutineScope()
     LaunchedEffect(focusIndex, cards.size) {
-        if (loadMore != null && focusIndex >= cards.size - columns * 2) loadMore()
+        if (loadMore != null && focusIndex >= cards.size - columns * 2) pageScope.launch { loadMore() }
     }
+    val onTopRow = topLine != null && cursor.row == topLine.key
     TvCursorKeys(cursor, active, longOk = onMenu != null, onOk = {
-        cursor.item?.let { id -> ids.indexOf(id).takeIf { it >= 0 }?.let { cards.getOrNull(it)?.let(onOpen) } }
-    }, onMenu = onMenu?.let { menu -> { cursor.item?.let { id -> ids.indexOf(id).takeIf { it >= 0 }?.let { cards.getOrNull(it)?.let(menu) } } } })
+        if (onTopRow) cursor.item?.let { onTop?.invoke(it) }
+        else cursor.item?.let { id -> ids.indexOf(id).takeIf { it >= 0 }?.let { cards.getOrNull(it)?.let(onOpen) } }
+    }, onMenu = onMenu?.let { menu -> {
+        if (!onTopRow) cursor.item?.let { id -> ids.indexOf(id).takeIf { it >= 0 }?.let { cards.getOrNull(it)?.let(menu) } }
+    } })
     Column(Modifier.fillMaxSize()) {
         TvPageHeading(title, subtitle)
+        top?.invoke()
         if (cards.isEmpty()) {
-            TvNotice(emptyTitle, emptyText)
+            if (top == null) TvNotice(emptyTitle, emptyText) else TvNotice(emptyTitle, emptyText, Modifier.padding(top = 12.dp))
         } else {
-            TvGrid(cursor, "cards", ids, columns, active) { index, _, focused ->
+            TvGrid(cursor, "cards", ids, columns, active, contentPadding = PaddingValues(start = TvGutter, end = TvGutter, top = if (top != null) 2.dp else 0.dp, bottom = 20.dp)) { index, _, focused ->
                 cards.getOrNull(index)?.let { card -> TvPosterGridCard(card, focused, if (title == "Continue watching") resumeSubtitle(card) else null) }
             }
         }
@@ -238,16 +254,19 @@ internal fun TvSection(route: Route.Section) {
     var items by rememberEntryState("section:items") { mutableStateOf(route.items) }
     var hasMore by rememberEntryState("section:hasMore") { mutableStateOf(route.more != null) }
     var loading by remember { mutableStateOf(false) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val loadMore: suspend () -> Boolean = {
         val more = route.more
         if (more != null && hasMore && !loading) {
             loading = true
-            val got = runCatching { more() }.getOrNull()
-            val (next, another) = tvSectionMerge(items, got)
-            if (next !== items) items = next
-            hasMore = another
-            loading = false
+            try {
+                // a cancelled load is not a failure: only a real error stops asking for more
+                val got = try { more() } catch (e: kotlinx.coroutines.CancellationException) { loading = false; throw e } catch (_: Throwable) { null }
+                val (next, another) = tvSectionMerge(items, got)
+                if (next !== items) items = next
+                hasMore = another
+            } finally {
+                loading = false
+            }
             true
         } else false
     }
@@ -258,18 +277,59 @@ internal fun TvSection(route: Route.Section) {
     )
 }
 
-/** TV mode's Library: the titles saved on the account */
+/** TV mode's Library: the titles saved on the account, with a chip per watch type that has any (OK switches the type on or off) */
 @Composable
 internal fun TvLibrary() {
     val vm = appVm<HomeViewModel>()
     val cursor = rememberEntryState("tv.cursor") { TvCursor() }
-    LaunchedEffect(Unit) { vm.reloadStored() }
+    LaunchedEffect(Unit) { tvLoadSaved(vm) }
     val bookmarks by vm.bookmarks.observeAsState()
+    val statusTypes by vm.availableWatchStatusTypes.observeAsState()
     val cards = bookmarks?.second.orEmpty()
+    val active = LocalTvPageActive.current
+    val selected = statusTypes?.first.orEmpty()
+    val allTypes = statusTypes?.second.orEmpty()
+    val chips = remember(allTypes, selected) {
+        tvWatchTypeChips(allTypes, selected) { type -> runCatching { DesktopBootstrap.activity.getString(type.stringRes) }.getOrNull()?.takeIf { it.isNotBlank() } ?: type.name }
+    }
+    val chipIds = remember(chips) { chips.map { it.id } }
+    val chipLine = remember(chipIds) { if (chips.isEmpty()) null else TvLine("types", chipIds) }
     TvCardGridPage(
-        title = "Library", subtitle = if (cards.isEmpty()) null else "${cards.size} titles", cards = cards, cursor = cursor, active = LocalTvPageActive.current,
+        title = "Library", subtitle = buildString {
+            if (cards.isEmpty()) return@buildString
+            append("${cards.size} ${if (cards.size == 1) "title" else "titles"}")
+            if (chips.size > 1) append(" · ${chips.count { it.selected }} of ${chips.size} types")
+        }.takeIf { it.isNotBlank() },
+        cards = cards, cursor = cursor, active = active,
         emptyTitle = "Your library is empty", emptyText = "Open a title and choose Library to keep it here.",
         onOpen = { openCard(it) }, onMenu = { cardMenu(null, it) },
+        topLine = chipLine,
+        onTop = { id ->
+            val chip = chips.firstOrNull { it.id == id }
+            if (chip != null) vm.loadStoredData(tvToggleWatchType(selected, chip.type))
+        },
+        top = chipLine?.let {
+            {
+                TvChipRow(cursor, "types", chipIds, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 7.dp) { index, _, focused ->
+                    val chip = chips.getOrNull(index) ?: return@TvChipRow
+                    Box(
+                        Modifier.height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.07f).clip(RoundedCornerShape(15.dp))
+                            .background(if (focused) Fluent.colors.accent else if (chip.selected) Color(0xFF3A3A3A) else Color(0xFF1F1F1F))
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                                cursor.focus("types", chip.id); vm.loadStoredData(tvToggleWatchType(selected, chip.type))
+                            }
+                            .padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TvText(
+                            if (chip.selected) "✓ ${chip.label}" else chip.label, size = 12.5f, maxLines = 1, softWrap = false,
+                            weight = if (focused || chip.selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (focused || chip.selected) Color.White else Color(0xCCFFFFFF),
+                        )
+                    }
+                }
+            }
+        },
     )
 }
 
@@ -283,7 +343,7 @@ private class TvChannel(val card: SearchResponse, val group: String)
 @Composable
 internal fun TvLiveTv() {
     val cursor = rememberEntryState("tv.cursor") { TvCursor() }
-    LaunchedEffect(Unit) { runCatching { IptvPlaylists.load() } }
+    LaunchedEffect(Unit) { tvCatching { IptvPlaylists.load() } }
     // only a login that offers live TV: a films/series-only login has no live source and nothing to tune here
     val playlists = IptvPlaylists.playlists.filter { it.enabled && it.live != false }
     var loading by remember { mutableStateOf(true) }
@@ -295,11 +355,11 @@ internal fun TvLiveTv() {
         val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val out = ArrayList<TvChannel>()
             for (p in playlists) {
-                val list = runCatching { Channels.of(p) }.getOrDefault(emptyList())
+                val list = tvCatching { Channels.of(p) }.getOrDefault(emptyList())
                 // the live source of the playlist: its own name, so a channel always opens in the live lane of its own login
                 val api = com.lagradost.desktop.iptv.IptvApi(p.id, p.name)
                 for (c in list) {
-                    val card = runCatching { with(api) { newLiveSearchResponse(c.name, c.url, TvType.Live, false) { posterUrl = c.logo } } }.getOrNull() ?: continue
+                    val card = tvCatching { with(api) { newLiveSearchResponse(c.name, c.url, TvType.Live, false) { posterUrl = c.logo } } }.getOrNull() ?: continue
                     out += TvChannel(card, c.group)
                 }
             }
@@ -331,15 +391,15 @@ internal fun TvLiveTv() {
     }
     // the group chips are the first line, the channels a grid under them
     val columns = tvColumns(148.dp, 14.dp)
-    val lines = remember(groups, shown, columns, group) {
-        val ids = shown.indices.map { "${shown[it].card.url}|${shown[it].card.name}" }
+    // two channels of a playlist may share address and name: numbered keys, a lazy grid needs unique ones
+    val channelIds = remember(shown) { tvUniqueIds(shown.indices.map { "${shown[it].card.url}|${shown[it].card.name}" }) }
+    val lines = remember(groups, channelIds, columns, group) {
         listOfNotNull(
             if (groups.size > 1) TvLine("groups", listOf("all") + groups) else null,
-            *gridLines("channels", ids, columns).toTypedArray(),
+            *gridLines("channels", channelIds, columns).toTypedArray(),
         )
     }
     SideEffect { cursor.sync(lines) }
-    val channelIds = remember(shown) { shown.indices.map { "${shown[it].card.url}|${shown[it].card.name}" } }
     TvCursorKeys(cursor, active, longOk = false, onOk = {
         when {
             cursor.row == "groups" -> {
@@ -490,97 +550,3 @@ private fun fileSize(bytes: Long): String = when {
 
 // ---------------------------------------------------------------------------------------------
 // Extensions and repositories
-// ---------------------------------------------------------------------------------------------
-
-/** TV mode's Extensions (inside Settings): repositories (add one by typing its address, remove) and the installed extensions (delete) */
-@Composable
-internal fun TvExtensions() {
-    val ctx = DesktopBootstrap.activity
-    val ext = appVm<ExtensionsViewModel>()
-    val cursor = rememberEntryState("tv.cursor") { TvCursor() }
-    var tick by remember { mutableStateOf(0) }
-    var plugins by remember { mutableStateOf<List<PluginData>>(emptyList()) }
-    var repos by remember { mutableStateOf<List<RepositoryData>>(emptyList()) }
-    LaunchedEffect(tick) {
-        runCatching { ext.loadRepositories(); ext.loadStats() }
-        repos = runCatching { RepositoryManager.getRepositories().toList() }.getOrDefault(emptyList())
-        plugins = runCatching { PluginManager.getPluginsOnline().toList() }.getOrDefault(emptyList())
-    }
-    data class Entry(val id: String, val title: String, val hint: String?, val icon: String, val kind: String, val data: Any?)
-    val entries = remember(repos, plugins) {
-        val out = ArrayList<Entry>()
-        out += Entry("add", "Add repository", "Type the address of a repository", "＋", "add", null)
-        out += Entry("refresh", "Refresh", "Read repositories and installed extensions again", "↻", "refresh", null)
-        for (r in repos) out += Entry("repo:${r.url}", r.name.ifBlank { r.url }, r.url, "▤", "repo", r)
-        for (p in plugins) out += Entry("plugin:${p.filePath}", p.internalName.ifBlank { File(p.filePath).nameWithoutExtension }, "Version ${p.version} · ${if (p.isOnline) "online" else "local"}", "▣", "plugin", p)
-        out
-    }
-    val ids = remember(entries) { entries.indices.map { it.toString() } }
-    val lines = remember(ids) { verticalLines("ext", ids) }
-    SideEffect { cursor.sync(lines) }
-    val active = LocalTvPageActive.current
-    val state = rememberLazyListState()
-    val keep = rememberListRowKeeper(state, "ext", 1)
-    LaunchedEffect(cursor.row) { if (cursor.row != null) keep(cursor) }
-    fun current(): Entry? = entries.getOrNull(cursor.item?.toIntOrNull() ?: -1)
-    fun removeRepo(r: RepositoryData) {
-        TvOverlays.confirm("Remove ${r.name.ifBlank { r.url }}?", "Its extensions stay installed but are no longer updated from it.", "Remove", "Keep", onConfirm = {
-            ioTask { runCatching { RepositoryManager.removeRepository(ctx, r) }; tick++ }
-        })
-    }
-    fun deletePlugin(p: PluginData) {
-        TvOverlays.confirm("Delete ${p.internalName}?", "The extension is removed from this PC.", "Delete", "Keep", onConfirm = {
-            ioTask { runCatching { PluginManager.deletePlugin(File(p.filePath)) }; tick++ }
-        })
-    }
-    fun open(entry: Entry) {
-        when (entry.kind) {
-            "add" -> TvOverlays.keyboard("Add repository", "", hint = "https://example.com/repo.json", doneLabel = "Add", onDone = { url ->
-                val address = url.trim()
-                if (address.isNotEmpty()) ioTask {
-                    val parsed = runCatching { RepositoryManager.parseRepository(address) }.getOrNull()
-                    if (parsed != null) runCatching { RepositoryManager.addRepository(RepositoryData(parsed.name, address)) }
-                    tick++
-                }
-            })
-            "refresh" -> tick++
-            "repo" -> (entry.data as? RepositoryData)?.let { r -> TvOverlays.menu(r.name.ifBlank { r.url }, r.url, listOf(
-                TvChoice("Update its extensions", "Reload the extension list") { tick++ },
-                TvChoice("Remove repository") { removeRepo(r) },
-            )) }
-            "plugin" -> (entry.data as? PluginData)?.let { p -> TvOverlays.menu(p.internalName, "Version ${p.version}", listOf(
-                TvChoice("Delete extension") { deletePlugin(p) },
-            )) }
-        }
-    }
-    TvCursorKeys(cursor, active, longOk = true, onOk = { current()?.let(::open) }, onMenu = {
-        when (val e = current()) {
-            is Entry -> when (e.kind) { "repo" -> removeRepo(e.data as RepositoryData); "plugin" -> deletePlugin(e.data as PluginData) }
-            else -> {}
-        }
-    })
-    Column(Modifier.fillMaxSize()) {
-        TvPageHeading("Extensions", "${plugins.size} installed · ${repos.size} repositories")
-        LazyColumn(state = state, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = TvGutter, vertical = 4.dp)) {
-            itemsIndexed(ids, key = { _, id -> id }) { index, id ->
-                val entry = entries.getOrNull(index) ?: return@itemsIndexed
-                val focused by remember(cursor, id) { derivedStateOf { active && cursor.isAt("ext:$index", id) } }
-                val c = Fluent.colors
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 2.dp).height(48.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.02f).clip(RoundedCornerShape(8.dp))
-                        .background(if (focused) Color(0xFF2C2C2C) else Color(0xFF171717)).padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(Modifier.width(26.dp).height(26.dp).clip(RoundedCornerShape(6.dp)).background(if (entry.kind == "plugin") c.accent.copy(alpha = 0.25f) else Color(0xFF2A2A2A)), contentAlignment = Alignment.Center) {
-                        TvText(entry.icon, size = 14f, color = if (focused) Color.White else c.textSecondary, maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                    }
-                    Column(Modifier.weight(1f)) {
-                        TvText(entry.title, size = 14.5f, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, color = if (focused) Color.White else Color(0xE6FFFFFF))
-                        entry.hint?.let { TvText(it, size = 11f, color = c.textTertiary, maxLines = 1) }
-                    }
-                    if (entry.kind == "repo" || entry.kind == "plugin") TvText("OK: options", size = 10.5f, color = c.textTertiary, maxLines = 1, softWrap = false)
-                }
-            }
-        }
-    }
-}

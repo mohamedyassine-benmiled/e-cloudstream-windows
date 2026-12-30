@@ -144,6 +144,7 @@ fun ApplicationScope.NativeWindow() {
         remember { com.lagradost.desktop.platform.AppIcon.install(window) }
         remember { FluentSettings.load(); com.lagradost.desktop.ui.fluent.Appearance.load() }
         com.lagradost.desktop.ui.tv.TvWindow()
+        com.lagradost.desktop.ui.tv.TvTextInputBridge()
         FluentTheme {
             val c = Fluent.colors
             // Paint the AWT/Swing container tree and Win32 erase brush synchronously during composition before the first frame
@@ -362,10 +363,10 @@ object NativeKeys {
             com.lagradost.desktop.ui.shell.CommandPalette.open -> false
             // Esc closes the top dialog first, then search suggestions (handled by GlobalSearchField), then home search,
             // then player overlays/menus/panels BEFORE exiting fullscreen
-            e.key == Key.Escape -> Overlays.onEscape() || com.lagradost.desktop.ui.DesktopUiHost.closeTopAndroidDialog() ||
+            (e.key == Key.Escape || isTvBackKey(e)) -> Overlays.onEscape() || com.lagradost.desktop.ui.DesktopUiHost.closeTopAndroidDialog() ||
                 (!locked && ShellState.homeSearchOpen && !ShellState.hasOpenSearchSuggestions && run { ShellState.homeSearchOpen = false; true }) ||
                 (!locked && playerKey(e)) ||
-                (!locked && run {
+                (!locked && !com.lagradost.desktop.tv.TvMode.active && run {
                     val host = com.lagradost.desktop.runtime.AndroidRuntime.host
                     if (host.isFullscreen()) { host.setFullscreen(false); true } else false
                 })
@@ -407,6 +408,10 @@ object NativeKeys {
             else -> !locked && playerKey(e)
         }
     }
+
+    /** In TV mode the Back key of a remote (Escape, the Back key or the X11 key code 166) is Back in a dialog of the app and in the lock as well */
+    private fun isTvBackKey(e: KeyEvent): Boolean =
+        com.lagradost.desktop.tv.TvMode.active && e.key != Key.Backspace && com.lagradost.desktop.tv.TvKeys.of(e) == com.lagradost.desktop.tv.TvKey.Back
 
     /** Maps desktop-standard Ctrl+1..6 and Ctrl+, shortcuts to top-level tabs; returns null for all other chords. */
     internal fun resolveGlobalTabShortcut(
@@ -590,6 +595,8 @@ private fun DialogFocusRestorer(pageFocus: FocusRequester, pageHasFocus: Boolean
 /** Isolated leaf gating main-window modal overlays on NativeVideo.overlayActive. */
 @Composable
 private fun WindowModalOverlays() {
+    // TV mode draws the dialogs in its own shell, below the TV keyboard and menus (ui.tv.TvShell); a second copy here would lie over them
+    if (com.lagradost.desktop.tv.TvMode.active) return
     if (!com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive) {
         com.lagradost.desktop.ui.FluentRequestDialogs()
         LegacyOverlays()

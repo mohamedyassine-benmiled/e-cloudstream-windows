@@ -127,6 +127,8 @@ internal val TvAccents: List<Pair<String, Color?>> = listOf(
 internal fun TvSettings() {
     val ctx = DesktopBootstrap.activity
     val cursor = com.lagradost.desktop.core.rememberEntryState("tv.cursor") { TvCursor() }
+    // a sub page of Settings (null: the list); IPTV and playlists hosts the playlist cards of the desktop settings page
+    var sub by com.lagradost.desktop.core.rememberEntryState("tvsettings:sub") { mutableStateOf<String?>(null) }
     var tick by remember { mutableStateOf(0) }
     val prefs = remember { PreferenceManager.getDefaultSharedPreferences(ctx) }
     val autoplayKey = ctx.getString(com.lagradost.cloudstream3.R.string.autoplay_next_key)
@@ -138,10 +140,12 @@ internal fun TvSettings() {
         TvSettingItem("accent", "Accent colour", "The one colour of buttons, bars and the chosen item", accentName, swatch = accent ?: Color(0xFF00A4DC)),
         TvSettingItem("performance", "Performance", "Light is used in TV mode unless another mode is chosen", Appearance.performance.label),
         TvSettingItem("autoplay", "Autoplay next episode", "Starts the next episode when one ends", if (autoplay) "On" else "Off", header = "Playback"),
-        TvSettingItem("spoilers", "Hide spoilers in episode lists", "Titles and pictures of episodes ahead are covered", if (Appearance.hideSpoilers) "On" else "Off"),
+        TvSettingItem("spoilers", "Hide spoilers in episode lists", "Stills of episodes ahead are covered and their descriptions hidden", if (Appearance.hideSpoilers) "On" else "Off"),
+        TvSettingItem("spoilerTitles", "Hide titles of unreached episodes", "An episode ahead shows only its number instead of its name", if (Appearance.hideSpoilerTitles) "On" else "Off"),
         TvSettingItem("smooth", "Smooth motion", "Stops 24 and 25 fps video from juddering", if (Appearance.smoothMotion) "On" else "Off"),
         TvSettingItem("source", "Home source", "The extension whose rows fill Home", navSourceLabel(), header = "Sources and profiles"),
-        TvSettingItem("extensions", "Extensions and repositories", "Add repositories, delete extensions", "Open"),
+        TvSettingItem("iptv", "IPTV and playlists", "M3U addresses and Xtream logins: add, remove, switch off", "Open"),
+        TvSettingItem("extensions", "Extensions and repositories", "Add repositories, install extensions, extension settings", "Open"),
         TvSettingItem("profiles", "Profiles", "Who is watching: choose, add or edit", navProfileLabel()),
         TvSettingItem("about", "About CloudStream", "Version", AppInfo.version, header = "About"),
     )
@@ -162,8 +166,10 @@ internal fun TvSettings() {
             })
             "autoplay" -> { autoplay = !autoplay; prefs.edit().putBoolean(autoplayKey, autoplay).apply(); tick++ }
             "spoilers" -> { Appearance.hideSpoilers = !Appearance.hideSpoilers; Appearance.save(); tick++ }
+            "spoilerTitles" -> { Appearance.hideSpoilerTitles = !Appearance.hideSpoilerTitles; Appearance.save(); tick++ }
             "smooth" -> { Appearance.smoothMotion = !Appearance.smoothMotion; Appearance.save(); tick++ }
             "source" -> openSourcePicker()
+            "iptv" -> sub = "iptv"
             "extensions" -> Navigator.go(Route.Extensions)
             "profiles" -> runCatching { showAccountPicker() }
             "about" -> TvOverlays.menu("About", null, listOf(
@@ -172,16 +178,16 @@ internal fun TvSettings() {
             ))
         }
     }
+    // the cursor names a setting by its id ("iptv", "accent", ...): the items of the list are found by that id
     fun activate() {
-        val at = cursor.item?.toIntOrNull() ?: return
-        items.getOrNull(at)?.let(::pick)
+        val item = items.firstOrNull { it.id == cursor.item } ?: return
+        pick(item)
     }
     fun onMenuPress() {
-        val at = cursor.item?.toIntOrNull() ?: return
-        val item = items.getOrNull(at) ?: return
+        val item = items.firstOrNull { it.id == cursor.item } ?: return
         if (item.id == "tv") pick(item)
     }
-    TvLayer(TvInput.PAGE, enabled = LocalTvPageActive.current, longOk = { true }) { press ->
+    TvLayer(TvInput.PAGE, enabled = LocalTvPageActive.current && sub == null, longOk = { true }) { press ->
         when (press.key) {
             TvKey.Up, TvKey.Down, TvKey.Left, TvKey.Right -> {
                 val k = press.key.move!!
@@ -195,7 +201,16 @@ internal fun TvSettings() {
         }
     }
     Box(Modifier.fillMaxSize()) {
-        TvSettingsContent(items, cursor, LocalTvPageActive.current, onPick = { cursor.focus(cursor.row ?: "set:0", it.id); pick(it) })
+        if (sub == "iptv") {
+            // the hosted panel is driven by real Compose focus; Back comes here (or leaves a text box first) through its own layer
+            TvIptvSettings(onBack = {
+                sub = null
+                val at = items.indexOfFirst { it.id == "iptv" }
+                if (at >= 0) cursor.focus("set:$at", "iptv")
+            })
+        } else {
+            TvSettingsContent(items, cursor, LocalTvPageActive.current, onPick = { cursor.focus(cursor.row ?: "set:0", it.id); pick(it) })
+        }
     }
 }
 

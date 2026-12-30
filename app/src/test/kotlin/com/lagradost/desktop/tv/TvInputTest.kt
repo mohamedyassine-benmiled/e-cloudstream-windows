@@ -120,6 +120,91 @@ class TvInputTest {
     }
 
     @Test
+    fun anOkWhoseReleaseWasLostIsPressedAgainWhenTimeHasPassed() {
+        var count = 0
+        TvInput.add(TvInput.Layer(TvInput.PAGE) { if (it.key == TvKey.Ok) count++; true })
+        time += 1_000
+        TvInput.handle(TvKey.Ok, null, false, down = true)   // the press; its release never arrives
+        assertEquals(1, count)
+        time += 12
+        TvInput.handle(TvKey.Ok, null, false, down = true)   // a repeat while it is held: not a second press
+        assertEquals(1, count)
+        time += 400
+        // much later: a new press (the release of the first was lost, a hold repeats every 30 to 50 ms)
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        assertEquals(2, count)
+    }
+
+    @Test
+    fun theReleaseOfOkGoesBackToThePageWhileAModalLayerKeepsIt() {
+        val page = TvInput.add(TvInput.Layer(TvInput.PAGE) { true })
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
+        assertFalse(TvInput.handle(TvKey.Ok, null, false, down = false), "the page does not keep the release of OK: a focused button of the app is pressed on it")
+        page()
+        TvInput.add(TvInput.Layer(TvInput.KEYBOARD, modal = true) { true })
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false), "a keyboard or a menu keeps the whole press")
+    }
+
+    @Test
+    fun aLongOkIsAskedOfTheLayerThatWillHandleItNotOfTheShellAboveIt() {
+        val got = ArrayList<String>()
+        // the shell layer sits above the page and has no long OK of its own; the page wants a held OK as its Menu key
+        TvInput.add(TvInput.Layer(TvInput.SHELL) { got += "shell:${it.key}"; false })
+        TvInput.add(TvInput.Layer(TvInput.PAGE, longOk = { true }) {
+            got += "page:${it.key}"
+            it.key == TvKey.Menu || it.key == TvKey.Ok
+        })
+        time += 1_000
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        time += 400
+        TvInput.handle(TvKey.Ok, null, false, down = true)   // held: the page's long OK makes it the Menu key
+        time += 40
+        TvInput.handle(TvKey.Ok, null, false, down = false)
+        assertTrue("page:Menu" in got, "the held OK must reach the page as Menu, not be swallowed as a plain OK; got $got")
+        assertTrue("page:Ok" !in got, "a held OK must not come to the page as a plain OK")
+    }
+
+    @Test
+    fun aModalKeyboardAboveThePageKeepsItsOwnOkRule() {
+        val got = ArrayList<String>()
+        TvInput.add(TvInput.Layer(TvInput.PAGE, longOk = { true }) { got += "page:${it.key}"; true })
+        TvInput.add(TvInput.Layer(TvInput.KEYBOARD, modal = true) { got += "keyboard:${it.key}"; true })
+        time += 1_000
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        assertEquals(listOf("keyboard:Ok"), got, "over a keyboard a held OK still types one character when it is let go")
+        time += 400
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        TvInput.handle(TvKey.Ok, null, false, down = false)
+        assertEquals(listOf("keyboard:Ok", "keyboard:Ok"), got, "and never becomes the page's Menu")
+    }
+
+    @Test
+    fun aDialogTakingTheKeysResetsTheReaderWhenTheyComeBack() {
+        var count = 0
+        TvInput.add(TvInput.Layer(TvInput.PAGE) { if (it.key == TvKey.Ok) count++; true })
+        time += 1_000
+        TvInput.handle(TvKey.Ok, null, false, down = true)   // OK pressed and still held when the dialog opens
+        assertEquals(1, count)
+        TvInput.pause()                                      // a dialog of the app took the keys; its release goes to the dialog
+        time += 50
+        TvInput.resume()                                     // the dialog closed
+        time += 100
+        TvInput.handle(TvKey.Ok, null, false, down = true)   // the first press after the dialog is a new press
+        assertEquals(2, count)
+        // a held arrow does not keep its streak across the dialog
+        val streaks = ArrayList<Int>()
+        TvInput.add(TvInput.Layer(TvInput.PAGE + 1) { streaks += it.streak; true })
+        time += 1_000; TvInput.handle(TvKey.Right, null, false, down = true)
+        time += 40; TvInput.handle(TvKey.Right, null, false, down = true)
+        TvInput.pause(); TvInput.resume()
+        time += 40; TvInput.handle(TvKey.Right, null, false, down = true)
+        assertEquals(listOf(0, 1, 0), streaks)
+    }
+
+    @Test
     fun typedTextGoesToTheLayerThatTakesIt() {
         val typed = StringBuilder()
         TvInput.add(TvInput.Layer(TvInput.PAGE, onText = { typed.append(it); true }, onBackspace = { typed.isNotEmpty().also { if (it) typed.setLength(typed.length - 1) } }) { false })

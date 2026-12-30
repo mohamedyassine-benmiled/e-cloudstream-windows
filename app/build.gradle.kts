@@ -1364,6 +1364,7 @@ compose.desktop {
             "--add-opens=java.base/java.lang=ALL-UNNAMED",
             "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
             "--add-opens=java.desktop/java.awt=ALL-UNNAMED",
+            "--add-opens=java.desktop/java.awt.event=ALL-UNNAMED",
             "--add-exports=java.desktop/sun.awt=ALL-UNNAMED",
             "--add-exports=java.desktop/sun.java2d=ALL-UNNAMED",
             "-Xss1m",
@@ -1489,7 +1490,7 @@ val buildOfflineCs3Fixtures = tasks.register("buildOfflineCs3Fixtures") {
 // PluginSandboxTest installs the extension sandbox's SecurityManager in the test JVM (see PluginSandbox)
 tasks.withType<Test>().configureEach {
     dependsOn(buildOfflineCs3Fixtures)
-    jvmArgs("-Djava.security.manager=allow")
+    jvmArgs("-Djava.security.manager=allow", "--add-opens=java.desktop/java.awt.event=ALL-UNNAMED")
     systemProperty("cloudstream.offline.fixtures.dir", offlineFixturesDir.get().asFile.absolutePath)
     systemProperty("cloudstream.android.res.dir", layout.projectDirectory.dir("src/main/android-res").asFile.absolutePath)
     systemProperty("cloudstream.android.generated.res.dir", layout.buildDirectory.dir("generated/androidR/resources/android-res").get().asFile.absolutePath)
@@ -2240,6 +2241,7 @@ tasks.register<JavaExec>("runDev") {
         "--add-opens=java.base/java.lang=ALL-UNNAMED",
         "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
         "--add-opens=java.desktop/java.awt=ALL-UNNAMED",
+        "--add-opens=java.desktop/java.awt.event=ALL-UNNAMED",
         "--add-exports=java.desktop/sun.awt=ALL-UNNAMED",
         "--add-exports=java.desktop/sun.java2d=ALL-UNNAMED",
         "-Xss1m",
@@ -2269,7 +2271,7 @@ tasks.register<JavaExec>("runEmbedProto") {
     group = "verification"
     mainClass.set("com.lagradost.desktop.tools.EmbedProtoKt")
     classpath = sourceSets.main.get().runtimeClasspath
-    jvmArgs("-Xmx2g", "--enable-native-access=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-opens=java.desktop/sun.awt=ALL-UNNAMED", "--add-opens=java.desktop/java.awt=ALL-UNNAMED", "--add-exports=java.desktop/sun.awt=ALL-UNNAMED", "-Dfile.encoding=UTF-8")
+    jvmArgs("-Xmx2g", "--enable-native-access=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-opens=java.desktop/sun.awt=ALL-UNNAMED", "--add-opens=java.desktop/java.awt=ALL-UNNAMED", "--add-opens=java.desktop/java.awt.event=ALL-UNNAMED", "--add-exports=java.desktop/sun.awt=ALL-UNNAMED", "-Dfile.encoding=UTF-8")
     jvmArgs((project.findProperty("jvm") as String?)?.split(" ")?.filter { it.isNotBlank() } ?: emptyList<String>())
     args = (project.findProperty("args") as String?)?.split(" ")?.filter { it.isNotBlank() } ?: emptyList()
 }

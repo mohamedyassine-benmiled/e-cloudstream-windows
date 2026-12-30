@@ -29,12 +29,18 @@ enum class TvKey {
 object TvKeys {
     /**
      * Java has no key codes for the media keys of Linux: they arrive as "undefined" with the X11 key code in the raw code. These are the codes of evdev
-     * plus 8, which every current X server and XWayland uses.
+     * plus 8, which every current X server and XWayland uses (evdev 164 Play/Pause, 163 Next, 165 Previous, 166 Stop, 168 Rewind, 208 FastForward,
+     * 158 Back, 139 Menu).
+     *
+     * X11 and XWayland key codes are 8 bit (8..255), so the codes above 255 - KEY_OK (352), KEY_CHANNELUP (402) and KEY_CHANNELDOWN (403) - can never
+     * arrive this way: a remote's OK comes as Enter and Page Up / Page Down stand in for the channel keys. A phone remote bridge can send them
+     * directly (it has its own keys: see TvInput / NativeKeys); on X11 those three entries are only reached by a synthetic event.
      */
     private val x11 = mapOf(
         172L to TvKey.PlayPause, 215L to TvKey.Play, 208L to TvKey.Play, 209L to TvKey.Pause, 127L to TvKey.Pause, 174L to TvKey.Stop,
         171L to TvKey.Next, 173L to TvKey.Previous, 176L to TvKey.Rewind, 216L to TvKey.FastForward,
-        166L to TvKey.Back, 135L to TvKey.Menu, 402L + 8 to TvKey.ChannelUp, 403L + 8 to TvKey.ChannelDown, 352L + 8 to TvKey.Ok,
+        166L to TvKey.Back, 135L to TvKey.Menu, 147L to TvKey.Menu,
+        402L + 8 to TvKey.ChannelUp, 403L + 8 to TvKey.ChannelDown, 352L + 8 to TvKey.Ok,
     )
 
     fun of(key: Key, raw: Long = 0L): TvKey? = when (key) {
@@ -74,14 +80,39 @@ object TvKeys {
         return String(Character.toChars(code))
     }
 
-    private val rawField by lazy {
-        runCatching { java.awt.event.KeyEvent::class.java.getDeclaredField("rawCode").apply { isAccessible = true } }.getOrNull()
+    private val warnedRaw = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun warnRawOnce(reason: Throwable? = null) {
+        if (warnedRaw.compareAndSet(false, true)) {
+            runCatching {
+                android.util.Log.w("TvKeys", "the raw X11 key codes of media keys cannot be read (java.desktop/java.awt.event is not open to the app: start with --add-opens=java.desktop/java.awt.event=ALL-UNNAMED); media keys without a Java key code are ignored" + (reason?.let { ": $it" } ?: ""))
+            }
+        }
     }
+
+    private val rawField by lazy {
+        val f = runCatching { java.awt.event.KeyEvent::class.java.getDeclaredField("rawCode").apply { isAccessible = true } }.onFailure { warnRawOnce(it) }.getOrNull()
+        f
+    }
+
+    /** The X11 key code the X server put in an AWT key event (`KeyEvent.rawCode`), 0 when Java does not give it to us */
+    internal fun rawCodeOf(native: java.awt.event.KeyEvent): Long {
+        val f = rawField ?: return 0L
+        return try {
+            f.getLong(native)
+        } catch (t: Throwable) {
+            warnRawOnce(t)
+            0L
+        }
+    }
+
+    /** The TV key of an X11 / evdev key code (tests and the raw code path) */
+    internal fun ofX11(raw: Long): TvKey? = x11[raw]
 
     private fun rawCode(e: KeyEvent): Long {
         if (com.lagradost.desktop.DesktopPlatform.isWindows) return 0L
         val native = awtEvent(e) ?: return 0L
-        return runCatching { rawField?.getLong(native) }.getOrNull() ?: 0L
+        return rawCodeOf(native)
     }
 
     internal fun awtEvent(e: KeyEvent): java.awt.event.KeyEvent? =
@@ -105,6 +136,7 @@ class TvPressReader(private val now: () -> Long = System::currentTimeMillis) {
     private var streak = 0
     private var okAt = 0L
     private var okHandled = true
+    private var longMode = false
 
     /** An OK that has not been let go yet */
     val okPending: Boolean get() = !okHandled
@@ -112,7 +144,11 @@ class TvPressReader(private val now: () -> Long = System::currentTimeMillis) {
     /** The presses this event stands for: OK comes when it is let go ([longOk]: a page that has a menu for a held OK), everything else at once */
     fun read(key: TvKey, down: Boolean, longOk: Boolean): TvPress? {
         val t = now()
-        if (key == TvKey.Ok) return ok(down, longOk, t)
+        if (key == TvKey.Ok) {
+            // the release belongs to the press before it: it is read on the terms that press had (a layer may have changed under it)
+            val long = if (down) longOk.also { longMode = longOk } else longMode
+            return ok(down, long, t)
+        }
         if (!down) return null
         streak = if (key == last && t - lastAt <= REPEAT_GAP_MS) streak + 1 else 0
         last = key
@@ -127,6 +163,9 @@ class TvPressReader(private val now: () -> Long = System::currentTimeMillis) {
         if (!longOk) {
             // at once, and one time only however long it is held
             if (!down) { okHandled = true; return null }
+            // the release of the last press was never seen (the window lost the focus, a control went away) and time has passed since:
+            // this is a new press, not a repeat of the old hold
+            if (!okHandled && !repeating) okHandled = true
             val held = !okHandled || repeating
             okHandled = false
             return if (held) null else TvPress(TvKey.Ok)
