@@ -411,7 +411,12 @@ object NativeKeys {
 
     /** In TV mode the Back key of a remote (Escape, the Back key or the X11 key code 166) is Back in a dialog of the app and in the lock as well */
     private fun isTvBackKey(e: KeyEvent): Boolean =
-        com.lagradost.desktop.tv.TvMode.active && e.key != Key.Backspace && com.lagradost.desktop.tv.TvKeys.of(e) == com.lagradost.desktop.tv.TvKey.Back
+        isTvDialogBack(
+            tvMode = com.lagradost.desktop.tv.TvMode.active,
+            key = e.key,
+            raw = if (e.key == Key.Unknown) com.lagradost.desktop.tv.TvKeys.rawCode(e) else 0L,
+            textInputFocused = com.lagradost.desktop.ui.fluent.InputMode.textInputFocused,
+        )
 
     /** Maps desktop-standard Ctrl+1..6 and Ctrl+, shortcuts to top-level tabs; returns null for all other chords. */
     internal fun resolveGlobalTabShortcut(
@@ -476,6 +481,17 @@ object NativeKeys {
 
     /** The player's shortcuts work for the whole window, whatever has the focus (nothing while a dialog is open) */
     private fun playerKey(e: KeyEvent): Boolean = com.lagradost.desktop.ui.screens.player.PlayerKeys.handler?.invoke(e) == true
+}
+
+/**
+ * Whether a remote key is Back for an open dialog of the app (or the lock) in TV mode: Escape, the Back key, the X11 raw key code 166, or
+ * Backspace when no text field is typing (in a real text box Backspace deletes the last character). [raw] is the X11 key code the window read
+ * for a key Java could not name.
+ */
+internal fun isTvDialogBack(tvMode: Boolean, key: Key, raw: Long, textInputFocused: Boolean): Boolean {
+    if (!tvMode) return false
+    if (com.lagradost.desktop.tv.TvKeys.of(key, raw) != com.lagradost.desktop.tv.TvKey.Back) return false
+    return key != Key.Backspace || !textInputFocused
 }
 
 /** Deep links (`cloudstreamapp://`, `cloudstreamrepo://`, `cloudstreamsearch://`, `https://cs.repo/`, `csshare:`) */

@@ -109,7 +109,7 @@ object TvKeys {
     /** The TV key of an X11 / evdev key code (tests and the raw code path) */
     internal fun ofX11(raw: Long): TvKey? = x11[raw]
 
-    private fun rawCode(e: KeyEvent): Long {
+    internal fun rawCode(e: KeyEvent): Long {
         if (com.lagradost.desktop.DesktopPlatform.isWindows) return 0L
         val native = awtEvent(e) ?: return 0L
         return rawCodeOf(native)
