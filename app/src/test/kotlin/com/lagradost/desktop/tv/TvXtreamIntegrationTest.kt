@@ -66,7 +66,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** A stand-in Xtream panel on the loopback address with live channels (more than one page of them), films and series; made-up logins only */
-private class TvFakePanel : AutoCloseable {
+internal class TvFakePanel : AutoCloseable {
     class Hit(val path: String, val query: Map<String, String>)
     private val server: HttpServer = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
     val port: Int get() = server.address.port

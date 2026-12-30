@@ -43,9 +43,16 @@ import com.lagradost.desktop.ui.tv.TvText
 import com.lagradost.desktop.ui.tv.tvFocus
 import kotlinx.coroutines.delay
 
+/**
+ * Tests of the shell that drive the real pages with keys: when set and it answers true, the player route is handed over and no player session
+ * (video device, native player, network) is made.
+ */
+internal var tvPlayerScreenForTest: ((Entry, Route.Player) -> Boolean)? = null
+
 /** TV mode's player page: the same session as the desktop player, with the remote's controls over the picture */
 @Composable
 fun TvPlayerScreen(entry: Entry, route: Route.Player) {
+    tvPlayerScreenForTest?.let { hook -> if (hook(entry, route)) return }
     val session = remember(entry.id) {
         PlayerSession(
             vm = entry.vms.get<PlayerGeneratorViewModel>(),
