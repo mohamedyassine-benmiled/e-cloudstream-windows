@@ -86,8 +86,24 @@ fun tvKey(e: KeyEvent): Boolean? {
     }
     // our own menus, questions and keyboard lie over everything, dialogs included (the keyboard opened from a dialog's text box)
     if (TvOverlays.isOpen) return TvInput.handle(e)
-    // a dialog of the app has the keys: Compose's focus moves inside it, Esc closes it
-    if (tvDialogOpen()) return null
+    // a dialog of the app has the keys: Compose's focus moves inside it, Back closes it (NativeApp maps the TV Back keys to Escape there).
+    // The reader starts fresh when the keys come back, so a key held while the dialog opened is not taken for held now
+    if (tvDialogOpen()) {
+        TvInput.pause()
+        return null
+    }
+    // a locked profile: the lock cover and its PIN pad have the keys (real Compose focus), nothing of the page beneath them
+    if (com.lagradost.desktop.ui.shell.PinLock.covered) {
+        TvInput.pause()
+        return null
+    }
+    // a real text field of the app (a hosted text box, a login form of an extension) takes Backspace itself: only Back (Esc or the Back key)
+    // is the way out of it
+    if (e.key == androidx.compose.ui.input.key.Key.Backspace && com.lagradost.desktop.ui.fluent.InputMode.textInputFocused) {
+        TvInput.resume()
+        return null
+    }
+    TvInput.resume()
     if (Navigator.current.route is Route.Player) return TvInput.handle(e, from = TvInput.PLAYER)
     return TvInput.handle(e)
 }

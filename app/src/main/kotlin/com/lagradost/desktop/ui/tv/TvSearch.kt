@@ -167,8 +167,10 @@ internal fun TvSearch(route: Route.Search) {
             else false
         },
         onBackspace = {
-            if (cursor.row == null || cursor.row == "field") { if (query.isNotEmpty()) query = query.dropLast(1); true }
-            else false
+            // Backspace on an empty search box is Back (it goes through as the Back key); with text in it, it deletes the last letter
+            if (cursor.row == null || cursor.row == "field") {
+                if (query.isNotEmpty()) { query = query.dropLast(1); true } else false
+            } else false
         },
     ) { press ->
         when (press.key) {

@@ -136,6 +136,7 @@ class TvPressReader(private val now: () -> Long = System::currentTimeMillis) {
     private var streak = 0
     private var okAt = 0L
     private var okHandled = true
+    private var longMode = false
 
     /** An OK that has not been let go yet */
     val okPending: Boolean get() = !okHandled
@@ -143,7 +144,11 @@ class TvPressReader(private val now: () -> Long = System::currentTimeMillis) {
     /** The presses this event stands for: OK comes when it is let go ([longOk]: a page that has a menu for a held OK), everything else at once */
     fun read(key: TvKey, down: Boolean, longOk: Boolean): TvPress? {
         val t = now()
-        if (key == TvKey.Ok) return ok(down, longOk, t)
+        if (key == TvKey.Ok) {
+            // the release belongs to the press before it: it is read on the terms that press had (a layer may have changed under it)
+            val long = if (down) longOk.also { longMode = longOk } else longMode
+            return ok(down, long, t)
+        }
         if (!down) return null
         streak = if (key == last && t - lastAt <= REPEAT_GAP_MS) streak + 1 else 0
         last = key
