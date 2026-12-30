@@ -29,7 +29,19 @@ Packages available
                             openSUSE:      sudo zypper install libmpv2
                             Arch:          sudo pacman -S mpv
       3. Run:               ./CloudStream/bin/CloudStream
-      Optional: ./CloudStream/install-desktop-entry.sh adds CloudStream to your app menu.
+      Optional: ./CloudStream/install-desktop-entry.sh adds CloudStream to your app menu
+                (and CloudStream TV, which starts it in TV mode).
+
+TV mode (remote)
+----------------
+  Start the app with --tv, or with the CloudStream TV launcher that the Linux packages and the
+  optional install script add next to CloudStream; every launcher also has "TV mode" in its
+  right-click menu. With the setting on Automatic (Settings > General > TV mode) it turns on
+  by itself inside Plasma Bigscreen (PLASMA_PLATFORM=mediacenter or a Bigscreen default
+  shell). It starts full screen without a title bar, hides the pointer until it moves, and
+  is driven by the arrow keys, OK (Enter), Back (Esc), the media keys and the channel keys;
+  text is typed with the on-screen keyboard. --no-tv, -Dcloudstream.tv=false or
+  CLOUDSTREAM_TV=0 turn it off for one start.
 
 Data folder
 -----------
