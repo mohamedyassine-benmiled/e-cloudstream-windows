@@ -226,8 +226,11 @@ class TvIptvUiTest {
         // 5. Back returns cleanly: the arrows reach the address box again (Up through the controls above, or Up to the chip and Down);
         // the first Back only leaves the box (to the chip)
         guard = 0
-        while (!InputMode.textInputFocused && guard++ < 10) {
-            if (isBackChipFocused()) press(Key.DirectionDown) else press(Key.DirectionUp)
+        while (!InputMode.textInputFocused && guard++ < 16) {
+            // the form's mode chips (Xtream login, M3U playlist) sit between the header chip and the address box: Down from a chip or the
+            // header enters the form, Up reaches them from the controls below
+            val f = focusedText()
+            if (isBackChipFocused() || f.contains("Xtream login") || f.contains("M3U playlist")) press(Key.DirectionDown) else press(Key.DirectionUp)
         }
         assertTrue(InputMode.textInputFocused, "the arrows must reach the address box again; focused: ${focusedInfo()}")
         press(Key.Escape)

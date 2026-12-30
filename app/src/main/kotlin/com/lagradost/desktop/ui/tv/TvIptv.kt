@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,11 +58,12 @@ import androidx.compose.runtime.withFrameNanos
  * The panel is drawn larger than on a desktop (1.3x) so its words and controls hold at ten feet, and it scrolls when it does not fit.
  */
 @Composable
-internal fun TvIptvSettings(onBack: () -> Unit) {
+internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = false) {
     val c = Fluent.colors
     val base = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val headerFocus = remember { FocusRequester() }
+    val panelFocus = remember { FocusRequester() }
     var headerFocused by remember { mutableStateOf(false) }
     val dialogOpen = Overlays.dialogs.isNotEmpty() || DesktopUiHost.androidDialogs.isNotEmpty() || DesktopUiHost.popups.isNotEmpty()
     var hadDialog by remember { mutableStateOf(false) }
@@ -72,11 +73,12 @@ internal fun TvIptvSettings(onBack: () -> Unit) {
         // TV mode is driven by keys: the rings of the hosted controls show
         InputMode.keyboard = true
         withFrameNanos { }
-        // the playlist address box takes the focus: Down moves among the buttons, playlists and switches from there (the header chip is
-        // passed over on the way in; Up from the first control reaches it). The chip is focused first and the focus moves on by one.
+        // the first field of the form (the playlist address box in M3U mode, the server box in Xtream mode) takes the focus: Down moves
+        // among the buttons, playlists and switches from there and Up from the first control reaches the header chip. The chip is focused
+        // first, so that it holds the focus if the form has no enabled field yet.
         runCatching { headerFocus.requestFocus() }
         withFrameNanos { }
-        runCatching { focusManager.moveFocus(FocusDirection.Next) }
+        if (!runCatching { panelFocus.requestFocus() }.getOrDefault(false)) runCatching { focusManager.moveFocus(FocusDirection.Next) }
     }
     // a dialog opened from a control (the question before a playlist is removed) takes the focus while it is open; afterwards the focus came
     // back nowhere, so it is put on the header chip the remote can move on from
@@ -101,12 +103,13 @@ internal fun TvIptvSettings(onBack: () -> Unit) {
         ) {
             // the way back, a real focusable control: Up from the first playlist control lands here, OK or Back returns to TV Settings
             Row(
-                Modifier.height(34.dp).padding(horizontal = 12.dp)
+                Modifier.heightIn(min = 34.dp)
                     .border(if (headerFocused) 2.dp else 1.dp, if (headerFocused) Color.White else Color(0xFF3A3A3A), RoundedCornerShape(8.dp))
                     .background(if (headerFocused) Color(0xFF2E2E2E) else Color(0xFF1A1A1A), RoundedCornerShape(8.dp))
                     .focusRequester(headerFocus)
                     .onFocusChanged { headerFocused = it.isFocused }
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onBack() }
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
                     .testTag("tv-iptv-back"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -128,7 +131,7 @@ internal fun TvIptvSettings(onBack: () -> Unit) {
                     Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    IptvCards()
+                    IptvCards(initialFocus = panelFocus, startOnXtream = startOnXtream)
                 }
             }
         }

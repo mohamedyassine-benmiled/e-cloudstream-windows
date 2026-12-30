@@ -25,12 +25,16 @@ import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.iptv.IptvPlaylist
 import com.lagradost.desktop.iptv.IptvPlaylists
+import com.lagradost.desktop.iptv.XtreamAccount
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.tmdb.TmdbInfo
 import com.lagradost.desktop.tv.TvEpisodes
+import com.lagradost.desktop.ui.fluent.DialogLayer
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentTheme
 import com.lagradost.desktop.ui.fluent.InputMode
+import com.lagradost.desktop.ui.fluent.Overlays
+import com.lagradost.desktop.ui.screens.settings.showEditLogin
 import com.lagradost.desktop.ui.tv.LocalTvArtwork
 import com.lagradost.desktop.ui.tv.LocalTvPageActive
 import com.lagradost.desktop.ui.tv.TV_ROW_CAST
@@ -324,6 +328,33 @@ class TvUiRenderTest {
                 }
             } finally {
                 IptvPlaylists.playlists.removeAll { it.id == syntheticIptv.id }
+            }
+
+            // 7. The merged IPTV settings page with the Xtream login form and an Xtream card, and its edit-password dialog, at both sizes
+            val syntheticXtream = IptvPlaylist(
+                id = "tv-preview-xtream", name = "Harbour Xtream", url = "https://iptv.example.test", user = "harbour", pass = "preview-only",
+                enabled = true, account = XtreamAccount("Active", 1_893_456_000_000L, 1, 2, listOf("m3u8", "ts")), live = true, movies = true, series = true,
+            )
+            IptvPlaylists.playlists.removeAll { it.id == syntheticXtream.id }
+            IptvPlaylists.playlists.add(syntheticXtream)
+            try {
+                both("iptv-settings-v4") {
+                    CompositionLocalProvider(LocalTvPageActive provides true) {
+                        Box(Modifier.fillMaxSize()) { TvIptvSettings(onBack = {}, startOnXtream = true) }
+                    }
+                }
+                showEditLogin(syntheticXtream)
+                both("iptv-edit-password-v4") {
+                    CompositionLocalProvider(LocalTvPageActive provides true) {
+                        Box(Modifier.fillMaxSize()) {
+                            TvIptvSettings(onBack = {}, startOnXtream = true)
+                            DialogLayer()
+                        }
+                    }
+                }
+            } finally {
+                Overlays.dialogs.clear()
+                IptvPlaylists.playlists.removeAll { it.id == syntheticXtream.id }
             }
         } finally {
             InputMode.keyboard = false

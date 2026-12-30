@@ -17,6 +17,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -43,10 +44,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Settings > Stremio add-ons, TV playlists and torrents: the IPTV playlists, each a source of its own (see [IptvPlaylists]) */
+/**
+ * Settings > Stremio add-ons, TV playlists and torrents: the IPTV playlists, each a source of its own (see [IptvPlaylists]).
+ * [initialFocus]: the first input of the form starts with the focus (TV mode); [startOnXtream]: which form is open first (TV opens on the
+ * playlist address box it had before films and series were added; the Xtream chip switches to the login form).
+ */
 @Composable
-internal fun IptvCards() {
-    AddPlaylistCard()
+internal fun IptvCards(initialFocus: FocusRequester? = null, startOnXtream: Boolean = true) {
+    AddPlaylistCard(initialFocus, startOnXtream)
     for (p in IptvPlaylists.playlists.toList()) key(p.id) { PlaylistCard(p) }
 }
 
@@ -65,10 +70,11 @@ private fun reason(t: Throwable): String = when (t) {
 private enum class AddMode { Xtream, M3u }
 
 @Composable
-private fun AddPlaylistCard() {
+private fun AddPlaylistCard(initialFocus: FocusRequester?, startOnXtream: Boolean) {
     val c = Fluent.colors
     val scope = rememberCoroutineScope()
-    var mode by remember { mutableStateOf(AddMode.Xtream) }
+    val nameFocus = remember { FocusRequester() }
+    var mode by remember { mutableStateOf(if (startOnXtream) AddMode.Xtream else AddMode.M3u) }
     var name by remember { mutableStateOf("") }
     var server by remember { mutableStateOf("") }
     var user by remember { mutableStateOf("") }
@@ -92,6 +98,9 @@ private fun AddPlaylistCard() {
                     "Signed in to {0}. {1}. Found: {2}.", signed.playlist.name, signed.account.summary(),
                     signed.found().ifEmpty { Tr.t("nothing") },
                 ) to true
+                // the cleared form disables the Sign in button that had the TV remote's focus: the first field takes it again, so the
+                // remote can move on to the new playlist's buttons
+                if (com.lagradost.desktop.tv.TvMode.active) scope.launch { androidx.compose.runtime.withFrameNanos { }; runCatching { nameFocus.requestFocus() } }
             }.onFailure { note = reason(it) to false }
         }
     }
@@ -140,8 +149,8 @@ private fun AddPlaylistCard() {
                 style = Fluent.type.caption, color = c.textSecondary, maxLines = 3,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextBox(name, { name = it }, Modifier.weight(1f), placeholder = "Name (optional)", leadingIcon = Icons.Edit, enabled = !busy, onSubmit = ::signIn, height = 36.dp)
-                TextBox(server, ::serverChanged, Modifier.weight(2f), placeholder = SERVER_HINT, leadingIcon = Icons.Link, enabled = !busy, onSubmit = ::signIn, height = 36.dp)
+                TextBox(name, { name = it }, Modifier.weight(1f), placeholder = "Name (optional)", leadingIcon = Icons.Edit, enabled = !busy, focusRequester = nameFocus, onSubmit = ::signIn, height = 36.dp)
+                TextBox(server, ::serverChanged, Modifier.weight(2f), placeholder = SERVER_HINT, leadingIcon = Icons.Link, enabled = !busy, focusRequester = initialFocus, onSubmit = ::signIn, height = 36.dp)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextBox(user, { user = it }, Modifier.weight(1f), placeholder = "User name", leadingIcon = Icons.Person, enabled = !busy, onSubmit = ::signIn, height = 36.dp)
@@ -153,7 +162,7 @@ private fun AddPlaylistCard() {
         } else {
             FText("Paste an M3U playlist address. Its channels become a source with a TV guide.", style = Fluent.type.caption, color = c.textSecondary, maxLines = 3)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextBox(text, { text = it }, Modifier.weight(1f), placeholder = "https://…/playlist.m3u", leadingIcon = Icons.Link, enabled = !busy, onSubmit = { add(text) }, height = 36.dp)
+                TextBox(text, { text = it }, Modifier.weight(1f), placeholder = "https://…/playlist.m3u", leadingIcon = Icons.Link, enabled = !busy, focusRequester = initialFocus, onSubmit = { add(text) }, height = 36.dp)
                 Button(if (busy) "Adding…" else "Add", { add(text) }, kind = ButtonKind.Accent, icon = Icons.Add, height = 36.dp, enabled = !busy && text.isNotBlank())
                 Button("File…", { pickFile() }, icon = Icons.Folder, height = 36.dp, enabled = !busy)
             }
@@ -222,7 +231,7 @@ private fun PlaylistCard(p: IptvPlaylist) {
  * Changes the password of a login. Only the password: its id, name, server, user name and with them its place on Home, bookmarks, history and
  * lists already read stay. Another server or user name has other titles, so it is a login of its own.
  */
-private fun showEditLogin(p: IptvPlaylist) {
+internal fun showEditLogin(p: IptvPlaylist) {
     Overlays.show(Overlays.Dialog(title = "Edit login", close = "Close", width = 480.dp) { dismiss -> EditLoginBody(p, dismiss) })
 }
 
