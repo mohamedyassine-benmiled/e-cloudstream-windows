@@ -61,6 +61,7 @@ import com.lagradost.desktop.ui.fluent.InputMode
 import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.shell.AppShell
 import com.lagradost.desktop.ui.shell.ShellState
+import com.lagradost.desktop.ui.tv.tvPointer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -142,6 +143,7 @@ fun ApplicationScope.NativeWindow() {
         remember { com.lagradost.desktop.platform.EvenPixels.install(window) }
         remember { com.lagradost.desktop.platform.AppIcon.install(window) }
         remember { FluentSettings.load(); com.lagradost.desktop.ui.fluent.Appearance.load() }
+        com.lagradost.desktop.ui.tv.TvWindow()
         FluentTheme {
             val c = Fluent.colors
             // Paint the AWT/Swing container tree and Win32 erase brush synchronously during composition before the first frame
@@ -228,6 +230,7 @@ fun ApplicationScope.NativeWindow() {
             Box(
                 Modifier
                     .fillMaxSize()
+                    .tvPointer()
                     // where the keyboard focus is (for the Up and Down keys, see NativeKeys.onKey)
                     .then(@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class) Modifier.onFocusedBoundsChanged { NativeKeys.focused = it })
                     .onSizeChanged { DisplaySync.sync(density.density, density.fontScale, it.width, it.height) }

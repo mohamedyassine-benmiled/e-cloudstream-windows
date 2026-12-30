@@ -59,6 +59,7 @@ fun main(args: Array<String>) {
     // an empty -Dcloudstream.data= is no data folder: File("") is the folder the app was started from, and the app then wrote its whole profile
     // there (seen in a test run) and "Reset app" would delete in it. Every reader of the property falls back to the normal folder once it is gone
     if (System.getProperty("cloudstream.data")?.isBlank() == true) System.clearProperty("cloudstream.data")
+    com.lagradost.desktop.tv.TvMode.readArguments(args)
     // Java2D starts a Direct3D 9 pipeline of its own for every AWT window. Skia draws this app's window itself, so it is not needed, and creating that
     // device is a known cause of the whole screen flickering for a moment when a Java window opens on a PC with an old graphics driver. Must be set
     // before the first AWT class is touched; `-Dsun.java2d.d3d=true` on the command line brings it back.
@@ -173,6 +174,7 @@ fun main(args: Array<String>) {
     com.lagradost.desktop.platform.StartupProfile.mark("instance checks done")
     DesktopBootstrap.initWindowApplication()
     AndroidRuntime.host = DesktopUiHost()
+    com.lagradost.desktop.tv.TvMode.load()
     com.lagradost.desktop.platform.WindowGeometry.preload()
     com.lagradost.desktop.platform.StartupProfile.mark("android runtime ready")
     // The preferences exist now: the renderer is the user's choice (or the safe fall back after starts that did not become healthy; see Graphics), and the
@@ -231,6 +233,7 @@ fun main(args: Array<String>) {
                 w.toFront()
                 w.requestFocus()
             }
+            if (com.lagradost.desktop.tv.TvMode.ARG_ON in receivedArgs) com.lagradost.desktop.tv.TvMode.turnOnForThisRun()
             receivedArgs.firstOrNull(isLink)?.let { NativeLinks.open(it) }
         }
     }

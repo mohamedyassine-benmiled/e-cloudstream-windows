@@ -516,6 +516,13 @@ fun rememberPolicyInfiniteFloat(
 fun ScaledContent(content: @Composable () -> Unit) {
     val base = androidx.compose.ui.platform.LocalDensity.current
     val scale = Appearance.uiScale
+    if (com.lagradost.desktop.tv.TvMode.active) {
+        // TV mode: the same layout on every screen, 960 x 540 units over the whole window whatever its pixels are
+        val window = androidx.compose.ui.platform.LocalWindowInfo.current.containerSize
+        val tv = remember(window, scale) { androidx.compose.ui.unit.Density(com.lagradost.desktop.tv.TvMetrics.density(window.width, window.height, scale), 1f) }
+        CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides tv, content = content)
+        return
+    }
     val density = remember(base, scale) { if (scale == 1f) base else androidx.compose.ui.unit.Density(base.density * scale, base.fontScale) }
     CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides density, content = content)
 }

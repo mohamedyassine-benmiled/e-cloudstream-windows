@@ -424,7 +424,10 @@ object Appearance {
         }
 
     /** The light look is in force: shorter animations, no hover zoom or moving profile pictures, no seek preview, no frame blending in the video, smaller caches */
-    val light: Boolean get() = com.lagradost.desktop.platform.Graphics.policy.forceLightUi || com.lagradost.desktop.platform.LowEnd.active(performance)
+    val light: Boolean get() = com.lagradost.desktop.platform.Graphics.policy.forceLightUi || com.lagradost.desktop.platform.LowEnd.active(performance) || tvLight(performance)
+
+    /** A box under a TV is a small PC and its picture fills the screen: TV mode uses the light look unless another performance mode was chosen */
+    private fun tvLight(mode: PerformanceMode): Boolean = com.lagradost.desktop.tv.TvMode.active && mode == PerformanceMode.Auto
 
     internal val limitPreloading: Boolean get() = com.lagradost.desktop.platform.LowEnd.limitPreloading(performance)
 
@@ -604,7 +607,7 @@ object Appearance {
 
     /** Whether the light look applies, read straight from the preferences: the start-up sizes the caches with it before [load] has run */
     fun lightFromPrefs(): Boolean = com.lagradost.desktop.platform.Graphics.policy.forceLightUi ||
-        runCatching { com.lagradost.desktop.platform.LowEnd.active(enumOf(prefs().getString(PREFIX + "performance", null), PerformanceMode.Auto)) }.getOrDefault(false)
+        runCatching { enumOf(prefs().getString(PREFIX + "performance", null), PerformanceMode.Auto).let { com.lagradost.desktop.platform.LowEnd.active(it) || tvLight(it) } }.getOrDefault(false)
 
     /** Whether High performance is chosen, read straight from the preferences (the start-up sizes the caches with it before [load] has run) */
     fun highPerformanceFromPrefs(): Boolean = runCatching { enumOf(prefs().getString(PREFIX + "performance", null), PerformanceMode.Auto) == PerformanceMode.Smooth }.getOrDefault(false)

@@ -39,7 +39,8 @@ object WindowGeometry {
         placement = state.placement,
         position = state.position,
         size = state.size,
-        skip = WinChrome.fullscreen || WinChrome.pip,
+        // TV mode fills the screen: the desktop window keeps its own place for the next start without it
+        skip = WinChrome.fullscreen || WinChrome.pip || com.lagradost.desktop.tv.TvMode.active,
     )
 
     /** Reads `window.properties` off the EDT during startup so [initialState] avoids disk I/O during composition. */
@@ -94,8 +95,16 @@ object WindowGeometry {
         }
     }
 
+    /** The window at the start. TV mode opens over the whole screen, and keeps the place it returns to when it is switched off */
+    fun initialState(): WindowState = desktopState().also { state ->
+        if (com.lagradost.desktop.tv.TvMode.active) {
+            // Windows: maximized until the borderless full screen of WinChrome takes over (ui.tv.TvWindow)
+            state.placement = if (WinChrome.portable) WindowPlacement.Fullscreen else WindowPlacement.Maximized
+        }
+    }
+
     /** The saved window if it is still visible on a screen, else 85% of the primary work area, centered */
-    fun initialState(): WindowState {
+    private fun desktopState(): WindowState {
         val areas = workAreas()
         val saved = load()
         val visible = saved?.first?.let { b ->

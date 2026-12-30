@@ -223,10 +223,10 @@ object WinChrome {
 
     /** The caption bar hides itself in full screen and, unless Settings > Look says otherwise, while the window is maximized (not in pip) */
     // (Linux: the bar is never hidden in a maximized window: there is no pointer watch at the top edge to bring it back)
-    val autoHides: Boolean get() = enabled && !portable && (fullscreen || (maximized && com.lagradost.desktop.ui.fluent.Appearance.hideTitleBar && !com.lagradost.desktop.ui.fluent.InputMode.touchUi)) && !pip && !keepBar
+    val autoHides: Boolean get() = !com.lagradost.desktop.tv.TvMode.active && enabled && !portable && (fullscreen || (maximized && com.lagradost.desktop.ui.fluent.Appearance.hideTitleBar && !com.lagradost.desktop.ui.fluent.InputMode.touchUi)) && !pip && !keepBar
 
     /** The title bar is a row of its own above the app (a window that is not full screen; a maximized one only when it is set to keep it) */
-    val windowedBar: Boolean get() = enabled && !fullscreen && !pip && !portableFullscreen && (portable || !maximized || keepBar || !com.lagradost.desktop.ui.fluent.Appearance.hideTitleBar || com.lagradost.desktop.ui.fluent.InputMode.touchUi)
+    val windowedBar: Boolean get() = !com.lagradost.desktop.tv.TvMode.active && enabled && !fullscreen && !pip && !portableFullscreen && (portable || !maximized || keepBar || !com.lagradost.desktop.ui.fluent.Appearance.hideTitleBar || com.lagradost.desktop.ui.fluent.InputMode.touchUi)
 
     /** Dev: a pretend pointer position (window px) used instead of the real pointer by [pollReveal] */
     @Volatile

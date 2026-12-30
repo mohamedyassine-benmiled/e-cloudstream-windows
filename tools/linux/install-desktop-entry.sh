@@ -18,5 +18,18 @@ Categories=AudioVideo;Video;Player;
 MimeType=x-scheme-handler/cloudstreamrepo;x-scheme-handler/cloudstreamapp;x-scheme-handler/cloudstreamsearch;x-scheme-handler/csshare;
 StartupWMClass=CloudStream
 EOF
+cat > "$apps/cloudstream-tv.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=CloudStream TV
+GenericName=TV media player
+Comment=Watch films, series and live TV with a remote
+Exec="$dir/bin/CloudStream" --tv
+Icon=$icon
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+Keywords=tv;remote;bigscreen;
+StartupWMClass=CloudStream
+EOF
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" || true
-echo "CloudStream added to the app menu ($apps/cloudstream.desktop)"
+echo "CloudStream added to the app menu ($apps/cloudstream.desktop, and cloudstream-tv.desktop for a TV)"

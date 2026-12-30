@@ -1700,6 +1700,23 @@ fun linuxDesktopEntry(execLine: String, iconName: String, extraLines: String = "
     append("MimeType=x-scheme-handler/cloudstreamrepo;x-scheme-handler/cloudstreamapp;x-scheme-handler/cloudstreamsearch;x-scheme-handler/csshare;\n")
     append("StartupWMClass=CloudStream\n")
     if (extraLines.isNotEmpty()) append(extraLines)
+    // TV mode from the right-click menu of the entry (an AppImage has one launcher only)
+    append("Actions=TV;\n\n[Desktop Action TV]\nName=TV mode\nExec=").append(execLine.removeSuffix(" %u")).append(" --tv\n")
+}
+
+/** The second launcher: the app in TV mode (full screen, made for a remote), which is the one to use in a TV shell such as Plasma Bigscreen */
+fun linuxTvDesktopEntry(execLine: String, iconName: String): String = buildString {
+    append("[Desktop Entry]\n")
+    append("Type=Application\n")
+    append("Name=CloudStream TV\n")
+    append("GenericName=TV media player\n")
+    append("Comment=Watch movies, series, anime and live TV with a remote\n")
+    append("Exec=").append(execLine).append(" --tv\n")
+    append("Icon=").append(iconName).append("\n")
+    append("Terminal=false\n")
+    append("Categories=AudioVideo;Video;Player;TV;\n")
+    append("Keywords=tv;remote;bigscreen;\n")
+    append("StartupWMClass=CloudStream\n")
 }
 
 fun fixLinuxImagePermissions(root: File) {
@@ -1778,6 +1795,7 @@ tasks.register("linuxDeb") {
             File(appsDir, "cloudstream.desktop").writeText(
                 linuxDesktopEntry("/opt/cloudstream/bin/CloudStream %u", "cloudstream"),
             )
+            File(appsDir, "cloudstream-tv.desktop").writeText(linuxTvDesktopEntry("/opt/cloudstream/bin/CloudStream", "cloudstream"))
             for (iconDir in listOf("usr/share/icons/hicolor/256x256/apps", "usr/share/pixmaps")) {
                 val targetIcon = File(stage, "$iconDir/cloudstream.png").apply { parentFile.mkdirs() }
                 icon.asFile.copyTo(targetIcon, overwrite = true)
@@ -1881,6 +1899,7 @@ tasks.register("linuxAppImage") {
             File(appDir, "cloudstream.desktop").writeText(desktop)
             val shareApps = File(appDir, "usr/share/applications").apply { mkdirs() }
             File(shareApps, "cloudstream.desktop").writeText(desktop)
+            File(shareApps, "cloudstream-tv.desktop").writeText(linuxTvDesktopEntry("AppRun", "cloudstream"))
             icon.asFile.copyTo(File(appDir, "cloudstream.png"), overwrite = true)
             icon.asFile.copyTo(File(appDir, ".DirIcon"), overwrite = true)
             val shareIcon = File(appDir, "usr/share/icons/hicolor/256x256/apps/cloudstream.png").apply { parentFile.mkdirs() }
@@ -1925,6 +1944,7 @@ tasks.register("linuxArch") {
             File(appsDir, "cloudstream.desktop").writeText(
                 linuxDesktopEntry("/opt/cloudstream/bin/CloudStream %u", "cloudstream"),
             )
+            File(appsDir, "cloudstream-tv.desktop").writeText(linuxTvDesktopEntry("/opt/cloudstream/bin/CloudStream", "cloudstream"))
             val iconTarget = File(stage, "usr/share/icons/hicolor/256x256/apps/cloudstream.png").apply { parentFile.mkdirs() }
             icon.asFile.copyTo(iconTarget, overwrite = true)
             val licTarget = File(stage, "usr/share/licenses/cloudstream/LICENSE").apply { parentFile.mkdirs() }
@@ -2006,6 +2026,9 @@ tasks.register("linuxRpm") {
             val desktopFile = File(topDir, "SOURCES/cloudstream.desktop").apply {
                 writeText(linuxDesktopEntry("/opt/cloudstream/bin/CloudStream %u", "cloudstream"))
             }
+            val tvDesktopFile = File(topDir, "SOURCES/cloudstream-tv.desktop").apply {
+                writeText(linuxTvDesktopEntry("/opt/cloudstream/bin/CloudStream", "cloudstream"))
+            }
             val spec = File(topDir, "SPECS/cloudstream.spec")
             spec.writeText(
                 """
@@ -2036,6 +2059,7 @@ tasks.register("linuxRpm") {
                 ln -s /opt/cloudstream/bin/CloudStream %{buildroot}/usr/bin/cloudstream
                 mkdir -p %{buildroot}/usr/share/applications
                 install -m 0644 "${desktopFile.absolutePath}" %{buildroot}/usr/share/applications/cloudstream.desktop
+                install -m 0644 "${tvDesktopFile.absolutePath}" %{buildroot}/usr/share/applications/cloudstream-tv.desktop
                 mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
                 install -m 0644 "${icon.asFile.absolutePath}" %{buildroot}/usr/share/icons/hicolor/256x256/apps/cloudstream.png
                 mkdir -p %{buildroot}/usr/share/licenses/cloudstream
@@ -2055,6 +2079,7 @@ tasks.register("linuxRpm") {
                 /opt/cloudstream
                 /usr/bin/cloudstream
                 /usr/share/applications/cloudstream.desktop
+                /usr/share/applications/cloudstream-tv.desktop
                 /usr/share/icons/hicolor/256x256/apps/cloudstream.png
                 %license /usr/share/licenses/cloudstream/LICENSE
                 """.trimIndent() + "\n",
