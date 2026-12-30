@@ -162,6 +162,16 @@ fun CatalogCardMenu(card: SearchResponse, content: @Composable () -> Unit) {
     }
 }
 
+/**
+ * The text of a card's Details dialog: its name and its address. The address is masked only when it holds an IPTV login (a saved login's host or
+ * user name, or an Xtream source); an ordinary title's address is shown as it is, even when it merely has the shape the log patterns mask.
+ */
+internal fun cardDetailsText(card: SearchResponse): String {
+    val url = card.url
+    val shown = if (com.lagradost.desktop.iptv.XtreamUrls.hasLogin(url, card.apiName)) com.lagradost.desktop.runtime.LogMask.mask(url) else url
+    return listOf(card.name, shown).joinToString("\n\n")
+}
+
 /** Built for the open context menu; Play and Open title page are immediately available while library status loads off the EDT */
 private fun cardEntries(card: SearchResponse, libraryState: Pair<WatchType, Boolean>?): List<MenuEntry> {
     val ctx = DesktopBootstrap.activity
@@ -169,8 +179,7 @@ private fun cardEntries(card: SearchResponse, libraryState: Pair<WatchType, Bool
         add(MenuItem("Play", Icons.Play) { Navigator.openDetails(card, START_ACTION_RESUME_LATEST, null) })
         add(MenuItem("Open title page", Icons.Info) { Navigator.openDetails(card) })
         add(MenuItem("Details", Icons.Info) {
-            // masked: an IPTV entry saved before the update can still have its login written in the address
-            Overlays.message(card.apiName, listOf(card.name, com.lagradost.desktop.runtime.LogMask.mask(card.url)).joinToString("\n\n"))
+            Overlays.message(card.apiName, cardDetailsText(card))
         })
         if (libraryState != null) {
             val (status, favourite) = libraryState

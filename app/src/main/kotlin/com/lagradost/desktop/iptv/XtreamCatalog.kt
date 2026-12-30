@@ -496,14 +496,20 @@ internal object XtreamLists {
     /**
      * A password edit keeps the identity of a login, so the lists read for its previous revision stay valid: readers on the old ones go on with
      * the new revision, reads started for the old revision are stopped and never land, and the next refresh starts from the new revision.
+     * Stopped reads give their progress back (a cancelled job's finally skips it, as its revision is no longer current) and the kinds they were
+     * reading are returned so the caller can start them again with the new revision.
      */
-    internal fun onPlaylistEdited(id: String, oldRev: Long, newRev: Long) {
-        val jobs = ArrayList<Deferred<XtreamCatalog>>()
-        synchronized(running) { XtreamKind.entries.forEach { kind -> running.remove("${key(id, kind)}@$oldRev")?.let(jobs::add) } }
-        jobs.forEach { it.cancel() }
+    internal fun onPlaylistEdited(id: String, oldRev: Long, newRev: Long): Set<XtreamKind> {
+        val jobs = ArrayList<Pair<XtreamKind, Deferred<XtreamCatalog>>>()
+        synchronized(running) {
+            XtreamKind.entries.forEach { kind -> running.remove("${key(id, kind)}@$oldRev")?.let { jobs += kind to it } }
+        }
+        jobs.forEach { it.second.cancel() }
+        jobs.forEach { progress.remove(key(id, it.first)) }
         synchronized(lock) {
             XtreamKind.entries.forEach { kind -> open[key(id, kind)]?.takeIf { it.rev == oldRev }?.rev = newRev }
         }
+        return jobs.mapTo(LinkedHashSet()) { it.first }
     }
 
     fun forget(id: String) {

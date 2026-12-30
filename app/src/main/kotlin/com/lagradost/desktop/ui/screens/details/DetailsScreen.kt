@@ -311,8 +311,11 @@ private fun LoadingPage(route: Route.Details, retry: () -> Unit) {
     }
 }
 
+/** Whether a title page (error page and menu) may hand [url] to the browser: never an address that holds an IPTV login */
+internal fun detailsCanOpenInBrowser(url: String, source: String?): Boolean = url.startsWith("http") && !com.lagradost.desktop.iptv.XtreamUrls.hasLogin(url, source)
+
 @Composable
-private fun FailurePage(route: Route.Details, message: String, retry: () -> Unit) {
+internal fun FailurePage(route: Route.Details, message: String, retry: () -> Unit) {
     val c = Fluent.colors
     // the poster the page was opened with, soft, behind the words (the same picture the loading page had); the words and the buttons stand in the middle
     val backdropScrim = remember(c.dark, c.bg) {
@@ -354,7 +357,7 @@ private fun FailurePage(route: Route.Details, message: String, retry: () -> Unit
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Button("Try again", retry, kind = ButtonKind.Accent, icon = Icons.Refresh)
-                if (route.url.startsWith("http")) Button("Open in browser", { DesktopPlatform.openExternalBrowser(route.url) }, icon = Icons.OpenInNewWindow)
+                if (detailsCanOpenInBrowser(route.url, route.apiName)) Button("Open in browser", { DesktopPlatform.openExternalBrowser(route.url) }, icon = Icons.OpenInNewWindow)
                 Button("Back", { Navigator.back() })
             }
         }
@@ -1521,8 +1524,9 @@ private fun ActionRow(
             com.lagradost.desktop.ui.fluent.GlassCircleButton(Icons.More, "More", { moreOpen = true }, size = 50.dp)
             if (moreOpen) {
                 val url = d.url
+                val shareApi = d.apiName.str()?.takeIf { it.isNotBlank() } ?: routeApiName.takeIf { it.isNotBlank() }
                 // a link with the login of an IPTV service in it is never copied, shared or opened in a browser from here
-                val urlHasLogin = com.lagradost.desktop.iptv.XtreamUrls.hasLogin(url)
+                val urlHasLogin = com.lagradost.desktop.iptv.XtreamUrls.hasLogin(url, shareApi)
                 MenuFlyout(
                     buildList {
                         // the links of what Play opens are fetched again (an episode has this in its right-click / three dots menu too)
@@ -1539,8 +1543,7 @@ private fun ActionRow(
                                 vm.toggleSubscriptionStatus(ctx) { new -> if (new != null) Toasts.show(if (new) "You will be told about new episodes" else "Notifications turned off", false) }
                             })
                         }
-                        if (url.startsWith("http") && !urlHasLogin) add(MenuItem("Open in browser", Icons.OpenInNewWindow) { DesktopPlatform.openExternalBrowser(url) })
-                        val shareApi = d.apiName.str()?.takeIf { it.isNotBlank() } ?: routeApiName.takeIf { it.isNotBlank() }
+                        if (detailsCanOpenInBrowser(url, shareApi)) add(MenuItem("Open in browser", Icons.OpenInNewWindow) { DesktopPlatform.openExternalBrowser(url) })
                         if (shareApi != null && url.isNotBlank() && !urlHasLogin) {
                             add(MenuItem("Copy share link", Icons.Share) {
                                 val shareUrl = com.lagradost.desktop.platform.ShareLinks.buildRedirectUrl(shareApi, url)

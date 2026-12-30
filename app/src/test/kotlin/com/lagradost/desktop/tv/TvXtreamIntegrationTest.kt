@@ -640,8 +640,7 @@ class TvXtreamIntegrationTest {
         assertEquals(listOf("iptv://${p.id}/episode/4001.mkv", "iptv://${p.id}/episode/4002.mp4"), eps.map { it.data })
         assertTrue(eps.all { it.tvType == TvType.TvSeries && !it.tvType.isMovieType() && !it.tvType.isLiveStream() })
         // the ids the title model gave the episodes are the stream-id ids (the provider's renumbering cannot move saved progress)
-        val titleId = "iptv-${p.id}-series-3001".hashCode()
-        assertEquals(listOf("4001", "4002").map { IptvIds.episodeId(titleId, "iptv://${p.id}/episode/$it.mkv") }, eps.map { it.id })
+        assertEquals(listOf("4001", "4002").map { IptvIds.episodeId("iptv://${p.id}/episode/$it.mkv") }, eps.map { it.id })
         assertEquals(2, eps.map { it.id }.toSet().size)
         // the second season's episode is the stream 4003's id (the provider's third episode)
         svm.changeSeason(2)
@@ -649,7 +648,7 @@ class TvXtreamIntegrationTest {
             val list = (svm.episodes.value as? Resource.Success)?.value
             list != null && list.size == 1 && list[0].data == "iptv://${p.id}/episode/4003.mp4"
         }
-        assertEquals(IptvIds.episodeId(titleId, "iptv://${p.id}/episode/4003.mp4"), (svm.episodes.value as Resource.Success).value.single().id)
+        assertEquals(IptvIds.episodeId("iptv://${p.id}/episode/4003.mp4"), (svm.episodes.value as Resource.Success).value.single().id)
         svm.changeSeason(1)
         waitFor("season 1 of the series") { (svm.episodes.value as? Resource.Success)?.value?.size == 2 }
         // no saved progress: the Play button takes the first episode

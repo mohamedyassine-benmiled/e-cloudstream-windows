@@ -68,6 +68,34 @@ import java.util.zip.GZIPInputStream
  * more sources ("Name · Movies", "Name · Series"), so that a list of 100,000 films is read only by who opens it. Kept in the app preferences;
  * added and removed in Settings > Extensions and sources > Stremio add-ons, TV playlists and torrents.
  */
+/**
+ * One old password of an Xtream login, as much as is needed to work out the number an earlier version saved a live channel under: that version
+ * put the login of the time into the channel's address (`<server>/live/<user>/<old pass>/<id>.m3u8`) and the app numbers a title by the Java
+ * hash of the address with its slashes removed. [prefixHash] is the hash of everything before the channel id (slashes removed); folding
+ * `"<id>.<ext>"` into it gives the old number of any channel, for any profile and without the channel list. Nothing of the old password or
+ * address is kept.
+ */
+data class LegacyLive(val prefixHash: Int, val extensions: List<String> = DEFAULT_EXTENSIONS) {
+    override fun toString() = "LegacyLive($prefixHash)"
+
+    /** The numbers an earlier version may have saved channel [id] under with this old password */
+    fun numbers(id: String): List<Int> = extensions.map { ext ->
+        var h = prefixHash
+        for (c in "$id.$ext") h = 31 * h + c.code
+        h
+    }
+
+    companion object {
+        val DEFAULT_EXTENSIONS = listOf("m3u8", "ts")
+
+        /** The entry for the password [p] had before it was changed */
+        fun of(p: IptvPlaylist): LegacyLive {
+            val prefix = "${p.url.trimEnd('/')}/live/${Xtream.pathPart(p.user.orEmpty())}/${Xtream.pathPart(p.pass.orEmpty())}/"
+            return LegacyLive(prefix.replace("/", "").hashCode())
+        }
+    }
+}
+
 data class IptvPlaylist(
     val id: String,
     val name: String,
@@ -83,11 +111,10 @@ data class IptvPlaylist(
     val movies: Boolean? = null,
     val series: Boolean? = null,
     /**
-     * Xtream: live channels that keep the number an earlier version saved them under. That version put the login of the time into the channel's
-     * address and the app numbers a title by a hash of that address; after a password change the old address can no longer be made, so its
-     * number is kept here (channel id -> the number). No password, old or new, is stored for this.
+     * Xtream: one entry for each old password the login has had, so that live channels saved by an earlier version under the number of their
+     * address with that password keep it. Holds only a hash prefix and the extensions, never a password or an address.
      */
-    val legacyLive: Map<String, Int> = emptyMap(),
+    val legacyLive: List<LegacyLive> = emptyList(),
 ) {
     val xtream: Boolean get() = user != null && pass != null
 
@@ -98,14 +125,20 @@ data class IptvPlaylist(
         user?.let { o.put("user", it) }; pass?.let { o.put("pass", it) }
         account?.let { o.put("account", it.toJson()) }
         live?.let { o.put("live", it) }; movies?.let { o.put("movies", it) }; series?.let { o.put("series", it) }
-        if (legacyLive.isNotEmpty()) o.put("legacyLive", JSONObject(LinkedHashMap<String, Any>(legacyLive)))
+        if (legacyLive.isNotEmpty()) o.put("legacyLive", JSONArray(legacyLive.map { e ->
+            JSONObject().put("prefix", e.prefixHash).put("ext", JSONArray(e.extensions))
+        }))
     }
 
     companion object {
         fun fromJson(o: JSONObject): IptvPlaylist {
-            val legacy = LinkedHashMap<String, Int>()
-            o.optJSONObject("legacyLive")?.let { jo ->
-                for (k in jo.keys()) if (jo.opt(k) is Number) legacy[k] = jo.optInt(k)
+            val legacy = ArrayList<LegacyLive>()
+            o.optJSONArray("legacyLive")?.let { a ->
+                for (i in 0 until a.length()) runCatching {
+                    val e = a.getJSONObject(i)
+                    val ext = e.optJSONArray("ext")?.let { x -> (0 until x.length()).map { x.getString(it) } }?.filter { it.isNotBlank() }
+                    legacy += LegacyLive(e.getInt("prefix"), ext?.takeIf { it.isNotEmpty() } ?: LegacyLive.DEFAULT_EXTENSIONS)
+                }
             }
             return IptvPlaylist(
                 o.getString("id"), o.optString("name"), o.getString("url"),
@@ -156,16 +189,20 @@ internal data class IptvAddress(val playlist: String, val kind: String, val id: 
 /**
  * What an IPTV title or episode is saved under (progress, Continue Watching, downloads). The engine's own episode number is made of the season
  * and the episode's displayed number; for IPTV that would move a saved position to another episode when the provider adds or reorders episodes.
- * An episode of an Xtream login is therefore identified by its stream id, which the provider never changes.
+ * An episode of an Xtream login is therefore identified by its playlist and stream id, which the provider never changes.
  */
 internal object IptvIds {
-    /** The stable saved id of an IPTV episode, or null when [data] is not one (every other provider keeps the engine's own id) */
-    fun episodeId(mainId: Int, data: String): Int? {
+    /**
+     * The stable saved id of an IPTV episode, or null when [data] is not one (every other provider keeps the engine's own id). It is the first
+     * four bytes of the SHA-256 of `playlist|episode|streamId`: adding the title's own number to a stream id let neighbouring title numbers
+     * collide (the same saved place, watched mark and download for an episode of one series and an episode of the next).
+     */
+    fun episodeId(data: String): Int? {
         val a = IptvAddress.parse(data) ?: return null
         if (a.kind != IptvAddress.EPISODE) return null
-        // stream ids are numbers on Xtream panels; anything else (or a huge number) is folded into 32 bits
-        val stream = a.id.toLongOrNull()?.let { (it and 0xFFFFFFFFL).toInt() } ?: "${a.playlist}|${a.id}".hashCode()
-        return mainId + stream
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest("${a.playlist}|${IptvAddress.EPISODE}|${a.id}".toByteArray(Charsets.UTF_8))
+        return ((digest[0].toInt() and 0xFF) shl 24) or ((digest[1].toInt() and 0xFF) shl 16) or
+            ((digest[2].toInt() and 0xFF) shl 8) or (digest[3].toInt() and 0xFF)
     }
 }
 
@@ -188,12 +225,46 @@ internal object XtreamUrls {
     private val userParam = Regex("""[?&]username=""", RegexOption.IGNORE_CASE)
     private val passParam = Regex("""[?&]password=""", RegexOption.IGNORE_CASE)
 
-    /** True for a stream address of an Xtream panel or an API call (player_api.php, get.php, xmltv.php) that carries the user name and password */
-    fun hasLogin(url: String): Boolean {
+    /**
+     * The broad shape of a stream address of an Xtream panel or an API call (player_api.php, get.php, xmltv.php) that may carry a login. For
+     * logs only: ordinary addresses such as https://example.com/series/breaking-bad/season-1/3 match it too. Copy, share and open decisions use
+     * [hasLogin].
+     */
+    fun looksLikeLogin(url: String): Boolean {
         val u = url.trim()
         if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) return false
         if (folder.matches(u) || timeshift.matches(u) || short.matches(u)) return true
         return userParam.containsMatchIn(u) && passParam.containsMatchIn(u)
+    }
+
+    /**
+     * True when [url] carries the login of a saved Xtream source and must stay off the clipboard, share links and the browser. [source] is the
+     * provider the link was played from, when known. The shape alone is not enough: the address must be on the host of a saved Xtream login, or
+     * have a saved login's user name in its path (or its username query), or come from an Xtream source.
+     */
+    fun hasLogin(url: String, source: String? = null): Boolean {
+        if (!source.isNullOrBlank()) {
+            val api = runCatching { APIHolder.getApiFromNameNull(source) }.getOrNull() as? IptvApi
+            if (api != null && IptvPlaylists.find(api.playlistId)?.xtream == true) return true
+        }
+        if (!looksLikeLogin(url)) return false
+        val logins = savedLogins()
+        if (logins.isEmpty()) return false
+        val u = url.trim().toHttpUrlOrNull() ?: return false
+        if (logins.any { it.url.trim().toHttpUrlOrNull()?.host.equals(u.host, ignoreCase = true) }) return true
+        return logins.any { p ->
+            val user = p.user?.takeIf { it.isNotEmpty() } ?: return@any false
+            u.pathSegments.any { it == user } || u.queryParameter("username") == user
+        }
+    }
+
+    /** The saved Xtream logins (none before the app runtime is up) */
+    private fun savedLogins(): List<IptvPlaylist> {
+        if (!AndroidRuntime.isInitialized) return emptyList()
+        return runCatching {
+            IptvPlaylists.load()
+            IptvPlaylists.snapshot().filter { it.xtream }
+        }.getOrDefault(emptyList())
     }
 
     /**
@@ -282,6 +353,9 @@ object IptvPlaylists {
 
     fun find(id: String): IptvPlaylist? = synchronized(listLock) { playlists.firstOrNull { it.id == id } }
 
+    /** A copy of the saved playlists, safe to read from any thread */
+    internal fun snapshot(): List<IptvPlaylist> = synchronized(listLock) { playlists.toList() }
+
     /**
      * True for a source whose login allows only one or two streams at once (or does not say): a second player for the pictures of the seek bar
      * would take the place of the film, or have the server cut it off.
@@ -296,12 +370,7 @@ object IptvPlaylists {
      * True for a stream of an Xtream login: its address has the user name and password written into it, so copying or sharing it would hand
      * the login to whoever reads the clipboard (or the browser it was opened in). [source] is the provider the link was played from, when known.
      */
-    fun isXtreamLink(source: String?, url: String): Boolean {
-        if (XtreamUrls.hasLogin(url)) return true
-        if (source.isNullOrBlank()) return false
-        val api = APIHolder.getApiFromNameNull(source) as? IptvApi ?: return false
-        return find(api.playlistId)?.xtream == true
-    }
+    fun isXtreamLink(source: String?, url: String): Boolean = XtreamUrls.hasLogin(url, source)
 
     // ------------------------------------------------------------------ Xtream logins
 
@@ -371,34 +440,46 @@ object IptvPlaylists {
                 break
             } catch (e: XtreamException) {
                 if (problem == null) problem = e
-                // another address is tried only when nothing at this one said anything about the login
-                if (e.problem != XtreamProblem.Unreachable && e.problem != XtreamProblem.NotXtream && e.problem != XtreamProblem.ServerError) throw e
+                // another address is tried only when nothing at this one said anything about the login; a timeout says nothing about it either
+                // (and a bare address that timed out over https:// must still get the hint about typing http://)
+                if (e.problem != XtreamProblem.Unreachable && e.problem != XtreamProblem.NotXtream &&
+                    e.problem != XtreamProblem.ServerError && e.problem != XtreamProblem.Timeout
+                ) throw e
             }
             // a bare address is only tried over https://: never quietly again over http:// with the login in plain text
             if (account == null) throw login.httpsOnly(problem!!)
             // one after the other: many logins allow one connection. A part the server does not answer is not known yet, not missing.
             suspend fun categories(kind: XtreamKind) = try { Xtream.categories(probe, kind.categories).size } catch (_: XtreamException) { null }
-            val movies = categories(XtreamKind.Movies)
-            val series = categories(XtreamKind.Series)
+            val movieCategories = categories(XtreamKind.Movies)
+            val seriesCategories = categories(XtreamKind.Series)
             // read on the side: the channels shown now stay until this sign-in has worked (null: could not be read, says nothing about whether there are any)
             val live: Channels.Reading? = try { Channels.probe(probe) } catch (e: XtreamException) {
-                if ((movies ?: 0) + (series ?: 0) == 0) throw e
+                if ((movieCategories ?: 0) + (seriesCategories ?: 0) == 0) throw e
                 null
             }
             val channels = live?.channels?.size ?: 0
-            if (channels == 0 && movies == 0 && series == 0) {
+            if (channels == 0 && (movieCategories ?: 0) == 0 && (seriesCategories ?: 0) == 0) {
                 return Result.failure(IllegalStateException("The login works, but it has no channels, movies or series"))
             }
+            // an empty (or failed) category answer is not proof that a section the login offered before is gone: only a list that was read and
+            // came back empty turns films or series off (XtreamLists.offers). A new login keeps them offered until that read.
+            val movies = if ((movieCategories ?: 0) > 0) true else before?.movies
+            val series = if ((seriesCategories ?: 0) > 0) true else before?.series
             // after a password change the address an earlier version saved channels under cannot be made any more (it had the old password in it):
-            // remember which channels have data saved under such a number, so their bookmarks and progress stay theirs (the number only, no password)
-            val legacy = if (before != null && before.xtream && before.pass != login.pass && live != null) legacyLiveKeys(before, live.channels) else emptyMap()
+            // keep, for the old password only, the hash prefix and extensions that give any channel's old number. No password, address, profile or
+            // channel list is needed for another channel, another profile or when the channel list could not be read.
+            val legacy = if (before != null && before.xtream && before.pass != login.pass) listOf(LegacyLive.of(before)) else emptyList()
             var newRev = 0L
             val saved = synchronized(listLock) {
+                // an older sign-in (started before a password edit or another Refresh) must not write its stale password back
+                if (editing != null && revision(id) != oldRev) {
+                    return Result.failure(IllegalStateException("This login was changed in the meantime. Try again."))
+                }
                 if (taken(probe.url)) return Result.failure(already)
                 val filled = probe.copy(
-                    account = account, movies = movies?.let { it > 0 } ?: before?.movies, series = series?.let { it > 0 } ?: before?.series,
+                    account = account, movies = movies, series = series,
                     live = live?.let { it.channels.isNotEmpty() } ?: before?.live,
-                    legacyLive = before?.legacyLive.orEmpty() + legacy,
+                    legacyLive = (before?.legacyLive.orEmpty() + legacy).distinctBy { it.prefixHash },
                 )
                 val at = playlists.indexOfFirst { it.id == id }
                 val kept = if (editing != null) {
@@ -411,9 +492,11 @@ object IptvPlaylists {
                 kept
             }
             // from here on only the new revision counts: reads, guide lookups and updates started before it may not land any more
-            if (before != null) XtreamLists.onPlaylistEdited(id, oldRev, newRev)
+            val cancelled = if (before != null) XtreamLists.onPlaylistEdited(id, oldRev, newRev) else emptySet()
             if (live != null && live.channels.isNotEmpty()) Channels.publish(id, newRev, live)
             syncProviders()
+            // a film or series list read the edit stopped goes on with the revised login (it was already being read, so this is not a prefetch)
+            for (kind in cancelled) XtreamLists.refresh(saved, kind)
             if (prefetch) {
                 for ((kind, some) in listOf(XtreamKind.Movies to saved.movies, XtreamKind.Series to saved.series)) {
                     // Refresh reads both lists again, even when they are here or were found empty before (the server may have changed in between);
@@ -422,29 +505,11 @@ object IptvPlaylists {
                     if (forceLists || XtreamLists.peek(id, kind) == null) XtreamLists.refresh(saved, kind)
                 }
             }
-            Result.success(SignedIn(saved, channels, movies ?: 0, series ?: 0))
+            Result.success(SignedIn(saved, channels, movieCategories ?: 0, seriesCategories ?: 0))
         } catch (e: XtreamException) {
             Result.failure(e)
         }
     }
-
-    /** Channels whose data an earlier version saved under the address that had the old password in it: channel id -> the number it was saved under */
-    private fun legacyLiveKeys(before: IptvPlaylist, channels: List<IptvChannel>): Map<String, Int> {
-        val out = LinkedHashMap<String, Int>()
-        for (c in channels) {
-            val a = IptvAddress.parse(c.url)?.takeIf { it.kind == IptvAddress.LIVE } ?: continue
-            if (a.id in before.legacyLive) continue
-            val old = runCatching { Xtream.streamUrl(before, "live", a.id, "m3u8") }.getOrNull() ?: continue
-            val number = old.replace("/", "").hashCode()
-            if (hasSavedLive(number)) out[a.id] = number
-        }
-        return out
-    }
-
-    private fun hasSavedLive(number: Int): Boolean = runCatching {
-        DataStoreHelper.getResultWatchState(number) != WatchType.NONE || DataStoreHelper.getFavoritesData(number) != null ||
-            DataStoreHelper.getLastWatched(number) != null || DataStoreHelper.getViewPos(number) != null || DataStoreHelper.getBookmarkedData(number) != null
-    }.getOrDefault(false)
 
     /** Asks the server about the login again and reads both lists again, even when they were read before (the Refresh button) */
     suspend fun refresh(id: String): Result<SignedIn> {
@@ -997,11 +1062,11 @@ internal object Guide {
         }
     }
 
-    suspend fun shows(p: IptvPlaylist, c: IptvChannel): List<Show> {
+    suspend fun shows(p: IptvPlaylist, c: IptvChannel, deadline: Long = Long.MAX_VALUE): List<Show> {
         val rev = IptvPlaylists.revision(p.id)
         val g = locks.getOrPut(p.id) { Mutex() }.withLock {
             val now = System.currentTimeMillis()
-            cache[p.id]?.takeIf { it.rev == rev && now - it.at < 6 * 3_600_000L } ?: read(p).let { l ->
+            cache[p.id]?.takeIf { it.rev == rev && now - it.at < 6 * 3_600_000L } ?: read(p, deadline = deadline).let { l ->
                 // a guide that could not be read (all downloads failed) is asked again in 10 minutes, not in 6 hours
                 if (l.byId.isEmpty()) Loaded(now - 6 * 3_600_000L + 10 * 60_000L, l.byId, l.idByName, rev) else l.copy(rev = rev)
             }.also {
@@ -1023,25 +1088,36 @@ internal object Guide {
     private const val SHORT_TTL = 5 * 60_000L
     private val short = ConcurrentHashMap<String, Pair<Long, List<Show>>>()
 
+    /** How long the short guide request may take (seconds; tests shorten it) */
+    internal var shortGuideSeconds: Long = 8
+    /** How long guide work may take on a channel's page altogether (seconds; tests shorten it) */
+    internal var channelSeconds: Long = 8
+
     /** How many short "now and next" answers are kept for a playlist (a removed or edited login keeps none for its old revision) */
     internal fun shortEntries(id: String): Int = short.keys.count { it.startsWith("$id|") }
 
     /**
      * What is on a channel now and next. An Xtream server answers that for one channel with a few lines; its whole guide, often over 100 MB, is
-     * only read when it does not.
+     * only read when it answers the short guide with something unusable. A short guide that stalls gives no guide: the full file would hold the
+     * channel page far past its time limit.
      */
-    suspend fun nowAndNext(p: IptvPlaylist, c: IptvChannel): List<Show> {
+    suspend fun nowAndNext(p: IptvPlaylist, c: IptvChannel, deadline: Long = Long.MAX_VALUE): List<Show> {
         val id = IptvAddress.parse(c.url)?.id
-        if (!p.xtream || id == null) return shows(p, c)
+        if (!p.xtream || id == null) return shows(p, c, deadline)
         val rev = IptvPlaylists.revision(p.id)
         cache[p.id]?.takeIf { it.rev == rev }?.of(c)?.takeIf { it.isNotEmpty() }?.let { return it }
         val now = System.currentTimeMillis()
         // keyed by playlist and revision: a removed or edited login never sees an answer fetched with the login before
         val key = "${p.id}|$rev|${c.url}"
         short[key]?.takeIf { now - it.first < SHORT_TTL }?.let { return it.second }
-        val got = try { Xtream.shortGuide(p, id) } catch (e: XtreamException) {
-            if (c.tvgId == null || (e.problem != XtreamProblem.ServerError && e.problem != XtreamProblem.NotXtream && e.problem != XtreamProblem.Timeout)) return emptyList()
-            return shows(p, c)
+        // [deadline] bounds all guide work for the page: the short request gets what is left of it (whole seconds, at least one)
+        val left = if (deadline == Long.MAX_VALUE) Long.MAX_VALUE else deadline - now
+        if (left <= 0L) return emptyList()
+        val budget = if (left == Long.MAX_VALUE) shortGuideSeconds else minOf(shortGuideSeconds, (left + 999L) / 1000L).coerceAtLeast(1L)
+        val got = try { Xtream.shortGuide(p, id, budget) } catch (e: XtreamException) {
+            if (e.problem == XtreamProblem.Timeout) return emptyList()
+            if (c.tvgId == null || (e.problem != XtreamProblem.ServerError && e.problem != XtreamProblem.NotXtream)) return emptyList()
+            return shows(p, c, deadline)
         }
         if (IptvPlaylists.revision(p.id) != rev) return got
         if (short.size >= 200) short.entries.removeIf { now - it.value.first >= SHORT_TTL }
@@ -1054,11 +1130,12 @@ internal object Guide {
         p: IptvPlaylist,
         maxRawBytes: Long = MAX_GUIDE_BYTES,
         maxUncompressedBytes: Long = MAX_GUIDE_UNCOMPRESSED_BYTES,
+        deadline: Long = Long.MAX_VALUE,
     ): Loaded {
         val channels = runCatching { Channels.of(p) }.getOrDefault(emptyList())
         val wantedIds = if (channels.isNotEmpty()) channels.mapNotNullTo(HashSet()) { it.tvgId } else null
         val wantedNormNames = if (channels.isNotEmpty()) channels.mapTo(HashSet()) { norm(it.name) } else null
-        return readFromUrls(p, Channels.guides(p), maxRawBytes, maxUncompressedBytes, wantedIds, wantedNormNames)
+        return readFromUrls(p, Channels.guides(p), maxRawBytes, maxUncompressedBytes, wantedIds, wantedNormNames, deadline)
     }
 
     internal suspend fun readFromUrls(
@@ -1068,6 +1145,7 @@ internal object Guide {
         maxUncompressedBytes: Long = MAX_GUIDE_UNCOMPRESSED_BYTES,
         wantedIds: Set<String>? = null,
         wantedNormNames: Set<String>? = null,
+        deadline: Long = Long.MAX_VALUE,
     ): Loaded = withContext(Dispatchers.IO) {
         val byId = HashMap<String, MutableList<Show>>()
         val idByName = HashMap<String, String>()
@@ -1076,6 +1154,9 @@ internal object Guide {
         val to = System.currentTimeMillis() + 24 * 3_600_000L
         val filtering = wantedIds != null && wantedNormNames != null
         for (url in urls.take(3)) runCatching {
+            // a guide read for a channel page has a deadline: what is left of it bounds this download, and none is started once it passed
+            val left = if (deadline == Long.MAX_VALUE) Long.MAX_VALUE else deadline - System.currentTimeMillis()
+            if (left <= 0L) throw IOException("guide time limit reached")
             val (fetchClient, targetUrl) = if (PrivateNetworkHttp.isAllowedHttpUrl(url)) {
                 client to PrivateNetworkHttp.requireAllowedHttpUrl(url)
             } else {
@@ -1083,6 +1164,7 @@ internal object Guide {
                     ?: throw PrivateNetworkBlockedException("Blocked private-network guide URL")
                 sameOriginXtreamClient(lanXtream) to lanXtream
             }
+            val timedClient = if (left == Long.MAX_VALUE) fetchClient else fetchClient.newBuilder().callTimeout(left, TimeUnit.MILLISECONDS).build()
             val request = Request.Builder()
                 .url(targetUrl)
                 .header("User-Agent", IptvPlaylists.USER_AGENT)
@@ -1090,7 +1172,7 @@ internal object Guide {
             val guideById = HashMap<String, MutableList<Show>>()
             val guideIdByName = HashMap<String, String>()
             val matchedIds = if (filtering) HashSet<String>() else null
-            fetchClient.newCall(request).execute().use { response ->
+            timedClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("Guide server answered HTTP ${response.code}")
                 val body = response.body
                 val declaredLength = body.contentLength()
@@ -1405,29 +1487,37 @@ class IptvApi(val playlistId: String, displayName: String, val section: IptvSect
 
     /**
      * The key an earlier version kept this channel under (its real address, with the login of the time in it), when something was saved there: a
-     * bookmark stays one. With the password it was made with the address can still be written; after a password change the login keeps only the
-     * number the data is saved under ([IptvPlaylist.legacyLive], no old password), and a key hashing to that number stands in for the old address.
+     * bookmark stays one. With the password it was made with the address can still be written; after a password change the login keeps a hash
+     * prefix per old password ([IptvPlaylist.legacyLive], no old password) that gives the number the data was saved under for any channel, and a
+     * key hashing to that number stands in for the old address.
      */
     private fun savedBefore(p: IptvPlaylist, a: IptvAddress): String? {
-        val candidates = listOfNotNull(
-            p.legacyLive[a.id]?.let { XtreamUrls.keyWithHash(it) },
-            Xtream.streamUrl(p, "live", a.id, "m3u8"),
-        )
-        return candidates.firstOrNull { savedLive(it) }
+        // an old password's prefix hash and the channel id give the number the earlier version saved it under, for any channel and profile
+        for (e in p.legacyLive) for (n in e.numbers(a.id)) if (savedLiveNumber(n)) return XtreamUrls.keyWithHash(n)
+        val today = Xtream.streamUrl(p, "live", a.id, "m3u8")
+        return today.takeIf { savedLive(today) }
     }
 
     /** True when the app has a bookmark, library entry, favourite or progress saved under the title number a [key] makes */
-    private fun savedLive(key: String): Boolean {
-        val id = key.replace("/", "").hashCode()
-        return runCatching {
-            DataStoreHelper.getResultWatchState(id) != WatchType.NONE || DataStoreHelper.getFavoritesData(id) != null || DataStoreHelper.getLastWatched(id) != null ||
-                DataStoreHelper.getViewPos(id) != null || DataStoreHelper.getBookmarkedData(id) != null
-        }.getOrDefault(false)
-    }
+    private fun savedLive(key: String): Boolean = savedLiveNumber(key.replace("/", "").hashCode())
+
+    private fun savedLiveNumber(id: Int): Boolean = runCatching {
+        DataStoreHelper.getResultWatchState(id) != WatchType.NONE || DataStoreHelper.getFavoritesData(id) != null || DataStoreHelper.getLastWatched(id) != null ||
+            DataStoreHelper.getViewPos(id) != null || DataStoreHelper.getBookmarkedData(id) != null
+    }.getOrDefault(false)
 
     private suspend fun channel(p: IptvPlaylist, c: IptvChannel, key: String): LoadResponse {
         val now = System.currentTimeMillis()
-        val shows = runCatching { Guide.nowAndNext(p, c) }.getOrDefault(emptyList()).filter { it.stop > now }
+        // the guide is a nicety: what is on now and next gets a short, bounded time (its own downloads are cut at the deadline) and must never
+        // keep the channel from opening
+        val budgetMs = Guide.channelSeconds.coerceAtLeast(1L) * 1000L
+        val shows = try {
+            withTimeoutOrNull(budgetMs + 250L) { Guide.nowAndNext(p, c, now + budgetMs) }.orEmpty().filter { it.stop > now }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyList()
+        }
         val clock = HH_MM_FORMATTER.withZone(java.time.ZoneId.systemDefault())
         fun at(ms: Long) = clock.format(java.time.Instant.ofEpochMilli(ms))
         val plot = shows.take(4).mapIndexed { i, s ->

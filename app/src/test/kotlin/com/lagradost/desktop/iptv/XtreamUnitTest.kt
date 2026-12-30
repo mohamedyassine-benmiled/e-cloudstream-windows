@@ -188,7 +188,7 @@ class XtreamLoginTest {
 /** Addresses that must never be put on the clipboard or shared: the login of an Xtream service is written into them */
 class XtreamUrlsTest {
     @Test
-    fun recognisesXtreamAddressesWithALoginInThem() {
+    fun recognisesTheBroadShapeOfXtreamAddressesForLogs() {
         val withLogin = listOf(
             "http://tv.example.com:8080/live/alice/SuperSecret1/101.m3u8",
             "https://tv.example.com/movie/alice/SuperSecret1/2001.mkv",
@@ -203,11 +203,11 @@ class XtreamUrlsTest {
             "http://tv.example.com/xmltv.php?password=SuperSecret1&username=alice",
             "  https://tv.example.com/movie/alice/SuperSecret1/2001.mkv  ",
         )
-        for (u in withLogin) assertTrue(XtreamUrls.hasLogin(u), u)
+        for (u in withLogin) assertTrue(XtreamUrls.looksLikeLogin(u), u)
     }
 
     @Test
-    fun leavesOrdinaryLinksCopyable() {
+    fun ordinaryLinksAreNotLoginsEvenWhenTheLogPatternMatchesThem() {
         // streams, pages and links of other providers, including shapes that only look a little like a panel's
         val ordinary = listOf(
             "https://cdn.example/video/12345.mp4",
@@ -226,6 +226,16 @@ class XtreamUrlsTest {
             "",
         )
         for (u in ordinary) assertFalse(XtreamUrls.hasLogin(u), u)
+        // these two match the broad log pattern, but with no saved login on their host or with their user name they are ordinary links:
+        // they stay copyable and openable, and the card Details dialog shows them in full (see cardDetailsText in the panel tests)
+        val lookalikes = listOf(
+            "https://example.com/series/breaking-bad/season-1/3",
+            "http://192.168.1.10:8000/media/films/12.mp4",
+        )
+        for (u in lookalikes) {
+            assertTrue(XtreamUrls.looksLikeLogin(u), u)
+            assertFalse(XtreamUrls.hasLogin(u), u)
+        }
     }
 
     @Test
@@ -239,6 +249,7 @@ class XtreamUrlsTest {
             assertEquals(h, key.hashCode(), "hash $h")
             // the key is not an address and has no slash (the engine strips slashes from what it hashes)
             assertFalse(key.contains('/'), key)
+            assertFalse(XtreamUrls.looksLikeLogin(key), key)
             assertFalse(XtreamUrls.hasLogin(key), key)
             assertTrue(XtreamUrls.keyWithHash(h) == key, "the stand-in must be the same every time")
         }
@@ -247,31 +258,58 @@ class XtreamUrlsTest {
     }
 }
 
-/** Saved ids of IPTV episodes: they follow the stream id, not the number the provider displays */
+/** Saved ids of IPTV episodes: first four bytes of SHA-256 over playlist|episode|streamId, not the number the provider displays */
 class IptvIdsTest {
+    private fun expected(playlist: String, stream: String): Int {
+        val d = java.security.MessageDigest.getInstance("SHA-256").digest("$playlist|episode|$stream".toByteArray(Charsets.UTF_8))
+        return java.nio.ByteBuffer.wrap(d, 0, 4).int
+    }
+
     @Test
     fun episodeIdFollowsTheStreamIdOnly() {
-        val mainId = "iptv-abc-series-3001".hashCode()
-        val a = IptvIds.episodeId(mainId, "iptv://abc/episode/4001.mkv")!!
-        val b = IptvIds.episodeId(mainId, "iptv://abc/episode/4002.mp4")!!
+        val a = IptvIds.episodeId("iptv://abc/episode/4001.mkv")!!
+        val b = IptvIds.episodeId("iptv://abc/episode/4002.mp4")!!
         assertTrue(a != b)
         // the same stream id gives the same saved id whatever the extension, the season or the displayed number: reordering, adding episodes or
         // renumbering them does not move a saved position to another episode
-        assertEquals(a, IptvIds.episodeId(mainId, "iptv://abc/episode/4001.mp4"))
-        assertEquals(a, IptvIds.episodeId(mainId, "iptv://abc/iptv://abc/episode/4001.mkv"))
-        assertEquals(a, IptvIds.episodeId(mainId, "iptv://abc/episode/4001"))
-        // large stream ids wrap into 32 bits and stay distinct
-        val big1 = IptvIds.episodeId(mainId, "iptv://abc/episode/4000000000.mp4")!!
-        val big2 = IptvIds.episodeId(mainId, "iptv://abc/episode/4000000001.mp4")!!
+        assertEquals(a, IptvIds.episodeId("iptv://abc/episode/4001.mp4"))
+        assertEquals(a, IptvIds.episodeId("iptv://abc/iptv://abc/episode/4001.mkv"))
+        assertEquals(a, IptvIds.episodeId("iptv://abc/episode/4001"))
+        // the id is the first four bytes of SHA-256 over playlist|episode|streamId (here abc|episode|4001 = 0x3a0212a8)
+        assertEquals(973214376, a)
+        assertEquals(expected("abc", "4001"), a)
+        // large stream ids and other numeric shapes stay distinct
+        val big1 = IptvIds.episodeId("iptv://abc/episode/4000000000.mp4")!!
+        val big2 = IptvIds.episodeId("iptv://abc/episode/4000000001.mp4")!!
         assertTrue(big1 != big2)
-        // another title gives other ids
-        assertTrue(a != IptvIds.episodeId("iptv-abc-series-3002".hashCode(), "iptv://abc/episode/4001.mkv"))
+        // another playlist gives another id for the same stream id
+        assertTrue(a != IptvIds.episodeId("iptv://abd/episode/4001.mkv"))
         // not an IPTV episode: the engine keeps its own id (null)
-        assertNull(IptvIds.episodeId(mainId, "iptv://abc/movie/4001.mkv"))
-        assertNull(IptvIds.episodeId(mainId, "iptv://abc/series/3001"))
-        assertNull(IptvIds.episodeId(mainId, "https://cdn.example/series/file.mp4"))
-        assertNull(IptvIds.episodeId(mainId, ""))
-        assertNull(IptvIds.episodeId(mainId, "https://cdn.example/episode/4001.mp4"))
+        assertNull(IptvIds.episodeId("iptv://abc/movie/4001.mkv"))
+        assertNull(IptvIds.episodeId("iptv://abc/series/3001"))
+        assertNull(IptvIds.episodeId("https://cdn.example/series/file.mp4"))
+        assertNull(IptvIds.episodeId(""))
+        assertNull(IptvIds.episodeId("https://cdn.example/episode/4001.mp4"))
+    }
+
+    @Test
+    fun episodeIdsDoNotCollideBetweenNeighbouringSeries() {
+        // series 3001 and 3002 have neighbouring title numbers ("iptv-abc-series-3001" / "...-3002"): adding the title number to the stream id
+        // made episode 90002 of series 3001 and episode 90001 of series 3002 the very same saved id
+        val main3001 = "iptv-abc-series-3001".hashCode()
+        val main3002 = "iptv-abc-series-3002".hashCode()
+        assertEquals(main3001 + 1, main3002)
+        assertEquals(main3001 + 90002, main3002 + 90001)
+        val ep3001 = IptvIds.episodeId("iptv://abc/episode/90002.mkv")!!
+        val ep3002 = IptvIds.episodeId("iptv://abc/episode/90001.mp4")!!
+        assertTrue(ep3001 != ep3002, "series 3001 episode 90002 and series 3002 episode 90001 share a saved id")
+        // the ids are SHA-256 over playlist|episode|streamId, with no title number mixed in (0xcf1d8481 and 0xc855718a)
+        assertEquals(-820149119, ep3001)
+        assertEquals(-933924470, ep3002)
+        assertEquals(expected("abc", "90002"), ep3001)
+        assertEquals(expected("abc", "90001"), ep3002)
+        assertEquals(ep3001, IptvIds.episodeId("iptv://abc/episode/90002.mp4"))
+        assertEquals(ep3002, IptvIds.episodeId("iptv://abc/episode/90001"))
     }
 }
 

@@ -279,11 +279,14 @@ internal object Xtream {
         else -> XtreamException(XtreamProblem.ServerError, "The server has a problem right now (code $code). Try again later.")
     }
 
-    suspend fun tree(p: IptvPlaylist, params: Map<String, String>): JsonNode = call(p, params) { mapper.readTree(it) }
+    suspend fun tree(p: IptvPlaylist, params: Map<String, String>, seconds: Long = 60): JsonNode = call(p, params, seconds = seconds) { mapper.readTree(it) }
 
     // ------------------------------------------------------------------ the account
 
-    suspend fun account(p: IptvPlaylist): XtreamAccount = parseAccount(p, call(p) { mapper.readTree(it) })
+    /** How long checking the login (signing in) may take (seconds; tests shorten it) */
+    internal var accountSeconds: Long = 60
+
+    suspend fun account(p: IptvPlaylist, seconds: Long = accountSeconds): XtreamAccount = parseAccount(p, call(p, seconds = seconds) { mapper.readTree(it) })
 
     internal fun parseAccount(p: IptvPlaylist, root: JsonNode?, now: Long = System.currentTimeMillis()): XtreamAccount {
         // a few panels answer a wrong login with nothing or an empty list
@@ -374,8 +377,8 @@ internal object Xtream {
     // ------------------------------------------------------------------ the guide of one channel
 
     /** What is on now and next on a channel, from the small get_short_epg answer (the whole XMLTV guide is often over 100 MB) */
-    suspend fun shortGuide(p: IptvPlaylist, streamId: String): List<Guide.Show> =
-        parseShortGuide(tree(p, mapOf("action" to "get_short_epg", "stream_id" to streamId, "limit" to "6")))
+    suspend fun shortGuide(p: IptvPlaylist, streamId: String, seconds: Long = 60): List<Guide.Show> =
+        parseShortGuide(tree(p, mapOf("action" to "get_short_epg", "stream_id" to streamId, "limit" to "6"), seconds))
 
     internal fun parseShortGuide(root: JsonNode?): List<Guide.Show> =
         root?.get("epg_listings")?.takeIf { it.isContainerNode }?.mapNotNull { e ->
