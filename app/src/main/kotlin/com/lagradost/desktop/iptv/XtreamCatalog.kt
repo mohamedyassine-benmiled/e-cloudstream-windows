@@ -400,8 +400,9 @@ internal object XtreamLists {
                 Log.w(TAG, "${kind.name.lowercase()} of ${p.name} not read: ${(t as? XtreamException)?.message ?: t.javaClass.simpleName}")
                 throw t
             } finally {
-                // (a read of an old revision must not wipe the progress of the one that took its place)
-                if (IptvPlaylists.isCurrent(p.id, rev)) progress.remove(k)
+                // (a read of an old revision must not wipe the progress of the one that took its place; a removed playlist keeps none, even if
+                // the read set its progress just after the removal cleared it)
+                if (IptvPlaylists.isCurrent(p.id, rev) || IptvPlaylists.find(p.id) == null) progress.remove(k)
                 synchronized(running) { running.remove(run) }
             }
         }.also { running[run] = it }
