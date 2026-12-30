@@ -14,7 +14,12 @@ import androidx.compose.ui.unit.dp
  * the profile screen, the shape of buttons and cards everywhere. Only the layout ideas are taken, no names, logos or marks of the service. The colours come
  * with the theme ([ThemePreset.skin] names the skin that goes with a theme); every feature of the app stays where it was reachable.
  */
-enum class Skin { None, Netflix }
+enum class Skin {
+    None, Netflix,
+
+    /** The look of TV mode (com.lagradost.desktop.tv.TvMode); it is not a theme to choose, TV mode brings it */
+    Cinema,
+}
 
 class SkinSpec(
     /** the app's name set as the service sets its own: the mark of the top bar */
@@ -44,6 +49,14 @@ object Skins {
         play = "Play", more = "More Info", rowTitleSp = 20, seeAll = "Explore All",
     )
 
+    private val cinema = SkinSpec(
+        wordmark = "CloudStream", wordmarkSp = 16, wordmarkTracking = 0f,
+        labels = emptyMap(),
+        links = listOf("home", "search", "library", "downloads"),
+        cardRadius = 6, buttonRadius = 6.dp,
+        play = "Play", more = "More", rowTitleSp = 16, seeAll = "See all",
+    )
+
     /**
      * True while the player page is up: the player keeps the Default theme's colours and shapes whatever the theme is (the Netflix player is left for later).
      * Set by the player page; the controls window of the native player reads it as well.
@@ -52,15 +65,16 @@ object Skins {
 
     /** The theme in use, as the colours are made from it: the Default theme's palette (Settings > Colors) in the player, else the chosen theme */
     val preset: ThemePreset
-        get() = if (inPlayer) Themes.byId(Appearance.palette) else Themes.byId(Appearance.theme)
+        get() = if (com.lagradost.desktop.tv.TvMode.active) Themes.cinema else if (inPlayer) Themes.byId(Appearance.palette) else Themes.byId(Appearance.theme)
 
     /** The skin of the theme in use, unless "Full interface" is off in Settings (then only the colours are used) or the player is up. Reads state: call it where the UI is composed. */
     val active: Skin
-        get() = if (!Appearance.skinLayout) Skin.None else preset.skin
+        get() = if (!Appearance.skinLayout && !com.lagradost.desktop.tv.TvMode.active) Skin.None else preset.skin
 
     fun specOf(skin: Skin): SkinSpec? = when (skin) {
         Skin.None -> null
         Skin.Netflix -> netflix
+        Skin.Cinema -> cinema
     }
 
     val spec: SkinSpec? get() = specOf(active)

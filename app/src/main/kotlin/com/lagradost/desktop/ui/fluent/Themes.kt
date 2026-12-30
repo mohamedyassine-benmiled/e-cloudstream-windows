@@ -149,6 +149,13 @@ object Themes {
         ),
     )
 
+    /** The colours of TV mode: a neutral near-black page and one blue. Not in the lists above, so it is not offered on the desktop */
+    val cinema = ThemePreset(
+        "cinema", "Cinema", Color(0xFF00A4DC),
+        Color(0xFF101010), Color(0xFF161616), Color(0xFF202020), Color(0xFFEDEDED),
+        subtitle = "TV mode", skin = Skin.Cinema,
+    )
+
     fun byId(id: String?): ThemePreset = if (id == null) classic else all.firstOrNull { it.id == id } ?: specials.firstOrNull { it.id == id } ?: classic
 
     /** The first start (nothing saved) and "Reset to default" get Classic: the plain Windows colours (the other themes are a choice in Settings > Appearance) */

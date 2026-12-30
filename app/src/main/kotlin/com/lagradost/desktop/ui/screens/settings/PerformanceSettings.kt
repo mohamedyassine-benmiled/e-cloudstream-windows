@@ -60,6 +60,11 @@ internal fun setPerformanceMode(mode: PerformanceMode) {
     val wasHigh = Appearance.highPerformance
     Appearance.performance = mode
     Appearance.save()
+    applyLightChange(wasLight, wasHigh)
+}
+
+/** Caches, proxies and extension processes follow when the light look (or High performance) was switched: by the performance mode, or by TV mode */
+internal fun applyLightChange(wasLight: Boolean, wasHigh: Boolean) {
     if (wasLight != Appearance.light || wasHigh != Appearance.highPerformance) {
         com.lagradost.desktop.platform.HighPerformance.applyMode(Appearance.light, Appearance.highPerformance)
         com.lagradost.cloudstream3.utils.ImageLoader.applyPerformanceMode(Appearance.light, Appearance.highPerformance)

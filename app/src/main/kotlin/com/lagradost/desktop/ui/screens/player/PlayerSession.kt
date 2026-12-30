@@ -3358,6 +3358,8 @@ class PlayerSession(
     }
 
     fun exitFullscreen() {
+        // TV mode is full screen all the time
+        if (com.lagradost.desktop.tv.TvMode.active) return
         val host = AndroidRuntime.host
         if (host.isFullscreen()) host.setFullscreen(false)
     }

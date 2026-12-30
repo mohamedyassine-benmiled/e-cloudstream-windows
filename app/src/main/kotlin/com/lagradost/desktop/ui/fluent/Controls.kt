@@ -635,6 +635,29 @@ fun TextBox(
         else -> c.control
     }
     val ring by androidx.compose.animation.animateColorAsState(if (focused) c.text.copy(alpha = 0.72f) else c.stroke, FluentMotion.tweenStd(FluentMotion.FAST), label = "textBoxRing")
+    // TV mode: OK opens the on-screen keyboard, the arrows and Back leave the box (a remote has nothing to type with)
+    val tvFocus = androidx.compose.ui.platform.LocalFocusManager.current
+    fun tvFieldKey(event: androidx.compose.ui.input.key.KeyEvent): Boolean {
+        if (!focused || event.type != KeyEventType.KeyDown) return false
+        val dir = when (event.key) {
+            Key.DirectionUp -> androidx.compose.ui.focus.FocusDirection.Up
+            Key.DirectionDown -> androidx.compose.ui.focus.FocusDirection.Down
+            Key.DirectionLeft -> androidx.compose.ui.focus.FocusDirection.Left
+            Key.DirectionRight -> androidx.compose.ui.focus.FocusDirection.Right
+            else -> null
+        }
+        if (dir != null) { runCatching { tvFocus.moveFocus(dir) }; return true }
+        if (event.key == Key.Enter || event.key == Key.NumPadEnter) {
+            runCatching { tvFocus.clearFocus() }
+            com.lagradost.desktop.ui.tv.TvOverlays.keyboard(
+                title = placeholder.ifBlank { "Type here" }, initial = value, hint = placeholder.ifBlank { null },
+                password = visualTransformation != androidx.compose.ui.text.input.VisualTransformation.None,
+                onDone = { onValueChange(it) },
+            )
+            return true
+        }
+        return false
+    }
     Box(
         modifier
             .heightIn(min = height)
@@ -675,6 +698,7 @@ fun TextBox(
                             onFocusChange?.invoke(it.isFocused)
                         }
                         .onPreviewKeyEvent { event ->
+                            if (com.lagradost.desktop.tv.TvMode.active && tvFieldKey(event)) return@onPreviewKeyEvent true
                             if (onKey != null && onKey(event)) return@onPreviewKeyEvent true
                             if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter) && onSubmit != null) {
                                 onSubmit(); true

@@ -46,6 +46,7 @@ internal fun generalGroups(bundle: SettingsUpstreamBundle? = null): List<Setting
             pref(up.key("download_concurrent_key"), "threads speed")
         },
         group("Window") { windowItems() },
+        group("TV mode") { tvModeItems() },
         group("Performance") { performanceItems() },
     )
 }

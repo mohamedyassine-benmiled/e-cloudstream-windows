@@ -117,6 +117,9 @@ sealed interface Route {
     /** First run wizard */
     data object Setup : Route
 
+    /** Live TV: the channels of the enabled IPTV playlists (TV mode's Live TV page) */
+    data object LiveTv : Route
+
     /** Dev only: glyph chart */
     data class Icons(val start: String) : Route
 

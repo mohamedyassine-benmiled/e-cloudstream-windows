@@ -77,6 +77,8 @@ object MultiInstance {
      * property is set, the data folder is the same) and must go on starting; false: the arguments belong to the first window.
      */
     fun becomeSecondWindow(args: Array<String>): Boolean {
+        // the TV launcher pressed again brings the running app back: a second full screen window over the first could not be told apart from it
+        if (com.lagradost.desktop.tv.TvMode.ARG_ON in args) return false
         if (isDeepLink(args) || !enabled()) return false
         return runCatching {
             val n = claimSlot(2..11) { slot -> SingleInstanceIpc.startServer(portOf(slot)) } ?: return false
