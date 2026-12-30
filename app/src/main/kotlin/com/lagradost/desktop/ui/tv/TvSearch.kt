@@ -129,10 +129,14 @@ internal fun TvSearch(route: Route.Search) {
     LaunchedEffect(route.nonce) {
         route.query?.let { if (it != query) { query = it; submitted = it } }
     }
+    // the query whose results the view model holds: kept with the search page's entry, so coming Back from a title does not search again
+    var searched by rememberEntryState("tvsearch:searched") { mutableStateOf<String?>(null) }
     // the query the results belong to: a new one cancels the search still running
-    LaunchedEffect(submitted) {
+    LaunchedEffect(submitted, route.only) {
         val q = submitted.trim()
-        if (q.isBlank()) { vm.clearSearch(); return@LaunchedEffect }
+        if (q.isBlank()) { vm.clearSearch(); searched = null; return@LaunchedEffect }
+        if (!tvSearchNeeded(q, searched, vm.searchResponse.value != null)) return@LaunchedEffect
+        searched = q
         vm.searchAndCancel(query = q, providersActive = setOfNotNull(route.only))
     }
     val response by vm.searchResponse.observeAsState()
@@ -208,6 +212,16 @@ internal fun TvSearch(route: Route.Search) {
 }
 
 private fun ids(results: List<SearchResponse>) = results.indices.map { "r|${results[it].url}|${results[it].apiName}|${results[it].name}" }
+
+/**
+ * Whether the view model has to search: a blank box only clears the results; the query whose results it still holds (coming Back from a
+ * title to the same search) is not searched again, which used to cancel the running search or clear the results and fetch them all over.
+ */
+internal fun tvSearchNeeded(query: String, searched: String?, hasResponse: Boolean): Boolean {
+    val q = query.trim()
+    if (q.isBlank()) return false
+    return !(q == searched && hasResponse)
+}
 
 /** The search results the desktop Search page found, flattened (for pages that hand their query over) */
 @Composable
