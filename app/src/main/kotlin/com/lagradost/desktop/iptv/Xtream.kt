@@ -34,17 +34,34 @@ internal enum class XtreamProblem { BadAddress, WrongLogin, Refused, Expired, Ba
 /** A message for the person using the app. It never holds an address with the login in it, nor the exception it came from (whose text may). */
 internal class XtreamException(val problem: XtreamProblem, message: String) : IOException(message)
 
-/** What the user typed in the login form, tidied up: [server] has a scheme, no trailing slash and no login in it */
+/**
+ * What the user typed in the login form, tidied up: [server] has a scheme, no trailing slash and no login in it. A bare "host:port" is taken as
+ * https:// ([schemeTyped] false); only an explicit http:// the user typed or pasted makes the login travel unencrypted.
+ */
 internal data class XtreamLogin(val server: String, val user: String, val pass: String, val schemeTyped: Boolean = true) {
     // a data class prints its values: a password must not end up in a log that way
     override fun toString() = "XtreamLogin(${server.toHttpUrlOrNull()?.host})"
 
-    /** The addresses to try: "host:port" without http:// may be either */
-    fun servers(): List<String> {
-        if (schemeTyped) return listOf(server)
-        val url = server.toHttpUrlOrNull() ?: return listOf(server)
-        val secure = "https://" + server.substringAfter("://")
-        return if (url.port == 443 || url.port == 8443) listOf(secure, server) else listOf(server, secure)
+    /**
+     * The addresses signing in may contact: always the one [server] names, https:// for a bare host. There is no plain http:// fallback after
+     * https:// fails: that would hand the user name and password to the network unencrypted without the user having chosen it.
+     */
+    fun servers(): List<String> = listOf(server)
+
+    /** True only when the user asked for http:// themselves (or saved such a playlist earlier): the login is sent unencrypted */
+    val unencrypted: Boolean get() = server.startsWith("http://", ignoreCase = true)
+
+    /**
+     * After a bare address could not be used over https://: says so, that http:// was not tried, and how to allow it knowingly. A server that
+     * answered about the login (wrong password, expired, banned...) keeps its own message.
+     */
+    fun httpsOnly(cause: XtreamException): XtreamException {
+        if (schemeTyped || (cause.problem != XtreamProblem.Unreachable && cause.problem != XtreamProblem.NotXtream)) return cause
+        return XtreamException(
+            cause.problem,
+            "${cause.message} Only https:// was tried, so your login is never sent unencrypted. " +
+                "If your provider only supports http://, start the server address with http:// to allow an unencrypted connection.",
+        )
     }
 
     companion object {
@@ -62,8 +79,8 @@ internal data class XtreamLogin(val server: String, val user: String, val pass: 
             val (scheme, host, path, query) = m.destructured
             // "http://" with nothing after it, or "ftp://host": the scheme was taken for the host
             if (host.endsWith(":") || path.startsWith("//")) return null
-            // a trailing slash and a script name (/player_api.php) are not part of the server address
-            val url = "${scheme.lowercase().ifEmpty { "http" }}://$host${path.trim().trimEnd('/').replace(script, "")}".toHttpUrlOrNull() ?: return null
+            // a trailing slash and a script name (/player_api.php) are not part of the server address. No scheme typed: https://, never plain http://
+            val url = "${scheme.lowercase().ifEmpty { "https" }}://$host${path.trim().trimEnd('/').replace(script, "")}".toHttpUrlOrNull() ?: return null
             val base = url.newBuilder().username("").password("").query(null).fragment(null).build().toString().trimEnd('/')
             val q = query.split('&').associate { it.substringBefore('=').lowercase() to decode(it.substringAfter('=', "")) }
             val linkUser = q["username"].orEmpty()
@@ -146,7 +163,12 @@ internal object Xtream {
         val url = apiUrl(p, "player_api.php", params)
         return gates.getOrPut(p.id) { Semaphore(MAX_REQUESTS) }.withPermit {
             runInterruptible(Dispatchers.IO) {
-                val client = app.baseClient.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).callTimeout(seconds, TimeUnit.SECONDS).build()
+                // [seconds] bounds the whole request: a stalled answer must not hold a slot for minutes
+                val client = app.baseClient.newBuilder()
+                    .connectTimeout(minOf(15L, seconds).coerceAtLeast(1L), TimeUnit.SECONDS)
+                    .readTimeout(seconds.coerceAtLeast(1L), TimeUnit.SECONDS)
+                    .callTimeout(seconds.coerceAtLeast(1L), TimeUnit.SECONDS)
+                    .build()
                 try {
                     client.newCall(Request.Builder().url(url).header("User-Agent", IptvPlaylists.USER_AGENT).build()).execute().use { r ->
                         if (!r.isSuccessful) throw httpProblem(p, r.code)
@@ -156,10 +178,13 @@ internal object Xtream {
                     throw e
                 } catch (_: JsonProcessingException) {
                     throw notXtream(p)
+                } catch (_: LinkageError) {
+                    // the TLS stack could not start (a missing or broken security provider): nothing was sent
+                    throw unreachable(p)
                 } catch (e: IOException) {
                     // an interrupted request is a cancelled one (another source was picked), not a server that is down
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                    throw XtreamException(XtreamProblem.Unreachable, "${hostOf(p)} could not be reached. Check the server address and port; the server may also be down or blocked on this network.")
+                    throw unreachable(p)
                 }
             }
         }
@@ -167,6 +192,9 @@ internal object Xtream {
 
     private fun notXtream(p: IptvPlaylist) =
         XtreamException(XtreamProblem.NotXtream, "${hostOf(p)} answered, but not as an Xtream server. Check the address and the port your provider gave you.")
+
+    private fun unreachable(p: IptvPlaylist) =
+        XtreamException(XtreamProblem.Unreachable, "${hostOf(p)} could not be reached. Check the server address and port; the server may also be down or blocked on this network.")
 
     private fun wrongLogin() = XtreamException(XtreamProblem.WrongLogin, "The user name or password is wrong")
 

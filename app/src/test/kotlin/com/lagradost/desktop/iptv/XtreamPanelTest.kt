@@ -97,6 +97,20 @@ private class FakePanel : AutoCloseable {
     }
 }
 
+/**
+ * A real TLS attempt from the test JVM: there OkHttp falls back to the JDK's TLS while the Conscrypt JCE provider is registered first, which
+ * makes SunJSSE fail to start. The provider is put aside for that moment only (the app itself uses Conscrypt's own sockets).
+ */
+private suspend fun <T> withJdkTls(block: suspend () -> T): T {
+    val provider = java.security.Security.getProvider("Conscrypt")
+    if (provider != null) java.security.Security.removeProvider("Conscrypt")
+    try {
+        return block()
+    } finally {
+        if (provider != null) runCatching { java.security.Security.insertProviderAt(provider, 1) }
+    }
+}
+
 private fun bootOnce() {
     if (!AndroidRuntime.isInitialized || CloudStreamApp.context == null || ContextImpl.appResourceTable == null) {
         val freshDir = if (AndroidRuntime.isInitialized) null else File.createTempFile("xtream-test-data", "").also {
@@ -630,10 +644,135 @@ class XtreamPanelTest {
     }
 
     @Test
-    fun withoutASchemeTheServerIsTriedAsHttpFirst() = runBlocking<Unit> {
-        val s = signInNew(name = "Bare", server = "127.0.0.1:${panel.port}")
-        assertEquals(panel.base, s.playlist.url)
+    fun bareAddressUsesHttpsOnlyAndNeverSendsTheLoginInPlaintext() = runBlocking<Unit> {
+        // a listener that records what really arrives on the wire, then hangs up: it speaks no TLS and no HTTP
+        val listener = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val seen = java.io.ByteArrayOutputStream()
+        val accepted = java.util.concurrent.atomic.AtomicInteger(0)
+        val thread = Thread {
+            while (!listener.isClosed) {
+                val s = runCatching { listener.accept() }.getOrNull() ?: break
+                accepted.incrementAndGet()
+                runCatching {
+                    s.soTimeout = 1000
+                    val buf = ByteArray(4096)
+                    val n = s.getInputStream().read(buf)
+                    if (n > 0) synchronized(seen) { seen.write(buf, 0, n) }
+                }
+                runCatching { s.close() }
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            val port = listener.localPort
+            val r = withJdkTls { IptvPlaylists.signIn("127.0.0.1:$port", "aliceUser", "SuperSecret99") }
+            val e = r.exceptionOrNull()
+            assertTrue(e is XtreamException, e.toString())
+            e as XtreamException
+            assertTrue(e.problem == XtreamProblem.Unreachable || e.problem == XtreamProblem.NotXtream, e.problem.name)
+            // the message guides to an explicit http:// and holds no login
+            assertTrue(e.message.orEmpty().contains("Only https:// was tried"), e.message)
+            assertTrue(e.message.orEmpty().contains("start the server address with http://"), e.message)
+            assertFalse(e.message.orEmpty().contains("SuperSecret99"), e.message)
+            assertFalse(e.message.orEmpty().contains("aliceUser"), e.message)
+            // nothing was saved, and the first thing on the wire was a TLS handshake, never an HTTP request with the login
+            assertTrue(IptvPlaylists.playlists.none { it.user == "aliceUser" })
+            withTimeout(5_000) { while (accepted.get() == 0) delay(10) }
+            Thread.sleep(100)
+            val bytes = synchronized(seen) { seen.toByteArray() }
+            assertTrue(bytes.size >= 2, "the listener saw ${bytes.size} bytes")
+            assertEquals(0x16, bytes[0].toInt() and 0xFF, "first byte on the wire")
+            assertEquals(0x03, bytes[1].toInt() and 0xFF, "second byte on the wire")
+            val text = String(bytes, Charsets.ISO_8859_1)
+            assertFalse(text.contains("SuperSecret99"), "the password was sent in plain text")
+            assertFalse(text.contains("aliceUser"), "the user name was sent in plain text")
+            assertFalse(text.contains("GET ") || text.contains("POST "), "an HTTP request was sent in plain text")
+        } finally {
+            runCatching { listener.close() }
+            thread.join(2_000)
+        }
+
+        // the same provider that only speaks http is still usable by typing http:// - and the login says it is unencrypted
+        val plain = IptvPlaylists.signIn("http://127.0.0.1:${panel.port}", panel.user, panel.pass, wantedName = "Plain HTTP")
+        val s = plain.getOrThrow()
+        added += s.playlist.id
+        assertEquals("http://127.0.0.1:${panel.port}", s.playlist.url)
         assertEquals(4, s.channels)
+        assertTrue(XtreamLogin.read("http://127.0.0.1:${panel.port}", panel.user, panel.pass)!!.unencrypted)
+    }
+
+    @Test
+    fun aBareAddressIsRefusedWhenHttpsFailsWithoutTryingThePlainHttpPanel() = runBlocking<Unit> {
+        // the fake panel speaks plain HTTP only: a bare host means https:// and fails against it
+        val r = withJdkTls { IptvPlaylists.signIn("127.0.0.1:${panel.port}", panel.user, panel.pass, wantedName = "Bare") }
+        val e = r.exceptionOrNull()
+        assertTrue(e is XtreamException, e.toString())
+        e as XtreamException
+        assertTrue(e.problem == XtreamProblem.Unreachable || e.problem == XtreamProblem.NotXtream, e.problem.name)
+        assertTrue(e.message.orEmpty().contains("start the server address with http://"), e.message)
+        assertFalse(e.message.orEmpty().contains(panel.pass), e.message)
+        // no plain HTTP request reached the panel: the login never travelled unencrypted
+        assertTrue(panel.hits.none { it.query["username"] != null || it.query["password"] != null }, panel.hits.toString())
+        assertTrue(panel.hits.isEmpty(), panel.hits.toString())
+        assertTrue(IptvPlaylists.playlists.none { it.name == "Bare" })
+
+        // an explicit http:// to the same panel works and is saved as typed
+        val ok = signInNew(name = "Explicit HTTP", server = "http://127.0.0.1:${panel.port}")
+        assertEquals("http://127.0.0.1:${panel.port}", ok.playlist.url)
+        assertEquals(4, ok.channels)
+    }
+
+    @Test
+    fun savedExplicitHttpAddressIsKeptOnRefresh() = runBlocking<Unit> {
+        val s = signInNew(name = "Saved HTTP")
+        val p = s.playlist
+        assertEquals("http://127.0.0.1:${panel.port}", p.url)
+        // Refresh asks again with the saved address, as typed before: nothing is silently switched to https or the other way round
+        val refreshed = IptvPlaylists.refresh(p.id).getOrThrow()
+        assertEquals(p.id, refreshed.playlist.id)
+        assertEquals("http://127.0.0.1:${panel.port}", refreshed.playlist.url)
+        assertEquals(4, refreshed.channels)
+        // and playing still uses the saved explicit address
+        val api = IptvApi(p.id, p.name, IptvSection.Live)
+        val live = api.load("iptv://${p.id}/live/101") as LiveStreamLoadResponse
+        assertEquals("http://127.0.0.1:${panel.port}/live/${panel.user}/${panel.pass}/101.m3u8", linksOf(api, live.dataUrl).url)
+    }
+
+    @Test
+    fun xtreamLinksAreKeptOffTheClipboardWhileOrdinaryLinksStayCopyable() = runBlocking<Unit> {
+        val s = signInNew(name = "Copy TV")
+        val p = s.playlist
+        val liveUrl = "http://127.0.0.1:${panel.port}/live/${panel.user}/${panel.pass}/101.m3u8"
+        val movieUrl = "http://127.0.0.1:${panel.port}/movie/${panel.user}/${panel.pass}/2001.mkv"
+        // by the address alone (what the player's sources list and the link picker copy)
+        assertTrue(IptvPlaylists.isXtreamLink(null, liveUrl))
+        assertTrue(IptvPlaylists.isXtreamLink("Some other provider", movieUrl))
+        assertTrue(IptvPlaylists.isXtreamLink(null, "http://tv.example.com:8080/${panel.user}/${panel.pass}/101"))
+        // by the source it was played from, even for data that does not look like an address at all
+        assertTrue(IptvPlaylists.isXtreamLink(p.name, "http://127.0.0.1:${panel.port}/live/${panel.user}/${panel.pass}/abc-def.m3u8"))
+        assertTrue(IptvPlaylists.isXtreamLink(p.name + " · Movies", "http://127.0.0.1:${panel.port}/anything/at/all"))
+        assertTrue(IptvPlaylists.isXtreamLink(p.name + " · Series", "http://127.0.0.1:${panel.port}/series/${panel.user}/${panel.pass}/4001.mkv"))
+        // the links themselves that are played are recognised too
+        val api = IptvApi(p.id, p.name, IptvSection.Live)
+        val live = api.load("iptv://${p.id}/live/101") as LiveStreamLoadResponse
+        val link = linksOf(api, live.dataUrl)
+        assertTrue(IptvPlaylists.isXtreamLink(link.source, link.url))
+
+        // ordinary links of other sources stay copyable, even shapes that only look a little like a panel's
+        assertFalse(IptvPlaylists.isXtreamLink("Some extension", "https://cdn.example/videos/hd/123.mp4"))
+        assertFalse(IptvPlaylists.isXtreamLink("Some extension", "https://cdn.example/live/index.m3u8"))
+        assertFalse(IptvPlaylists.isXtreamLink("Some extension", "https://example.com/series/breaking-bad/season-1/episode-1.m3u8"))
+        assertFalse(IptvPlaylists.isXtreamLink("Some extension", "https://example.com/watch?v=abc123"))
+        assertFalse(IptvPlaylists.isXtreamLink(null, "magnet:?xt=urn:btih:0123456789abcdef"))
+        // an M3U playlist is not an Xtream login: its channel links are copied as before
+        val m3u = File.createTempFile("copy-test", ".m3u")
+        try {
+            m3u.writeText("#EXTM3U\n#EXTINF:-1,Plain\nhttps://cdn.example/news/index.m3u8\n")
+            val addedM3u = IptvPlaylists.add(m3u.absolutePath, "Plain M3U").getOrThrow().first
+            added += addedM3u.id
+            assertFalse(IptvPlaylists.isXtreamLink(addedM3u.name, "https://cdn.example/news/index.m3u8"))
+        } finally {
+            m3u.delete()
+        }
     }
 
     @Test

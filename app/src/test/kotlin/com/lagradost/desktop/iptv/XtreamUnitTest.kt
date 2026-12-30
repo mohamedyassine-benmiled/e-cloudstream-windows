@@ -12,31 +12,76 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /** Reading what people type and paste into the Xtream login form, and the addresses that come out of it */
 class XtreamLoginTest {
     @Test
     fun readsAddressesWithAndWithoutScheme() {
+        // no scheme typed: https://, on any port, and nothing else
         val bare = XtreamLogin.read("tv.example.com:8080")!!
-        assertEquals("http://tv.example.com:8080", bare.server)
+        assertEquals("https://tv.example.com:8080", bare.server)
         assertFalse(bare.schemeTyped)
-        assertEquals(listOf("http://tv.example.com:8080", "https://tv.example.com:8080"), bare.servers())
-
-        // a secure port is tried with https first
-        val securePort = XtreamLogin.read("tv.example.com:8443")!!
-        assertEquals("https://tv.example.com:8443", securePort.servers().first())
-        assertEquals("http://tv.example.com:8443", securePort.servers().last())
+        assertFalse(bare.unencrypted)
+        assertEquals(listOf("https://tv.example.com:8080"), bare.servers())
+        assertEquals("https://tv.example.com", XtreamLogin.read("tv.example.com")!!.server)
+        assertEquals("https://tv.example.com:8443", XtreamLogin.read("tv.example.com:8443")!!.server)
 
         val typed = XtreamLogin.read("https://tv.example.com:8443/", "  alice  ", "p@ss")!!
         assertEquals("https://tv.example.com:8443", typed.server)
         assertEquals("alice", typed.user)
         assertEquals("p@ss", typed.pass)
         assertTrue(typed.schemeTyped)
+        assertFalse(typed.unencrypted)
         assertEquals(listOf("https://tv.example.com:8443"), typed.servers())
 
+        // an explicit http:// is still usable as typed, and known to be unencrypted
         val path = XtreamLogin.read("http://tv.example.com/panel/", "u", "p")!!
         assertEquals("http://tv.example.com/panel", path.server)
+        assertTrue(path.schemeTyped)
+        assertTrue(path.unencrypted)
+        assertEquals(listOf("http://tv.example.com/panel"), path.servers())
+        assertEquals("http://tv.example.com:8080", XtreamLogin.read("HTTP://tv.example.com:8080", "u", "p")!!.server)
+    }
+
+    @Test
+    fun bareAddressNeverFallsBackToPlainHttp() {
+        val bare = XtreamLogin.read("tv.example.com:2095", "alice", "SuperSecret99")!!
+        assertEquals("https://tv.example.com:2095", bare.server)
+        assertEquals(listOf("https://tv.example.com:2095"), bare.servers())
+
+        // https did not work: the person is told that http:// was not tried and how to allow it knowingly
+        for (problem in listOf(XtreamProblem.Unreachable, XtreamProblem.NotXtream)) {
+            val original = XtreamException(problem, "host stopped answering")
+            val explained = bare.httpsOnly(original)
+            val message = explained.message!!
+            assertEquals(problem, explained.problem)
+            assertTrue(message.contains("Only https:// was tried"), message)
+            assertTrue(message.contains("start the server address with http://"), message)
+            assertFalse(message.contains("SuperSecret99"), message)
+            assertFalse(message.contains("alice"), message)
+        }
+        // a server that answered about the login keeps its own message (no hint about trying http)
+        val wrong = XtreamException(XtreamProblem.WrongLogin, "The user name or password is wrong")
+        assertSame(wrong, bare.httpsOnly(wrong))
+        val expired = XtreamException(XtreamProblem.Expired, "This subscription has ended")
+        assertSame(expired, bare.httpsOnly(expired))
+        val broken = XtreamException(XtreamProblem.ServerError, "The server has a problem right now (code 500)")
+        assertSame(broken, bare.httpsOnly(broken))
+
+        // explicit schemes are taken as typed: no hint about http either way
+        val plain = XtreamLogin.read("http://tv.example.com:2095", "alice", "SuperSecret99")!!
+        assertTrue(plain.unencrypted)
+        assertEquals(listOf("http://tv.example.com:2095"), plain.servers())
+        val down = XtreamException(XtreamProblem.Unreachable, "host stopped answering")
+        assertSame(down, plain.httpsOnly(down))
+        val secure = XtreamLogin.read("https://tv.example.com", "alice", "SuperSecret99")!!
+        assertFalse(secure.unencrypted)
+        assertSame(down, secure.httpsOnly(down))
+        // the printed form names the host only
+        assertFalse(bare.toString().contains("alice"))
+        assertFalse(bare.toString().contains("SuperSecret99"))
     }
 
     @Test
@@ -54,9 +99,15 @@ class XtreamLoginTest {
         assertEquals("u1", api.user)
         assertEquals("p1", api.pass)
 
+        // a link pasted without a scheme becomes https:// too, never plain http
         val xmltv = XtreamLogin.fromLink("tv.example.com:2095/xmltv.php?username=u2&password=p2&output=ts")!!
-        assertEquals("http://tv.example.com:2095", xmltv.server)
+        assertEquals("https://tv.example.com:2095", xmltv.server)
         assertFalse(xmltv.schemeTyped)
+        assertFalse(xmltv.unencrypted)
+        // a link that says http:// is taken as http://, and flagged as unencrypted
+        val plain = XtreamLogin.fromLink("http://tv.example.com:2095/get.php?username=u2&password=p2")!!
+        assertEquals("http://tv.example.com:2095", plain.server)
+        assertTrue(plain.unencrypted)
 
         // a script typed or pasted in the server box without a login: the script is dropped, what was typed stays
         val script = XtreamLogin.read("http://tv.example.com:8080/player_api.php", "u2", "p2")!!
@@ -64,7 +115,7 @@ class XtreamLoginTest {
         assertEquals("u2", script.user)
         assertEquals("p2", script.pass)
         val panel = XtreamLogin.read("tv.example.com:2095/panel/get.php/", "u2", "p2")!!
-        assertEquals("http://tv.example.com:2095/panel", panel.server)
+        assertEquals("https://tv.example.com:2095/panel", panel.server)
 
         // not a full login link, or no server at all
         assertNull(XtreamLogin.fromLink("http://tv.example.com/get.php?username=u1"))
@@ -130,6 +181,50 @@ class XtreamLoginTest {
         assertEquals("102", IptvAddress.oldChannel("http://tv.example.com/live/alice/secret/102.ts?token=x"))
         assertNull(IptvAddress.oldChannel("http://tv.example.com/movie/alice/secret/2001.mkv"))
         assertNull(IptvAddress.oldChannel("iptv://abcd/live/101"))
+    }
+}
+
+/** Addresses that must never be put on the clipboard or shared: the login of an Xtream service is written into them */
+class XtreamUrlsTest {
+    @Test
+    fun recognisesXtreamAddressesWithALoginInThem() {
+        val withLogin = listOf(
+            "http://tv.example.com:8080/live/alice/SuperSecret1/101.m3u8",
+            "https://tv.example.com/movie/alice/SuperSecret1/2001.mkv",
+            "http://tv.example.com/series/alice/SuperSecret1/4001.mp4?token=x",
+            "https://tv.example.com/timeshift/alice/SuperSecret1/101/2026-12-30:20-00.m3u8",
+            "https://tv.example.com/panel/live/alice/SuperSecret1/101.ts",
+            "http://tv.example.com/live/us%20er/p%40ss/101.m3u8",
+            "http://tv.example.com:8080/alice/SuperSecret1/101",
+            "http://tv.example.com:8080/alice/SuperSecret1/101.ts",
+            "http://tv.example.com/player_api.php?username=alice&password=SuperSecret1&action=get_live_streams",
+            "https://tv.example.com/get.php?username=alice&password=SuperSecret1&type=m3u_plus",
+            "http://tv.example.com/xmltv.php?password=SuperSecret1&username=alice",
+            "  https://tv.example.com/movie/alice/SuperSecret1/2001.mkv  ",
+        )
+        for (u in withLogin) assertTrue(XtreamUrls.hasLogin(u), u)
+    }
+
+    @Test
+    fun leavesOrdinaryLinksCopyable() {
+        // streams, pages and links of other providers, including shapes that only look a little like a panel's
+        val ordinary = listOf(
+            "https://cdn.example/video/12345.mp4",
+            "https://cdn.example/live/index.m3u8",
+            "https://example.com/movie/the-matrix/",
+            "https://example.com/series/breaking-bad/season-1/episode-1.m3u8",
+            "https://cdn.example/videos/hd/123.mp4",
+            "https://example.com/watch?v=abc123",
+            "https://example.com/get.php?type=m3u_plus",
+            "https://example.com/player_api.php?username=alice",
+            "https://example.com/player_api.php?password=SuperSecret1",
+            "http://example.com:8080/api/v1/status",
+            "http://localhost:8080/health",
+            "magnet:?xt=urn:btih:0123456789abcdef",
+            "iptv://abcd/movie/2001.mkv",
+            "",
+        )
+        for (u in ordinary) assertFalse(XtreamUrls.hasLogin(u), u)
     }
 }
 

@@ -39,6 +39,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.desktop.DesktopPlatform
+import com.lagradost.desktop.iptv.IptvPlaylists
+import com.lagradost.desktop.iptv.XtreamUrls
 import com.lagradost.desktop.net.LastSource
 import com.lagradost.desktop.net.StreamPing
 import com.lagradost.desktop.player.ExternalPlayers
@@ -374,9 +376,14 @@ internal fun SourcesBrowser(
                         s.launchSource(parsed.item, target)
                     },
                     onCopy = { url ->
-                        val value = java.awt.datatransfer.StringSelection(url)
-                        val copied = runCatching { java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(value, null) }.isSuccess
-                        Toasts.show(if (copied) "Link copied" else "Could not copy link", false)
+                        // Xtream stream addresses carry the user name and password: they are played, never put on the clipboard
+                        if (IptvPlaylists.isXtreamLink(parsed.item.link.first?.source, url)) {
+                            Toasts.show("Not copied: the link contains your IPTV login", false)
+                        } else {
+                            val value = java.awt.datatransfer.StringSelection(url)
+                            val copied = runCatching { java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(value, null) }.isSuccess
+                            Toasts.show(if (copied) "Link copied" else "Could not copy link", false)
+                        }
                     },
                     onDownload = { s.downloadSource(parsed.item) },
                 )
@@ -592,9 +599,12 @@ private fun StreamSourceCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (link != null && link.url.isNotBlank()) {
+                    // an IPTV link of an Xtream login has the password in its path: the copy button stays off, the tooltip says why
+                    val copyable = !IptvPlaylists.isXtreamLink(link.source, link.url)
                     CardIconAction(
                         glyph = Icons.Copy,
-                        tooltip = "Copy link",
+                        tooltip = if (copyable) "Copy link" else XtreamUrls.COPY_OFF_TOOLTIP,
+                        enabled = copyable,
                         onClick = { onCopy(link.url) },
                     )
                 }
@@ -670,6 +680,7 @@ private fun CardIconAction(
     glyph: String,
     tooltip: String,
     tint: Color = Color(0xCCFFFFFF),
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     IconButton(
@@ -679,6 +690,7 @@ private fun CardIconAction(
         size = 28.dp,
         iconSize = 13.dp,
         tint = tint,
+        enabled = enabled,
     )
 }
 

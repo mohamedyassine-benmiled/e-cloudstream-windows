@@ -1521,6 +1521,8 @@ private fun ActionRow(
             com.lagradost.desktop.ui.fluent.GlassCircleButton(Icons.More, "More", { moreOpen = true }, size = 50.dp)
             if (moreOpen) {
                 val url = d.url
+                // a link with the login of an IPTV service in it is never copied, shared or opened in a browser from here
+                val urlHasLogin = com.lagradost.desktop.iptv.XtreamUrls.hasLogin(url)
                 MenuFlyout(
                     buildList {
                         // the links of what Play opens are fetched again (an episode has this in its right-click / three dots menu too)
@@ -1537,16 +1539,16 @@ private fun ActionRow(
                                 vm.toggleSubscriptionStatus(ctx) { new -> if (new != null) Toasts.show(if (new) "You will be told about new episodes" else "Notifications turned off", false) }
                             })
                         }
-                        if (url.startsWith("http")) add(MenuItem("Open in browser", Icons.OpenInNewWindow) { DesktopPlatform.openExternalBrowser(url) })
+                        if (url.startsWith("http") && !urlHasLogin) add(MenuItem("Open in browser", Icons.OpenInNewWindow) { DesktopPlatform.openExternalBrowser(url) })
                         val shareApi = d.apiName.str()?.takeIf { it.isNotBlank() } ?: routeApiName.takeIf { it.isNotBlank() }
-                        if (shareApi != null && url.isNotBlank()) {
+                        if (shareApi != null && url.isNotBlank() && !urlHasLogin) {
                             add(MenuItem("Copy share link", Icons.Share) {
                                 val shareUrl = com.lagradost.desktop.platform.ShareLinks.buildRedirectUrl(shareApi, url)
                                 java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(java.awt.datatransfer.StringSelection(shareUrl), null)
                                 Toasts.show("Share link copied", false)
                             })
                         }
-                        add(MenuItem("Copy link", Icons.Copy) { java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(java.awt.datatransfer.StringSelection(url), null); Toasts.show("Link copied", false) })
+                        if (!urlHasLogin) add(MenuItem("Copy link", Icons.Copy) { java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(java.awt.datatransfer.StringSelection(url), null); Toasts.show("Link copied", false) })
                         add(MenuItem("Search for “${d.title}”", Icons.Search) { Navigator.search(d.title) })
                         if (com.lagradost.desktop.tmdb.Tmdb.enabled) add(MenuItem("Wrong details? Choose the right title…", Icons.Edit) {
                             showMatchDialog(d.title, d.yearText.str()?.take(4)?.toIntOrNull(), vm.movie.value != null)

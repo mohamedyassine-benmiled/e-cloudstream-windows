@@ -50,8 +50,10 @@ internal fun IptvCards() {
     for (p in IptvPlaylists.playlists.toList()) key(p.id) { PlaylistCard(p) }
 }
 
-private const val SERVER_HINT = "Server address, with or without http:// and port. A full link fills in the user name and password too."
+private const val SERVER_HINT = "Server address or full link. Without http:// or https://, https is used; type http:// only if your provider does not support https."
 private const val FAILED = "Could not sign in. Check the details and try again."
+private const val UNENCRYPTED = "Unencrypted connection: your user name and password are sent in plain text. Use https:// if your provider supports it."
+private const val UNENCRYPTED_SHORT = "Not encrypted (http://)"
 
 /** What can be said about a failed sign-in. The text of an Xtream error is made for the person; anything else could carry an address with the login in it. */
 private fun reason(t: Throwable): String = when (t) {
@@ -123,6 +125,8 @@ private fun AddPlaylistCard() {
     }
 
     val passwordShown = if (showPass) VisualTransformation.None else PasswordVisualTransformation()
+    // only an explicit http:// the person typed or pasted makes the login travel unencrypted; a bare host is https://
+    val insecure = server.trim().startsWith("http://", ignoreCase = true)
 
     Column(Modifier.fillMaxWidth().cardSurface(RoundedCornerShape(FluentShapes.card)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         FText("Add a TV playlist", style = Fluent.type.body)
@@ -145,6 +149,7 @@ private fun AddPlaylistCard() {
                 Button(if (showPass) "Hide" else "Show", { showPass = !showPass }, kind = ButtonKind.Subtle, icon = if (showPass) Icons.Hide else Icons.Eye, height = 36.dp, enabled = !busy)
                 Button(if (busy) "Signing in…" else "Sign in", ::signIn, kind = ButtonKind.Accent, icon = Icons.Check, height = 36.dp, enabled = !busy && server.isNotBlank() && user.isNotBlank() && pass.isNotEmpty())
             }
+            if (insecure) FText(UNENCRYPTED, style = Fluent.type.caption, color = c.caution, maxLines = 3)
         } else {
             FText("Paste an M3U playlist address. Its channels become a source with a TV guide.", style = Fluent.type.caption, color = c.textSecondary, maxLines = 3)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -181,6 +186,7 @@ private fun PlaylistCard(p: IptvPlaylist) {
             FText(p.name, style = Fluent.type.bodyStrong, maxLines = 1, translate = false)
             if (p.xtream) {
                 FText(Tr.f("Xtream login · {0}", p.user.orEmpty()), style = Fluent.type.caption, color = c.textSecondary, maxLines = 1, translate = false)
+                if (p.url.startsWith("http://", ignoreCase = true)) FText(UNENCRYPTED_SHORT, style = Fluent.type.caption, color = c.caution, maxLines = 1)
                 p.account?.summary()?.let { FText(it, style = Fluent.type.caption, color = c.textSecondary, maxLines = 2, translate = false) }
                 for (kind in XtreamKind.entries) {
                     val some = if (kind == XtreamKind.Movies) p.movies != false else p.series != false
@@ -246,6 +252,7 @@ private fun EditLoginBody(p: IptvPlaylist, dismiss: () -> Unit) {
             TextBox(pass, { pass = it }, Modifier.weight(1f), placeholder = "Password", leadingIcon = Icons.Lock, enabled = !busy, onSubmit = ::submit, height = 36.dp, clearable = false, visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation())
             Button(if (showPass) "Hide" else "Show", { showPass = !showPass }, kind = ButtonKind.Subtle, icon = if (showPass) Icons.Hide else Icons.Eye, height = 36.dp, enabled = !busy)
         }
+        if (server.trim().startsWith("http://", ignoreCase = true)) FText(UNENCRYPTED, style = Fluent.type.caption, color = c.caution, maxLines = 3)
         note?.let { FText(it, style = Fluent.type.caption, color = c.critical, maxLines = 6, translate = false) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(if (busy) "Signing in…" else "Sign in", ::submit, Modifier.weight(1f), ButtonKind.Accent, enabled = !busy && server.isNotBlank() && user.isNotBlank() && pass.isNotEmpty())

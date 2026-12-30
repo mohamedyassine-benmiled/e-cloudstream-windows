@@ -139,6 +139,34 @@ internal data class IptvAddress(val playlist: String, val kind: String, val id: 
     }
 }
 
+/**
+ * Recognises addresses of an Xtream service that have the login written into them. Those are played, never put on the clipboard or shared;
+ * ordinary links are still copied as before.
+ */
+internal object XtreamUrls {
+    /** The tooltip of a copy button that is off because the link has the login of an IPTV source in it */
+    const val COPY_OFF_TOOLTIP = "Copy is off: an IPTV link contains your user name and password"
+
+    // http://host/live/USER/PASSWORD/123.m3u8, also /movie/ and /series/, with an optional path before the folder
+    private val folder = Regex("""(?i)^https?://[^/\s?#]+/(?:[^/\s?#]+/)*(?:live|movie|series)/[^/\s?#]+/[^/\s?#]+/\d+(?:\.\w{2,5})?(?:[?#]\S*)?$""")
+
+    // /timeshift/USER/PASSWORD/123.m3u8 or /timeshift/USER/PASSWORD/123/2026-12-30:20-00.m3u8
+    private val timeshift = Regex("""(?i)^https?://[^/\s?#]+/(?:[^/\s?#]+/)*timeshift/[^/\s?#]+/[^/\s?#]+/\d+(?:/\d[\dT:\-]*(?:\.\w{2,5})?|(?:\.\w{2,5})?)(?:[?#]\S*)?$""")
+
+    // the short form panels put in M3U lists: http://host:8080/USER/PASSWORD/123 (the port tells it from ordinary site pages)
+    private val short = Regex("""(?i)^https?://[^/\s:?#]+:\d+/[^/\s?#]+/[^/\s?#]+/\d+(?:\.\w{2,5})?(?:[?#]\S*)?$""")
+    private val userParam = Regex("""[?&]username=""", RegexOption.IGNORE_CASE)
+    private val passParam = Regex("""[?&]password=""", RegexOption.IGNORE_CASE)
+
+    /** True for a stream address of an Xtream panel or an API call (player_api.php, get.php, xmltv.php) that carries the user name and password */
+    fun hasLogin(url: String): Boolean {
+        val u = url.trim()
+        if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) return false
+        if (folder.matches(u) || timeshift.matches(u) || short.matches(u)) return true
+        return userParam.containsMatchIn(u) && passParam.containsMatchIn(u)
+    }
+}
+
 /** One channel of a playlist; [licenseKey]: ClearKey "kid:key" (hex or base64), [licenseUrl]: a ClearKey license server */
 data class IptvChannel(
     val name: String,
@@ -218,6 +246,17 @@ object IptvPlaylists {
         return (p.account?.max ?: 1).let { it in 1..2 }
     }
 
+    /**
+     * True for a stream of an Xtream login: its address has the user name and password written into it, so copying or sharing it would hand
+     * the login to whoever reads the clipboard (or the browser it was opened in). [source] is the provider the link was played from, when known.
+     */
+    fun isXtreamLink(source: String?, url: String): Boolean {
+        if (XtreamUrls.hasLogin(url)) return true
+        if (source.isNullOrBlank()) return false
+        val api = APIHolder.getApiFromNameNull(source) as? IptvApi ?: return false
+        return find(api.playlistId)?.xtream == true
+    }
+
     // ------------------------------------------------------------------ Xtream logins
 
     /** What signing in found; [channels], [movies] and [series] count channels, film categories and series categories */
@@ -240,9 +279,12 @@ object IptvPlaylists {
         if (login.user.isEmpty() || login.pass.isEmpty()) return Result.failure(XtreamException(XtreamProblem.WrongLogin, "Enter the user name and the password"))
         val before = editing?.let { find(it) }
         if (editing != null && before == null) return Result.failure(IllegalStateException("This playlist was removed"))
-        fun taken(url: String) = synchronized(listLock) { playlists.any { it.id != editing && it.user == login.user && sameServer(it.url, url) } }
+        // the same provider, port and user name, whether it was saved as http:// before or is entered without a scheme (https://) now
+        val taken = { url: String ->
+            synchronized(listLock) { playlists.any { it.id != editing && it.user == login.user && (sameServer(it.url, url) || samePlace(it.url, url)) } }
+        }
         val already = IllegalStateException("This login is already added. Use Edit to change its password.")
-        if (login.servers().any(::taken)) return Result.failure(already)
+        if (login.servers().any(taken)) return Result.failure(already)
 
         val id = before?.id ?: java.util.UUID.randomUUID().toString().take(8)
         return try {
@@ -258,7 +300,8 @@ object IptvPlaylists {
                 // another address is tried only when nothing at this one said anything about the login
                 if (e.problem != XtreamProblem.Unreachable && e.problem != XtreamProblem.NotXtream && e.problem != XtreamProblem.ServerError) throw e
             }
-            if (account == null) throw problem!!
+            // a bare address is only tried over https://: never quietly again over http:// with the login in plain text
+            if (account == null) throw login.httpsOnly(problem!!)
             // one after the other: many logins allow one connection. A part the server does not answer is not known yet, not missing.
             suspend fun categories(kind: XtreamKind) = try { Xtream.categories(probe, kind.categories).size } catch (_: XtreamException) { null }
             val movies = categories(XtreamKind.Movies)
@@ -325,6 +368,13 @@ object IptvPlaylists {
     private fun sameServer(a: String, b: String): Boolean {
         fun norm(s: String) = s.trim().toHttpUrlOrNull()?.toString()?.trimEnd('/') ?: s.trimEnd('/')
         return norm(a) == norm(b)
+    }
+
+    /** The same host, port and path, whether saved as http:// or https:// */
+    private fun samePlace(a: String, b: String): Boolean {
+        val x = a.trim().toHttpUrlOrNull() ?: return false
+        val y = b.trim().toHttpUrlOrNull() ?: return false
+        return x.host.equals(y.host, true) && x.port == y.port && x.encodedPath.trimEnd('/') == y.encodedPath.trimEnd('/')
     }
 
     /** A login turned out to have films or series, or to have none: its sources follow */

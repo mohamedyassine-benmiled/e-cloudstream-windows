@@ -169,7 +169,8 @@ private fun cardEntries(card: SearchResponse, libraryState: Pair<WatchType, Bool
         add(MenuItem("Play", Icons.Play) { Navigator.openDetails(card, START_ACTION_RESUME_LATEST, null) })
         add(MenuItem("Open title page", Icons.Info) { Navigator.openDetails(card) })
         add(MenuItem("Details", Icons.Info) {
-            Overlays.message(card.apiName, listOf(card.name, card.url).joinToString("\n\n"))
+            // masked: an IPTV entry saved before the update can still have its login written in the address
+            Overlays.message(card.apiName, listOf(card.name, com.lagradost.desktop.runtime.LogMask.mask(card.url)).joinToString("\n\n"))
         })
         if (libraryState != null) {
             val (status, favourite) = libraryState

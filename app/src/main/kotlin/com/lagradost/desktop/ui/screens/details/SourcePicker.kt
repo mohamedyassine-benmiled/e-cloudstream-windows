@@ -29,6 +29,8 @@ import com.lagradost.cloudstream3.ui.result.callback
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.desktop.iptv.IptvPlaylists
+import com.lagradost.desktop.iptv.XtreamUrls
 import com.lagradost.desktop.net.LastSource
 import com.lagradost.desktop.net.SourceSeekability
 import com.lagradost.desktop.net.SourceWeight
@@ -310,10 +312,14 @@ private fun SourceRow(row: LinkRow, onClick: () -> Unit) {
         if (row.quality.isNotBlank()) TagPill(row.quality, emphasized = true)
         val url = row.link.url.trim()
         if (url.isNotEmpty()) {
+            // an Xtream stream address has the login in its path: copying it would put the password on the clipboard
+            val copyable = !IptvPlaylists.isXtreamLink(row.link.source, url)
             com.lagradost.desktop.ui.fluent.IconButton(
                 Icons.Copy,
                 onClick = {
-                    runCatching {
+                    if (IptvPlaylists.isXtreamLink(row.link.source, url)) {
+                        com.lagradost.desktop.ui.Toasts.show("Not copied: the link contains your IPTV login", false)
+                    } else runCatching {
                         java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(
                             java.awt.datatransfer.StringSelection(url),
                             null,
@@ -321,9 +327,10 @@ private fun SourceRow(row: LinkRow, onClick: () -> Unit) {
                         com.lagradost.desktop.ui.Toasts.show("Stream link copied", false)
                     }
                 },
-                tooltip = "Copy direct link",
+                tooltip = if (copyable) "Copy direct link" else XtreamUrls.COPY_OFF_TOOLTIP,
                 size = 30.dp,
                 iconSize = 14.dp,
+                enabled = copyable,
             )
         }
     }
