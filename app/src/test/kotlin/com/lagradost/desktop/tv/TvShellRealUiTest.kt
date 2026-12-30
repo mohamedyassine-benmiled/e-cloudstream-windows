@@ -27,10 +27,13 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.ui.WatchType
+import com.lagradost.cloudstream3.ui.search.SearchViewModel
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.NativeKeys
+import com.lagradost.desktop.core.AppVms
 import com.lagradost.desktop.core.Entry
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
@@ -130,8 +133,8 @@ class TvShellRealUiTest {
         assertTrue(what(), "timed out after ${timeoutMs}ms")
     }
 
-    private fun startShell(route: Route) {
-        setStack(route)
+    private fun startShell(vararg routes: Route) {
+        setStack(*routes)
         compose.setContent {
             FluentTheme {
                 val fm = LocalFocusManager.current
@@ -247,5 +250,42 @@ class TvShellRealUiTest {
         press(Key.Escape)
         assertEquals(null, TvOverlays.current)
         assertTrue(Navigator.current.route is Route.Settings)
+    }
+
+    @Test
+    fun backspaceOnAnEmptySearchBoxIsBack() {
+        startShell(Route.Home, Route.Search())
+        waitFor { hasText("Searches every extension you have installed.") }
+        // the search box has the cursor and nothing is typed: Backspace is Back, so the page is left (it used to be swallowed)
+        press(Key.Backspace)
+        flushEdt()
+        frames(2)
+        assertTrue(Navigator.current.route is Route.Home, "Backspace in an empty search box must go Back, was ${Navigator.current.route}")
+    }
+
+    @Test
+    fun comingBackToTheSearchPageDoesNotSearchTheSameQueryAgain() {
+        val vm = AppVms.get<SearchViewModel>()
+        startShell(Route.Home, Route.Search(query = "dune"))
+        waitFor { hasText("0 results for “dune”") }
+        waitFor { vm.searchResponse.value is Resource.Success || vm.searchResponse.value is Resource.Failure }
+        val before = vm.searchResponse.value
+        val beforeSearch = vm.currentSearch.value
+
+        // open a title on top of the search (as OK on a result does) and leave it with Back
+        compose.runOnIdle { Navigator.go(Route.Details("https://demo.test/title", "Demo", "A Title", null)) }
+        flushEdt()
+        waitFor { Navigator.current.route is Route.Details }
+        frames(3)
+        press(Key.Escape)
+        flushEdt()
+        waitFor { Navigator.current.route is Route.Search }
+        frames(4)
+        Thread.sleep(150)
+        frames(2)
+        // the query and its results were still in the view model: searching again would have cancelled them and started over
+        assertTrue(vm.searchResponse.value === before, "coming Back to the search page must not start the same search again")
+        assertTrue(vm.currentSearch.value === beforeSearch, "the results of the query are kept as they were")
+        assertTrue(hasText("0 results for “dune”"), "the results of the query are still on the page")
     }
 }
