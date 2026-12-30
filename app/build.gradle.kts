@@ -1493,6 +1493,9 @@ tasks.withType<Test>().configureEach {
     systemProperty("cloudstream.offline.fixtures.dir", offlineFixturesDir.get().asFile.absolutePath)
     systemProperty("cloudstream.android.res.dir", layout.projectDirectory.dir("src/main/android-res").asFile.absolutePath)
     systemProperty("cloudstream.android.generated.res.dir", layout.buildDirectory.dir("generated/androidR/resources/android-res").get().asFile.absolutePath)
+    // tests that start the runtime with a folder of their own must never mirror their settings into the user's real CloudStream-keep backup
+    // (DataKeep writes there unless it is told where to write: -Dcloudstream.keep, see DataKeepTest)
+    systemProperty("cloudstream.keep", layout.buildDirectory.dir("tmp/test-keep").get().asFile.absolutePath)
     doFirst {
         systemProperty("cloudstream.android.library.aars", androidLibraryRes.files.joinToString(File.pathSeparator) { it.absolutePath })
         if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
@@ -1572,7 +1575,12 @@ fun trainStartupArchive(root: File) {
         val scratch = File(System.getProperty("java.io.tmpdir"), "cloudstream-cds-training").also { it.deleteRecursively(); it.mkdirs() }
         val port = 8793
         val pb = ProcessBuilder(File(root, "CloudStream.exe").absolutePath).directory(root).redirectErrorStream(true)
-        pb.environment()["JAVA_TOOL_OPTIONS"] = "-Dcloudstream.data=${scratch.absolutePath} -Dcloudstream.devport=$port -Dcloudstream.ipcport=52998"
+        // the training start is a throw-away run: its data, its settings copy (keep) and the profile folders it may look at are all in scratch, never the user's
+        val scratchRoaming = File(scratch, "appdata/roaming").apply { mkdirs() }
+        val scratchLocal = File(scratch, "appdata/local").apply { mkdirs() }
+        pb.environment()["APPDATA"] = scratchRoaming.absolutePath
+        pb.environment()["LOCALAPPDATA"] = scratchLocal.absolutePath
+        pb.environment()["JAVA_TOOL_OPTIONS"] = "-Dcloudstream.data=${scratch.absolutePath} -Dcloudstream.keep=${File(scratch, "keep").absolutePath} -Dcloudstream.devport=$port -Dcloudstream.ipcport=52998"
         val proc = pb.start()
         Thread { runCatching { proc.inputStream.readBytes() } }.apply { isDaemon = true }.start()
         fun call(path: String): Boolean = runCatching {
