@@ -479,9 +479,14 @@ private fun TvConfirmOverlay(o: TvOverlay.Confirm) {
     val c = Fluent.colors
     val cursor = remember { TvCursor() }
     val ids = remember { listOf("cancel", "confirm") }
+    // the focus starts on Cancel once; a recomposition of the question (something behind it changed) must not pull it back from Confirm
+    var placed by remember { mutableStateOf(false) }
     SideEffect {
         cursor.sync(listOf(TvLine("buttons", ids)))
-        cursor.focus("buttons", "cancel")
+        if (!placed) {
+            placed = true
+            cursor.focus("buttons", "cancel")
+        }
     }
     fun pick(id: String) {
         if (id == "confirm") { TvOverlays.current = null; o.onConfirm() } else TvOverlays.cancel()

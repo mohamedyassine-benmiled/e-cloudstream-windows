@@ -43,7 +43,7 @@ $fwd = { param($p) $p.Replace([char]92, [char]47) }
 $cp = (Get-Content $cpFile -Raw).Trim()
 if ($Jar) { $cp = $cp.Replace((Join-Path $root "android\build\libs\android.jar"), $Jar) }
 $opts = @("-Xmx3g", "--enable-native-access=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
-  "--add-opens=java.desktop/java.awt=ALL-UNNAMED", "--add-exports=java.desktop/sun.awt=ALL-UNNAMED", "--add-exports=java.desktop/sun.java2d=ALL-UNNAMED",
+  "--add-opens=java.desktop/java.awt=ALL-UNNAMED", "--add-opens=java.desktop/java.awt.event=ALL-UNNAMED", "--add-exports=java.desktop/sun.awt=ALL-UNNAMED", "--add-exports=java.desktop/sun.java2d=ALL-UNNAMED",
   "-Xss4m", "-Dfile.encoding=UTF-8",
   # as the installed app starts (app/build.gradle.kts jpackage options): the extension sandbox needs the security manager allowed
   "-Djava.security.manager=allow", "-Dsun.java2d.d3d=false", "-XX:+UseShenandoahGC", "-XX:SoftMaxHeapSize=512m", "-XX:+ExplicitGCInvokesConcurrent", "`"-Dcloudstream.data=$(& $fwd (Resolve-Path $Data).Path)`"", "-Dcloudstream.devport=$Port", "-Dcloudstream.ipcport=$($Port + 44000)",
