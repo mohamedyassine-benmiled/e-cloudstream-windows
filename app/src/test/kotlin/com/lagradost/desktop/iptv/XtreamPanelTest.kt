@@ -57,10 +57,13 @@ private class FakePanel : AutoCloseable {
     private val server: HttpServer = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
     val port: Int get() = server.address.port
     val base: String get() = "http://127.0.0.1:$port"
-    val hits: MutableList<Hit> = java.util.Collections.synchronizedList(ArrayList())
+    // iterated by the test while the server threads add to it: a list that can be walked while it changes
+    val hits: MutableList<Hit> = java.util.concurrent.CopyOnWriteArrayList()
     private val concurrent = AtomicInteger(0)
     val maxConcurrent = AtomicInteger(0)
     @Volatile var answer: (Hit) -> Pair<Int, String> = { 404 to "" }
+    /** The Location header sent when [answer] gives a 3xx (for the redirect tests) */
+    @Volatile var location: (Hit) -> String? = { null }
     /** The one login this fake panel lets in; it is made up and means nothing */
     @Volatile var user: String = "iptvuser"
     @Volatile var pass: String = "iptvpass"
@@ -82,6 +85,7 @@ private class FakePanel : AutoCloseable {
             val hit = Hit(ex.requestURI.path, query, ex.requestHeaders.getFirst("User-Agent"))
             hits += hit
             val (code, body) = answer(hit)
+            if (code in 300..399) location(hit)?.let { ex.responseHeaders.add("Location", it) }
             val send = body.toByteArray(Charsets.UTF_8)
             ex.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
             ex.sendResponseHeaders(code, if (send.isEmpty()) -1 else send.size.toLong())
@@ -1089,6 +1093,63 @@ class XtreamPanelTest {
     }
 
     // ------------------------------------------------------------------ regressions from the static review of 98c9e990
+
+    /**
+     * Redirects of an Xtream request: same-scheme on the same host are followed, another host and too many are refused. (The https:// to
+     * http:// refusal is decided by the same rule, Xtream.redirectTarget / redirectRefusal, tested in XtreamRedirectTest.)
+     */
+    @Test
+    fun redirectsOfXtreamRequestsStayOnTheSameHostAndScheme() = runBlocking<Unit> {
+        val probe = IptvPlaylist("redir-1", "Redir", panel.base, panel.user, panel.pass)
+        val baseAnswer = panel.answer
+        try {
+            // a same-scheme redirect on the same host (as an http panel that moved its api folder answers) is followed
+            panel.answer = { hit ->
+                when (hit.path) {
+                    "/player_api.php" -> 302 to ""
+                    "/moved/player_api.php" -> baseAnswer(FakePanel.Hit("/player_api.php", hit.query, hit.userAgent))
+                    else -> baseAnswer(hit)
+                }
+            }
+            panel.location = { hit -> if (hit.path == "/player_api.php") "/moved/player_api.php?username=${panel.user}&password=${panel.pass}" else null }
+            val account = Xtream.account(probe)
+            assertEquals("Active", account.status)
+            assertEquals(2, account.max)
+            val paths = panel.hits.map { it.path }
+            assertEquals(listOf("/player_api.php", "/moved/player_api.php"), paths)
+            // every request still names the panel and carries the player user agent
+            assertTrue(panel.hits.all { it.userAgent == IptvPlaylists.USER_AGENT })
+            assertTrue(panel.hits[1].query["username"] == panel.user && panel.hits[1].query["password"] == panel.pass)
+
+            // another host: the login is not handed to it (the fake "other host" here is localhost)
+            panel.hits.clear()
+            panel.answer = { 302 to "" }
+            panel.location = { "http://localhost:${panel.port}/player_api.php?username=${panel.user}&password=${panel.pass}" }
+            val elsewhere = assertFailsWith<XtreamException> { Xtream.account(probe) }
+            assertEquals(XtreamProblem.UnsafeRedirect, elsewhere.problem)
+            assertTrue(elsewhere.message.orEmpty().contains("another host (localhost)"), elsewhere.message)
+            assertFalse(elsewhere.message.orEmpty().contains(panel.pass))
+            assertEquals(listOf("/player_api.php"), panel.hits.map { it.path }, "the other host was not asked")
+
+            // a redirect loop is stopped after a few hops, not followed for ever
+            panel.hits.clear()
+            panel.location = { "/player_api.php?username=${panel.user}&password=${panel.pass}" }
+            val loop = assertFailsWith<XtreamException> { Xtream.account(probe) }
+            assertEquals(XtreamProblem.ServerError, loop.problem)
+            assertTrue(loop.message.orEmpty().contains("too many times"), loop.message)
+            assertEquals(6, panel.hits.size)
+
+            // a redirect without a usable target is "not an Xtream server", not a crash
+            panel.hits.clear()
+            panel.location = { null }
+            assertEquals(XtreamProblem.NotXtream, assertFailsWith<XtreamException> { Xtream.account(probe) }.problem)
+            panel.location = { "ftp://127.0.0.1/file" }
+            assertEquals(XtreamProblem.NotXtream, assertFailsWith<XtreamException> { Xtream.account(probe) }.problem)
+        } finally {
+            panel.answer = baseAnswer
+            panel.location = { null }
+        }
+    }
 
     /** Finding 1: editing a login is password-only; an address of another login or of another kind is never loaded or played by a source */
     @Test

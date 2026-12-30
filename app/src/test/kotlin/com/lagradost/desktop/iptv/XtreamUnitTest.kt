@@ -2,6 +2,7 @@ package com.lagradost.desktop.iptv
 
 import com.lagradost.cloudstream3.mapper
 import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.io.File
 import java.net.URLDecoder
 import java.nio.file.Files
@@ -271,6 +272,68 @@ class IptvIdsTest {
         assertNull(IptvIds.episodeId(mainId, "https://cdn.example/series/file.mp4"))
         assertNull(IptvIds.episodeId(mainId, ""))
         assertNull(IptvIds.episodeId(mainId, "https://cdn.example/episode/4001.mp4"))
+    }
+}
+
+/** Redirects of an Xtream request: an https:// address is never sent on to http://, and the login never goes to another host */
+class XtreamRedirectTest {
+    private val https = "https://tv.example.com:8443/player_api.php?username=alice&password=SuperSecret1".toHttpUrl()
+    private val http = "http://tv.example.com:8080/player_api.php?username=alice&password=SuperSecret1".toHttpUrl()
+
+    @Test
+    fun httpsIsNeverSentOnToPlainHttp() {
+        // the downgrade, on the same host and with the login in the address: refused, with an explanation and how to allow http knowingly
+        val down = "http://tv.example.com:8443/player_api.php?username=alice&password=SuperSecret1"
+        assertNull(Xtream.redirectTarget(https, down))
+        val refusal = Xtream.redirectRefusal(https, down)!!
+        assertEquals(XtreamProblem.UnsafeRedirect, refusal.problem)
+        assertTrue(refusal.message.orEmpty().contains("from https:// to an unencrypted http://"), refusal.message)
+        assertTrue(refusal.message.orEmpty().contains("start the address with http://"), refusal.message)
+        assertFalse(refusal.message.orEmpty().contains("SuperSecret1"), refusal.message)
+        assertFalse(refusal.message.orEmpty().contains("alice"), refusal.message)
+        // even a downgrade through a relative or upper-case location is the same refusal
+        assertNull(Xtream.redirectTarget(https, "HTTP://tv.example.com:8443/player_api.php"))
+        assertEquals(XtreamProblem.UnsafeRedirect, Xtream.redirectRefusal(https, "HTTP://tv.example.com:8443/player_api.php")?.problem)
+
+        // same-scheme redirects on the same host are kept: a moved api folder, relative or absolute, any port on that host
+        assertEquals(
+            "https://tv.example.com:8443/player_api.php?username=alice&password=SuperSecret1",
+            Xtream.redirectTarget(https, "/player_api.php?username=alice&password=SuperSecret1").toString(),
+        )
+        assertEquals("https://tv.example.com:8443/moved/player_api.php", Xtream.redirectTarget(https, "https://tv.example.com:8443/moved/player_api.php").toString())
+        assertEquals("https://tv.example.com:9443/moved/player_api.php", Xtream.redirectTarget(https, "https://tv.example.com:9443/moved/player_api.php").toString())
+        assertNull(Xtream.redirectRefusal(https, "/moved/player_api.php"))
+
+        // another host is never given the login, whatever the scheme
+        val other = "https://other.example/player_api.php?username=alice&password=SuperSecret1"
+        assertNull(Xtream.redirectTarget(https, other))
+        assertEquals(XtreamProblem.UnsafeRedirect, Xtream.redirectRefusal(https, other)?.problem)
+        assertTrue(Xtream.redirectRefusal(https, other)!!.message.orEmpty().contains("another host (other.example)"))
+        assertFalse(Xtream.redirectRefusal(https, other)!!.message.orEmpty().contains("SuperSecret1"))
+
+        // nothing else is a server address; an empty location is no redirect target
+        assertNull(Xtream.redirectTarget(https, "ftp://tv.example.com/file"))
+        assertNull(Xtream.redirectTarget(https, "javascript:alert(1)"))
+        assertNull(Xtream.redirectTarget(https, null))
+        assertNull(Xtream.redirectTarget(https, "   "))
+        assertNull(Xtream.redirectRefusal(https, null))
+        // host names do not depend on case
+        assertNotNull(Xtream.redirectTarget(https, "https://TV.Example.COM/moved"))
+    }
+
+    @Test
+    fun explicitHttpStaysAllowedAndUpgradesToHttpsAreFollowed() {
+        // an explicitly entered http:// login keeps working as http://, and same-scheme redirects on its host are followed
+        assertEquals("http://tv.example.com:8080/moved/player_api.php", Xtream.redirectTarget(http, "/moved/player_api.php").toString())
+        assertEquals("http://tv.example.com/moved/player_api.php", Xtream.redirectTarget(http, "http://tv.example.com/moved/player_api.php").toString())
+        assertNull(Xtream.redirectRefusal(http, "/moved/player_api.php"))
+        // an http -> https redirect is an upgrade, not a downgrade: followed (same host)
+        val upgrade = "https://tv.example.com/player_api.php?username=alice&password=SuperSecret1"
+        assertEquals(upgrade, Xtream.redirectTarget(http, upgrade).toString())
+        assertNull(Xtream.redirectRefusal(http, upgrade))
+        // from http too, another host is refused
+        assertNull(Xtream.redirectTarget(http, "http://other.example/player_api.php"))
+        assertEquals(XtreamProblem.UnsafeRedirect, Xtream.redirectRefusal(http, "http://other.example/player_api.php")?.problem)
     }
 }
 

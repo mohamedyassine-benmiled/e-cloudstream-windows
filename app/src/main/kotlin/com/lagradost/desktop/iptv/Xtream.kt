@@ -11,7 +11,9 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,7 +34,7 @@ import java.util.concurrent.TimeUnit
  * Why an Xtream server did not let the user in, or did not answer as one. [Timeout]: the server was reached and accepted the connection, but did
  * not finish answering in time (a long list, a stalled panel) - different from [Unreachable], where there is no working connection at all.
  */
-internal enum class XtreamProblem { BadAddress, WrongLogin, Refused, Expired, Banned, Disabled, Unreachable, Timeout, NotXtream, ServerError }
+internal enum class XtreamProblem { BadAddress, WrongLogin, Refused, Expired, Banned, Disabled, Unreachable, Timeout, NotXtream, ServerError, UnsafeRedirect }
 
 /** A message for the person using the app. It never holds an address with the login in it, nor the exception it came from (whose text may). */
 internal class XtreamException(val problem: XtreamProblem, message: String) : IOException(message)
@@ -173,12 +175,13 @@ internal object Xtream {
                     .connectTimeout(minOf(15L, seconds).coerceAtLeast(1L), TimeUnit.SECONDS)
                     .readTimeout(minOf(60L, seconds).coerceAtLeast(1L), TimeUnit.SECONDS)
                     .callTimeout(seconds.coerceAtLeast(1L), TimeUnit.SECONDS)
+                    // redirects are followed by readFollowing, not by OkHttp: an https:// request must never be sent on to http:// with the
+                    // login in it, and another host must not be given the login either
+                    .followRedirects(false)
+                    .followSslRedirects(false)
                     .build()
                 try {
-                    client.newCall(Request.Builder().url(url).header("User-Agent", IptvPlaylists.USER_AGENT).build()).execute().use { r ->
-                        if (!r.isSuccessful) throw httpProblem(p, r.code)
-                        read(r.body.byteStream())
-                    }
+                    readFollowing(client, p, url, read)
                 } catch (e: XtreamException) {
                     throw e
                 } catch (_: JsonProcessingException) {
@@ -198,6 +201,61 @@ internal object Xtream {
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
                     throw unreachable(p)
                 }
+            }
+        }
+    }
+
+    /** How many redirects one request may follow */
+    private const val MAX_REDIRECTS = 5
+
+    /**
+     * Where a redirect of an Xtream request may go: another address with the same scheme, or an upgrade from http:// to https://, on the same
+     * host. Null when it must not be followed: an https:// request is never sent on to http:// (the login would travel unencrypted there),
+     * another host is not given the login (the user name and password are in the address), and anything but http/https is no server address.
+     */
+    internal fun redirectTarget(from: HttpUrl, location: String?): HttpUrl? {
+        val target = location?.trim()?.takeIf { it.isNotEmpty() }?.let { from.resolve(it) } ?: return null
+        if (target.scheme != "http" && target.scheme != "https") return null
+        if (from.scheme == "https" && target.scheme == "http") return null
+        if (!target.host.equals(from.host, true)) return null
+        return target
+    }
+
+    /** Why a redirect that [redirectTarget] refused was refused, as a message for the person (null: it may be followed) */
+    internal fun redirectRefusal(from: HttpUrl, location: String?): XtreamException? {
+        val target = location?.trim()?.takeIf { it.isNotEmpty() }?.let { from.resolve(it) }
+        if (target != null && from.scheme == "https" && target.scheme == "http") {
+            return XtreamException(
+                XtreamProblem.UnsafeRedirect,
+                "The server tried to send the login on from https:// to an unencrypted http:// address. That was not followed, so your user name " +
+                    "and password are never sent unencrypted. Use a server address that works with https://; if your provider only offers http://, " +
+                    "start the address with http:// to allow an unencrypted connection.",
+            )
+        }
+        if (target != null && (target.scheme == "http" || target.scheme == "https") && !target.host.equals(from.host, true)) {
+            return XtreamException(XtreamProblem.UnsafeRedirect, "The server redirected the login to another host (${target.host}), which was not followed.")
+        }
+        return null
+    }
+
+    /**
+     * One player_api.php request, following redirects by hand: same-scheme redirects and an http:// to https:// upgrade on the same host are
+     * followed (a few at most); an https:// to http:// redirect, another host, or too many redirects stop the request with an [XtreamException].
+     */
+    private fun <T> readFollowing(client: OkHttpClient, p: IptvPlaylist, start: HttpUrl, read: (InputStream) -> T): T {
+        var url = start
+        var redirects = 0
+        while (true) {
+            client.newCall(Request.Builder().url(url).header("User-Agent", IptvPlaylists.USER_AGENT).build()).execute().use { r ->
+                if (!r.isRedirect) {
+                    if (!r.isSuccessful) throw httpProblem(p, r.code)
+                    return read(r.body.byteStream())
+                }
+                val location = r.header("Location")
+                val target = redirectTarget(url, location)
+                if (target == null) throw redirectRefusal(url, location) ?: notXtream(p)
+                if (++redirects > MAX_REDIRECTS) throw XtreamException(XtreamProblem.ServerError, "The server redirected the login too many times.")
+                url = target
             }
         }
     }
