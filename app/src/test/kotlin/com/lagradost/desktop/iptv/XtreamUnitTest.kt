@@ -52,7 +52,7 @@ class XtreamLoginTest {
         assertEquals(listOf("https://tv.example.com:2095"), bare.servers())
 
         // https did not work: the person is told that http:// was not tried and how to allow it knowingly
-        for (problem in listOf(XtreamProblem.Unreachable, XtreamProblem.NotXtream)) {
+        for (problem in listOf(XtreamProblem.Unreachable, XtreamProblem.NotXtream, XtreamProblem.Timeout)) {
             val original = XtreamException(problem, "host stopped answering")
             val explained = bare.httpsOnly(original)
             val message = explained.message!!
@@ -225,6 +225,52 @@ class XtreamUrlsTest {
             "",
         )
         for (u in ordinary) assertFalse(XtreamUrls.hasLogin(u), u)
+    }
+
+    @Test
+    fun keyWithHashHasExactlyThatJavaHashAndHoldsNothingElse() {
+        val hashes = listOf(0, 1, 31, 32, 12345, -1, Int.MIN_VALUE, Int.MAX_VALUE, Int.MAX_VALUE - 1,
+            "http://tv.example.com:8080/live/alice/SuperSecret1/102.m3u8".replace("/", "").hashCode(),
+            "iptv-1234abcd-live-101".hashCode())
+        for (h in hashes) {
+            val key = XtreamUrls.keyWithHash(h)
+            assertEquals(7, key.length, "hash $h")
+            assertEquals(h, key.hashCode(), "hash $h")
+            // the key is not an address and has no slash (the engine strips slashes from what it hashes)
+            assertFalse(key.contains('/'), key)
+            assertFalse(XtreamUrls.hasLogin(key), key)
+            assertTrue(XtreamUrls.keyWithHash(h) == key, "the stand-in must be the same every time")
+        }
+        // two different saved numbers never get the same stand-in
+        assertFalse(XtreamUrls.keyWithHash(42) == XtreamUrls.keyWithHash(43))
+    }
+}
+
+/** Saved ids of IPTV episodes: they follow the stream id, not the number the provider displays */
+class IptvIdsTest {
+    @Test
+    fun episodeIdFollowsTheStreamIdOnly() {
+        val mainId = "iptv-abc-series-3001".hashCode()
+        val a = IptvIds.episodeId(mainId, "iptv://abc/episode/4001.mkv")!!
+        val b = IptvIds.episodeId(mainId, "iptv://abc/episode/4002.mp4")!!
+        assertTrue(a != b)
+        // the same stream id gives the same saved id whatever the extension, the season or the displayed number: reordering, adding episodes or
+        // renumbering them does not move a saved position to another episode
+        assertEquals(a, IptvIds.episodeId(mainId, "iptv://abc/episode/4001.mp4"))
+        assertEquals(a, IptvIds.episodeId(mainId, "iptv://abc/iptv://abc/episode/4001.mkv"))
+        assertEquals(a, IptvIds.episodeId(mainId, "iptv://abc/episode/4001"))
+        // large stream ids wrap into 32 bits and stay distinct
+        val big1 = IptvIds.episodeId(mainId, "iptv://abc/episode/4000000000.mp4")!!
+        val big2 = IptvIds.episodeId(mainId, "iptv://abc/episode/4000000001.mp4")!!
+        assertTrue(big1 != big2)
+        // another title gives other ids
+        assertTrue(a != IptvIds.episodeId("iptv-abc-series-3002".hashCode(), "iptv://abc/episode/4001.mkv"))
+        // not an IPTV episode: the engine keeps its own id (null)
+        assertNull(IptvIds.episodeId(mainId, "iptv://abc/movie/4001.mkv"))
+        assertNull(IptvIds.episodeId(mainId, "iptv://abc/series/3001"))
+        assertNull(IptvIds.episodeId(mainId, "https://cdn.example/series/file.mp4"))
+        assertNull(IptvIds.episodeId(mainId, ""))
+        assertNull(IptvIds.episodeId(mainId, "https://cdn.example/episode/4001.mp4"))
     }
 }
 
@@ -560,6 +606,46 @@ class XtreamTitlesTest {
     }
 
     @Test
+    fun readsEpisodesThatOnlyCarryStreamIdInAFlatListOrByObject() {
+        // a flat list of episodes, each with stream_id instead of id and its own season
+        val flat = XtreamTitles.series(
+            node(
+                """{"info":{"name":"Show"},"episodes":[
+                    {"stream_id":5101,"episode_num":1,"season":1,"title":"Flat One","container_extension":"mkv"},
+                    {"stream_id":"5102","episode_num":2,"season":1,"title":"Flat Two","container_extension":"mp4"},
+                    {"stream_id":5103,"episode_num":1,"season":2,"title":"Flat Three"}
+                ]}""",
+            ),
+        ).second
+        assertEquals(listOf("5101", "5102", "5103"), flat.map { it.id })
+        assertEquals(listOf(1, 1, 2), flat.map { it.season })
+        assertEquals(listOf(1, 2, 1), flat.map { it.number })
+        assertEquals(listOf("mkv", "mp4", null), flat.map { it.extension })
+
+        // grouped by season, episodes carrying only stream_id; where both are sent "id" is used
+        val grouped = XtreamTitles.series(
+            node(
+                """{"info":{},"episodes":{
+                    "1":[{"stream_id":6001,"episode_num":1,"title":"A","info":{}},{"stream_id":"6002","episode_num":2,"title":"B"}],
+                    "2":[{"id":6003,"stream_id":6100,"episode_num":1,"title":"C"}]
+                }}""",
+            ),
+        ).second
+        assertEquals(listOf("6001", "6002", "6003"), grouped.map { it.id })
+        assertEquals(listOf(1, 1, 2), grouped.map { it.season })
+
+        // a flat list mixing episodes with both fields and ones with only id keeps every episode
+        val mixed = XtreamTitles.series(
+            node("""{"info":{},"episodes":[{"id":7001,"stream_id":7101,"episode_num":1,"title":"One"},{"stream_id":7002,"episode_num":2,"title":"Two"}]}"""),
+        ).second
+        assertEquals(listOf("7001", "7002"), mixed.map { it.id })
+
+        // objects that are neither episodes nor containers of episodes are still left alone
+        assertTrue(XtreamTitles.series(node("""{"info":{},"episodes":{"1":[{"foo":"bar"},{"episode_num":1,"title":"No id"}]}}""")).second.isEmpty())
+        assertTrue(XtreamTitles.series(node("""{"info":{},"episodes":{"1":{"name":"Not an episode"}}}""")).second.isEmpty())
+    }
+
+    @Test
     fun episodeNamesKeepOnlyWhatThePageDoesNotWriteItself() {
         assertEquals("Lies", XtreamTitles.episodeName("Dark - S01E02 - Lies", 2))
         assertEquals("Pilot", XtreamTitles.episodeName("Show.S02E10.Pilot", 10))
@@ -731,5 +817,30 @@ class XtreamCatalogTest {
         val junk = File(dir, "junk.list").apply { writeText("not a catalogue") }
         assertNull(XtreamCatalog.open(junk))
         assertNull(XtreamCatalog.open(File(dir, "missing.list")))
+    }
+
+    @Test
+    fun aCatalogueWhoseFileWasRetiredReadsOnFromTheListThatTookItsPlace() {
+        val dir = tempDir()
+        val rowsA = (1..5).map { row("$it", "Old $it", "1") } + row("101", "Old Extra", "2")
+        val rowsB = (1..4).map { row("${200 + it}", "New ${200 + it}", "1") } + row("301", "New Dune", "2")
+        val fileA = File(dir, "Movies-1000.list")
+        val fileB = File(dir, "Movies-2000.list")
+        val a = build(dir, cats = listOf("1" to "Action", "2" to "Drama"), rows = rowsA)
+        val b = runBlocking { XtreamCatalog.write(fileB, XtreamKind.Movies, listOf("1" to "Action", "2" to "Drama"), 2000L) { emit -> rowsB.forEach { emit(it) } } }
+        // the renewal published the new list and deleted the file of the old one
+        a.renewed = { b }
+        assertTrue(fileA.delete())
+        // a reader that still holds the old catalogue goes on with the list that took over: pages, search and lookup alike
+        assertEquals(listOf("New 201", "New 202", "New 203", "New 204"), a.page("Action", 1).map { it.name })
+        assertEquals("New Dune", a.find("301")?.name)
+        assertNull(a.find("1"))
+        assertEquals(listOf("New Dune"), a.search("dune", 10).map { it.name })
+        assertTrue(a.hasNext("Action", 1).not())
+        // once the playlist is gone too, there is nothing left to read: empty answers, no exception
+        a.renewed = { null }
+        assertTrue(a.page("Action", 1).isEmpty())
+        assertNull(a.find("301"))
+        assertTrue(a.search("dune", 10).isEmpty())
     }
 }

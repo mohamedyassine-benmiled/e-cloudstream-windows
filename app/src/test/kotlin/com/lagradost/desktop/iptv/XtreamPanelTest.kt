@@ -9,9 +9,11 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.MovieSearchResponse
+import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.ui.WatchType
+import com.lagradost.cloudstream3.ui.result.getId
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
@@ -36,6 +38,7 @@ import java.net.URLDecoder
 import java.nio.file.Files
 import java.util.Base64
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -61,6 +64,8 @@ private class FakePanel : AutoCloseable {
     /** The one login this fake panel lets in; it is made up and means nothing */
     @Volatile var user: String = "iptvuser"
     @Volatile var pass: String = "iptvpass"
+    /** What the short guide (get_short_epg) says is on now */
+    @Volatile var epgTitle: String = "Evening News"
 
     init {
         server.executor = Executors.newFixedThreadPool(8)
@@ -222,7 +227,7 @@ class XtreamPanelTest {
         fun b64(s: String) = Base64.getEncoder().encodeToString(s.toByteArray(Charsets.UTF_8))
         val now = System.currentTimeMillis() / 1000
         return """{"epg_listings":[
-            {"id":"1","epg_id":"1","title":"${b64("Evening News")}","lang":"en","start":"","end":"","description":"${b64("Main bulletin")}","channel_id":"news24","start_timestamp":"${now - 600}","stop_timestamp":"${now + 3000}"},
+            {"id":"1","epg_id":"1","title":"${b64(panel.epgTitle)}","lang":"en","start":"","end":"","description":"${b64("Main bulletin")}","channel_id":"news24","start_timestamp":"${now - 600}","stop_timestamp":"${now + 3000}"},
             {"id":"2","epg_id":"1","title":"${b64("Late Show")}","lang":"en","start":"","end":"","description":"${b64("Talk")}","channel_id":"news24","start_timestamp":"${now + 3000}","stop_timestamp":"${now + 6600}"}
         ]}"""
     }
@@ -369,9 +374,19 @@ class XtreamPanelTest {
         assertEquals("Action", secondRow.items.single().name)
         assertEquals(30, secondRow.items.single().list.size)
         assertTrue(secondRow.hasNext)
-        assertNull(mixed.getMainPage(2, MainPageRequest("second", "list:second", false)))
+        // a stand-in entry that says more follows: page 2 of the same entry goes on with the same row, and page 3 is its empty end
+        val secondPage = mixed.getMainPage(2, MainPageRequest("second", "list:second", false))!!
+        assertEquals("Action", secondPage.items.single().name)
+        assertEquals(40, secondPage.items.single().list.size)
+        assertEquals("Film 70", secondPage.items.single().list.last().name)
+        assertFalse(secondPage.hasNext)
+        val secondEnd = mixed.getMainPage(3, MainPageRequest("second", "list:second", false))!!
+        assertTrue(secondEnd.items.single().list.isEmpty())
+        assertFalse(secondEnd.hasNext)
         val thirdRow = mixed.getMainPage(1, MainPageRequest("third", "list:third", false))!!
         assertEquals("Drama", thirdRow.items.single().name)
+        assertEquals(25, thirdRow.items.single().list.size)
+        assertFalse(thirdRow.hasNext)
         val others = mixed.getMainPage(1, MainPageRequest("others", "list:others", false))!!
         assertEquals(listOf("Other"), others.items.map { it.name })
         assertEquals(5, others.items.single().list.size)
@@ -1014,5 +1029,631 @@ class XtreamPanelTest {
         assertEquals("Dune (2021)", r.name)
         assertEquals("http://img.example/p1.jpg", r.posterUrl)
         assertEquals("iptv://${p.id}/movie/2001.mkv", r.dataUrl)
+    }
+
+    /** Finding 9: the real Home path for a cold source, end to end: stand-in rows, then the next page of the row that says it has more */
+    @Test
+    fun standInRowsPageOnAndLeadIntoTheRealRows() = runBlocking<Unit> {
+        // a login whose list is not read yet (as after a restart): mainPage shows the four stand-ins
+        val s = signInNew(name = "Cold Home", prefetch = false)
+        val p = s.playlist
+        val home = IptvApi(p.id, p.name + " · Movies", IptvSection.Movies)
+        assertEquals(listOf("first", "second", "third", "others"), home.mainPage.map { it.name })
+        assertEquals(listOf("list:first", "list:second", "list:third", "list:others"), home.mainPage.map { it.data })
+        val entries = home.mainPage.toList()
+
+        // page 1 of each stand-in is what Home fetches when the source is picked
+        val rows = LinkedHashMap<String, Pair<List<SearchResponse>, Boolean>>()
+        for (entry in entries) {
+            val answer = home.getMainPage(1, MainPageRequest(entry.name, entry.data, entry.horizontalImages))!!
+            for (row in answer.items) rows[row.name] = row.list to answer.hasNext
+        }
+        assertEquals(listOf("Recently added", "Action", "Drama", "Other"), rows.keys.toList())
+        // the list has come: mainPage now names the real rows, with the plain data Home asks the next pages with
+        assertEquals(listOf("Recently added", "Action", "Drama", "Other"), home.mainPage.map { it.name })
+        assertEquals(setOf("row"), home.mainPage.map { it.data }.toSet())
+
+        val (actionFirst, actionMore) = rows.getValue("Action")
+        assertEquals(30, actionFirst.size)
+        assertTrue(actionMore)
+        // Home keeps the page it loaded (one) and expands by the row's name: the place in mainPage, then page 2 of that row
+        val index = home.mainPage.indexOfFirst { it.name == "Action" }
+        assertTrue(index >= 0)
+        val data = home.mainPage[index]
+        val actionNext = home.getMainPage(2, MainPageRequest(data.name, data.data, data.horizontalImages))!!
+        assertEquals("Action", actionNext.items.single().name)
+        assertEquals(40, actionNext.items.single().list.size)
+        assertFalse(actionNext.hasNext)
+        assertEquals(70, (actionFirst + actionNext.items.single().list).map { it.url }.toSet().size)
+        // a row with no more says so on page 1
+        assertFalse(rows.getValue("Drama").second)
+        assertEquals(25, rows.getValue("Drama").first.size)
+        assertEquals(5, rows.getValue("Recently added").first.size)
+
+        // and a stand-in entry that was asked for its next page directly keeps answering the same row (the list was built by then)
+        val again = home.getMainPage(2, MainPageRequest("second", "list:second", false))!!
+        assertEquals("Action", again.items.single().name)
+        assertEquals(40, again.items.single().list.size)
+        assertFalse(again.hasNext)
+        // the series list of the same login has not been read yet either: its cold source pages the same way
+        val seriesApi = IptvApi(p.id, p.name + " · Series", IptvSection.Series)
+        assertEquals(listOf("first", "second", "third", "others"), seriesApi.mainPage.map { it.name })
+        val stand = seriesApi.getMainPage(1, MainPageRequest("second", "list:second", false))!!
+        assertEquals("Drama Series", stand.items.single().name)
+        assertEquals(30, stand.items.single().list.size)
+        assertTrue(stand.hasNext)
+        val standNext = seriesApi.getMainPage(2, MainPageRequest("second", "list:second", false))!!
+        assertEquals("Drama Series", standNext.items.single().name)
+        assertEquals(10, standNext.items.single().list.size)
+        assertFalse(standNext.hasNext)
+    }
+
+    // ------------------------------------------------------------------ regressions from the static review of 98c9e990
+
+    /** Finding 1: editing a login is password-only; an address of another login or of another kind is never loaded or played by a source */
+    @Test
+    fun editingIsPasswordOnlyAndAddressesOfOtherSourcesAreRefused() = runBlocking<Unit> {
+        val other = FakePanel()
+        other.answer = { hit -> answer(hit) }
+        try {
+            val s = signInNew(name = "Fixed")
+            val p = s.playlist
+            list(p, XtreamKind.Movies); list(p, XtreamKind.Series)
+            val otherUrl = "http://127.0.0.1:${other.port}"
+
+            // another server is refused for an edit; the login keeps everything it had
+            val movedServer = IptvPlaylists.signIn(otherUrl, panel.user, panel.pass, editing = p.id)
+            val e1 = movedServer.exceptionOrNull()
+            assertTrue(e1 is IllegalStateException, e1.toString())
+            assertTrue(e1!!.message.orEmpty().contains("Only the password can be changed"), e1.message)
+            assertEquals(p, IptvPlaylists.find(p.id))
+            // another user name is refused too
+            val movedUser = IptvPlaylists.signIn(panel.base, "someoneElse", panel.pass, editing = p.id)
+            val e2 = movedUser.exceptionOrNull()
+            assertTrue(e2 is IllegalStateException, e2.toString())
+            assertTrue(e2!!.message.orEmpty().contains("new login"), e2.message)
+            assertEquals(p, IptvPlaylists.find(p.id))
+            // and neither attempt asked the server anything about the login
+            assertTrue(panel.hits.none { it.query["username"] == "someoneElse" })
+
+            // a second login on the other panel: another server with other titles
+            val q = IptvPlaylists.signIn(otherUrl, panel.user, panel.pass, wantedName = "Other TV", prefetch = false).getOrThrow()
+            added += q.playlist.id
+            val qp = q.playlist
+            val live = IptvApi(p.id, p.name, IptvSection.Live)
+            val movies = IptvApi(p.id, p.name + " · Movies", IptvSection.Movies)
+            val series = IptvApi(p.id, p.name + " · Series", IptvSection.Series)
+            // a title page of another login, or of another kind, is refused instead of being loaded with this login
+            assertFailsWith<ErrorLoadingException> { movies.load("iptv://${qp.id}/movie/2001") }
+            assertFailsWith<ErrorLoadingException> { movies.load("iptv://${p.id}/series/3001") }
+            assertFailsWith<ErrorLoadingException> { series.load("iptv://${p.id}/movie/2001") }
+            assertFailsWith<ErrorLoadingException> { live.load("iptv://${p.id}/movie/2001") }
+            assertFailsWith<ErrorLoadingException> { live.load("iptv://${qp.id}/live/101") }
+            // the right source of the right login still works
+            assertEquals("Dune (2021)", (movies.load("iptv://${p.id}/movie/2001") as MovieLoadResponse).name)
+            assertEquals("Dark", (series.load("iptv://${p.id}/series/3001") as TvSeriesLoadResponse).name)
+
+            // playback: wrong kind or wrong owner is not played
+            val links = ArrayList<ExtractorLink>()
+            val cb: (ExtractorLink) -> Unit = { links += it }
+            assertFalse(series.loadLinks("iptv://${p.id}/movie/2001.mkv", false, {}, cb))
+            assertFalse(movies.loadLinks("iptv://${p.id}/episode/4001.mkv", false, {}, cb))
+            assertFalse(live.loadLinks("iptv://${p.id}/movie/2001.mkv", false, {}, cb))
+            assertFalse(movies.loadLinks("iptv://${qp.id}/movie/2001.mkv", false, {}, cb))
+            assertFalse(live.loadLinks("iptv://${qp.id}/live/101", false, {}, cb))
+            assertTrue(links.isEmpty())
+            assertTrue(movies.loadLinks("iptv://${p.id}/movie/2001.mkv", false, {}, cb))
+            assertTrue(series.loadLinks("iptv://${p.id}/episode/4001.mkv", false, {}, cb))
+            assertEquals(2, links.size)
+
+            // an address of an earlier version (login in the path): only for a live channel, only on this login's own server and address
+            val ownOld = "http://127.0.0.1:${panel.port}/live/${panel.user}/${panel.pass}/101.m3u8"
+            val foreignOld = "http://127.0.0.1:${other.port}/live/${panel.user}/${panel.pass}/101.m3u8"
+            val elsewhere = "http://elsewhere.example:8080/live/${panel.user}/${panel.pass}/101.m3u8"
+            assertFailsWith<ErrorLoadingException> { live.load(foreignOld) }
+            assertFailsWith<ErrorLoadingException> { live.load(elsewhere) }
+            assertFailsWith<ErrorLoadingException> { movies.load(ownOld) }
+            assertEquals(ownOld, (live.load(ownOld) as LiveStreamLoadResponse).uniqueUrl)
+
+            // data saved by an earlier version: channel JSON with the real address; played with today's password, only by the live source, only on
+            // this login's server
+            val oldChannelJson = IptvChannel("News 24", ownOld, null, "News", null, emptyMap()).toJson()
+            val foreignJson = IptvChannel("News 24", foreignOld, null, "News", null, emptyMap()).toJson()
+            assertFalse(movies.loadLinks(oldChannelJson, false, {}, cb))
+            assertFalse(live.loadLinks(foreignJson, false, {}, cb))
+            assertFalse(live.loadLinks(IptvChannel("News 24", elsewhere, null, "News", null, emptyMap()).toJson(), false, {}, cb))
+            val before = links.size
+            assertTrue(live.loadLinks(oldChannelJson, false, {}, cb))
+            assertEquals(ownOld, links[before].url)
+            // the old address of the other login's source would not even be accepted by the other login's live source when it is not its own
+            val otherLive = IptvApi(qp.id, qp.name, IptvSection.Live)
+            assertTrue(otherLive.loadLinks(oldChannelJson, false, {}, cb).not())
+        } finally {
+            other.close()
+        }
+    }
+
+    /** Finding 2: a sign-in or edit that fails leaves the working login, its channels and its account exactly as they were */
+    @Test
+    fun aFailedEditLeavesTheWorkingLoginChannelsAndAccountAlone() = runBlocking<Unit> {
+        val s = signInNew(name = "Steady", prefetch = false)
+        val p = s.playlist
+        assertEquals(4, Channels.of(p).size)
+        val channelCalls = panel.hits.count { it.query["action"] == "get_live_streams" }
+
+        // the provider changes the password; a sign-in with a wrong one fails
+        panel.pass = "newSecret42"
+        val bad = IptvPlaylists.signIn(panel.base, panel.user, "wrongSecret1", editing = p.id)
+        assertEquals(XtreamProblem.WrongLogin, (bad.exceptionOrNull() as XtreamException).problem)
+        // the old login is still the one shown, with the channels already here and no new channel request (the failed probe was kept aside)
+        assertEquals(p, IptvPlaylists.find(p.id))
+        assertEquals(4, Channels.of(p).size)
+        assertEquals(channelCalls, panel.hits.count { it.query["action"] == "get_live_streams" })
+        val live = IptvApi(p.id, p.name, IptvSection.Live)
+        val r = live.load("iptv://${p.id}/live/101") as LiveStreamLoadResponse
+        val oldLink = linksOf(live, r.dataUrl)
+        assertTrue(oldLink.url.contains("/iptvpass/"), oldLink.url)
+
+        // the right new password is put in place together with the channels read with it
+        val ok = IptvPlaylists.signIn(panel.base, panel.user, panel.pass, editing = p.id, prefetch = false).getOrThrow()
+        val now = IptvPlaylists.find(p.id)!!
+        assertEquals(ok.playlist, now)
+        assertEquals("newSecret42", now.pass)
+        assertEquals(4, Channels.of(now).size)
+        val r2 = live.load("iptv://${p.id}/live/101") as LiveStreamLoadResponse
+        assertTrue(linksOf(live, r2.dataUrl).url.contains("/newSecret42/"))
+        // and the guide page came with the new login
+        assertTrue(r2.plot.orEmpty().contains("Evening News"), r2.plot)
+        assertEquals(p.id, now.id); assertEquals(p.name, now.name)
+    }
+
+    /** Finding 2: a list read that is still on its way when the playlist is removed or edited never lands */
+    @Test
+    fun aReadStillOnItsWayDoesNotLandAfterRemovalOrEdit() = runBlocking<Unit> {
+        val base = panel.answer
+        try {
+            // --- removed while the list is being read
+            val s = signInNew(name = "Gone Soon", prefetch = false)
+            val p = s.playlist
+            val entered = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            panel.answer = { hit ->
+                if (hit.query["action"] == "get_vod_streams" && hit.query["category_id"] == null) {
+                    entered.countDown()
+                    release.await(10, TimeUnit.SECONDS)
+                    base(hit)
+                } else base(hit)
+            }
+            val job = XtreamLists.refresh(p, XtreamKind.Movies)
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val folder = File(XtreamLists.root(), p.id)
+            IptvPlaylists.remove(p.id)
+            added -= p.id
+            release.countDown()
+            val outcome = runCatching { withTimeout(10_000) { job.await() } }
+            assertTrue(outcome.isFailure, "a read for a removed playlist must not give a catalogue: $outcome")
+            withTimeout(5_000) { while (folder.exists()) delay(20) }
+            assertNull(XtreamLists.peek(p.id, XtreamKind.Movies))
+            assertNull(IptvPlaylists.find(p.id))
+            assertFalse(folder.exists(), "the stale read left files behind")
+
+            // --- password edited while the list is being read: the read of the old revision is stopped and its file never becomes the list
+            val s2 = signInNew(name = "Race", prefetch = false)
+            val p2 = s2.playlist
+            val entered2 = java.util.concurrent.CountDownLatch(1)
+            val release2 = java.util.concurrent.CountDownLatch(1)
+            panel.answer = { hit ->
+                if (hit.query["action"] == "get_vod_streams" && hit.query["category_id"] == null) {
+                    entered2.countDown()
+                    release2.await(10, TimeUnit.SECONDS)
+                    base(hit)
+                } else base(hit)
+            }
+            val oldJob = XtreamLists.refresh(p2, XtreamKind.Movies)
+            assertTrue(entered2.await(5, TimeUnit.SECONDS))
+            panel.answer = base
+            val oldRev = IptvPlaylists.revision(p2.id)
+            panel.pass = "newSecret42"
+            val edited = IptvPlaylists.signIn(panel.base, panel.user, panel.pass, editing = p2.id, prefetch = false).getOrThrow()
+            assertTrue(IptvPlaylists.revision(p2.id) > oldRev)
+            release2.countDown()
+            val oldOutcome = runCatching { withTimeout(10_000) { oldJob.await() } }
+            assertTrue(oldOutcome.isFailure, "a read of the old revision must not give a catalogue: $oldOutcome")
+            assertNull(XtreamLists.peek(p2.id, XtreamKind.Movies))
+            val folder2 = File(XtreamLists.root(), p2.id)
+            withTimeout(5_000) { while (folder2.listFiles().orEmpty().any { it.name.endsWith(".list") }) delay(20) }
+            // a read for the new revision works and is the one shown
+            val fresh = withTimeout(15_000) { XtreamLists.refresh(edited.playlist, XtreamKind.Movies).await() }
+            assertEquals(100, fresh.total)
+            assertEquals(fresh, XtreamLists.peek(p2.id, XtreamKind.Movies))
+        } finally {
+            panel.answer = base
+        }
+    }
+
+    /** Finding 2: offers and account updates that answer a revision before an edit do not touch the login as it is now */
+    @Test
+    fun lateOffersAndAccountUpdatesOfAnOldRevisionAreDropped() = runBlocking<Unit> {
+        val s = signInNew(name = "Meta", prefetch = false)
+        val p = s.playlist
+        val oldRev = IptvPlaylists.revision(p.id)
+        panel.pass = "newSecret42"
+        val edited = IptvPlaylists.signIn(panel.base, panel.user, panel.pass, editing = p.id, prefetch = false).getOrThrow().playlist
+        val newRev = IptvPlaylists.revision(p.id)
+        assertTrue(newRev > oldRev)
+        val staleAccount = XtreamAccount("Expired", 1L, 9, 9, emptyList())
+        IptvPlaylists.offers(p.id, XtreamKind.Movies, false, oldRev)
+        IptvPlaylists.updateAccount(p.id, staleAccount, oldRev)
+        assertEquals(true, IptvPlaylists.find(p.id)?.movies)
+        assertEquals(edited.account, IptvPlaylists.find(p.id)?.account)
+        // while answers for the current revision are taken
+        IptvPlaylists.offers(p.id, XtreamKind.Movies, false, newRev)
+        IptvPlaylists.updateAccount(p.id, staleAccount, newRev)
+        assertEquals(false, IptvPlaylists.find(p.id)?.movies)
+        assertEquals(staleAccount, IptvPlaylists.find(p.id)?.account)
+        // the login itself still has its identity, server, user name and name
+        assertEquals(p.id, edited.id); assertEquals(p.name, edited.name); assertEquals(p.url, edited.url); assertEquals(p.user, edited.user)
+    }
+
+    /** Finding 3: Refresh reads both lists again; a failed read keeps them, an empty answer clears them and their source */
+    @Test
+    fun refreshReadsBothListsAgainAndKeepsOrClearsThemByTheAnswer() = runBlocking<Unit> {
+        val base = panel.answer
+        val s = signInNew(name = "Forced")
+        val p = s.playlist
+        assertEquals(100, list(p, XtreamKind.Movies).total)
+        assertEquals(40, list(p, XtreamKind.Series).total)
+        fun streamCalls() = panel.hits.count { it.query["action"] == "get_vod_streams" && it.query["category_id"] == null }
+        fun seriesCalls() = panel.hits.count { it.query["action"] == "get_series" && it.query["category_id"] == null }
+        assertEquals(1, streamCalls()); assertEquals(1, seriesCalls())
+        val folder = File(XtreamLists.root(), p.id)
+        fun moviesFiles() = folder.listFiles().orEmpty().filter { it.name.startsWith("Movies-") && it.name.endsWith(".list") }
+
+        try {
+            // Refresh: both lists are read again even though they are already here
+            val refreshed = IptvPlaylists.refresh(p.id).getOrThrow()
+            assertEquals(p.id, refreshed.playlist.id)
+            withTimeout(15_000) { while (streamCalls() < 2 || seriesCalls() < 2 || XtreamLists.progress.isNotEmpty()) delay(25) }
+            assertEquals(2, streamCalls()); assertEquals(2, seriesCalls())
+            assertEquals(100, XtreamLists.peek(p.id, XtreamKind.Movies)?.total)
+            assertEquals(40, XtreamLists.peek(p.id, XtreamKind.Series)?.total)
+
+            // a failed refresh keeps the lists that were here, on disk and in memory
+            panel.answer = { hit -> if (hit.query["action"] == "get_vod_streams" || hit.query["action"] == "get_series") 500 to "" else base(hit) }
+            IptvPlaylists.refresh(p.id).getOrThrow()
+            withTimeout(15_000) { while (streamCalls() < 3 || seriesCalls() < 3 || XtreamLists.progress.isNotEmpty()) delay(25) }
+            val kept = XtreamLists.peek(p.id, XtreamKind.Movies)
+            assertEquals(100, kept?.total)
+            assertEquals(30, kept?.page("Action", 1)?.size)
+            assertEquals(1, moviesFiles().size)
+            assertEquals(40, XtreamLists.peek(p.id, XtreamKind.Series)?.total)
+            assertEquals(true, IptvPlaylists.find(p.id)?.movies)
+
+            // an empty answer is the server saying there are none: the titles read before go, and the film source with them
+            panel.answer = { hit -> if (hit.query["action"] == "get_vod_streams") 200 to "[]" else base(hit) }
+            IptvPlaylists.refresh(p.id).getOrThrow()
+            withTimeout(15_000) {
+                while (XtreamLists.peek(p.id, XtreamKind.Movies) != null || moviesFiles().isNotEmpty() || IptvPlaylists.find(p.id)?.movies != false) delay(25)
+            }
+            assertNull(XtreamLists.peek(p.id, XtreamKind.Movies))
+            assertTrue(moviesFiles().isEmpty(), moviesFiles().joinToString { it.name })
+            assertEquals(false, IptvPlaylists.find(p.id)?.movies)
+            assertEquals(40, XtreamLists.peek(p.id, XtreamKind.Series)?.total)
+            withTimeout(5_000) { while (APIHolder.apis.any { it is IptvApi && it.playlistId == p.id && it.section == IptvSection.Movies }) delay(25) }
+
+            // and when a film list comes back on Refresh, the film source comes back with it
+            panel.answer = base
+            IptvPlaylists.refresh(p.id).getOrThrow()
+            withTimeout(15_000) { while (XtreamLists.peek(p.id, XtreamKind.Movies)?.total != 100 || IptvPlaylists.find(p.id)?.movies != true) delay(25) }
+            withTimeout(5_000) { while (APIHolder.apis.none { it is IptvApi && it.playlistId == p.id && it.section == IptvSection.Movies }) delay(25) }
+            assertEquals(40, XtreamLists.peek(p.id, XtreamKind.Series)?.total)
+        } finally {
+            panel.answer = base
+        }
+    }
+
+    /** Finding 4: the category-by-category fallback needs every category; a partial answer never replaces a good list */
+    @Test
+    fun theCategoryFallbackIsAllOrNothingAndNeverReplacesAGoodListWithAPartialOne() = runBlocking<Unit> {
+        val base = panel.answer
+        fun handler(cat1: Pair<Int, String>, cat10: Pair<Int, String>): (FakePanel.Hit) -> Pair<Int, String> = { hit ->
+            if (hit.query["action"] == "get_vod_streams") {
+                when (hit.query["category_id"]) {
+                    null -> 500 to ""
+                    "1" -> cat1
+                    "10" -> cat10
+                    else -> 200 to "[]"
+                }
+            } else base(hit)
+        }
+        val two = 200 to """[{"stream_id":"5001","name":"Cat One A","category_id":"1","container_extension":"mkv"},{"stream_id":"5002","name":"Cat One B","category_id":"1","container_extension":"mp4"}]"""
+        val one = 200 to """[{"stream_id":"5003","name":"Cat Ten","category_id":"10","container_extension":"mkv"}]"""
+        try {
+            // the whole list fails, the first category answers and the second fails: nothing is published and nothing is left on disk
+            panel.answer = handler(two, 500 to "")
+            val s = signInNew(name = "Partial", prefetch = false)
+            val p = s.playlist
+            val folder = File(XtreamLists.root(), p.id)
+            fun lists() = folder.listFiles().orEmpty().filter { it.name.endsWith(".list") }
+            val failed = runCatching { withTimeout(15_000) { XtreamLists.refresh(p, XtreamKind.Movies).await() } }
+            assertTrue(failed.isFailure)
+            assertEquals(XtreamProblem.ServerError, (failed.exceptionOrNull() as XtreamException).problem)
+            assertNull(XtreamLists.peek(p.id, XtreamKind.Movies))
+            assertTrue(lists().isEmpty(), lists().joinToString { it.name })
+            assertEquals(2, panel.hits.count { it.query["action"] == "get_vod_streams" && it.query["category_id"] != null })
+
+            // the first category is empty and the second fails: still a failed read, not a partial "one title" catalogue
+            panel.answer = handler(200 to "[]", 500 to "")
+            assertTrue(runCatching { withTimeout(15_000) { XtreamLists.refresh(p, XtreamKind.Movies).await() } }.isFailure)
+            assertNull(XtreamLists.peek(p.id, XtreamKind.Movies))
+            assertTrue(lists().isEmpty())
+
+            // the first category is empty and the second answers: that is a complete answer, and there is the catalogue of the second category
+            panel.answer = handler(200 to "[]", one)
+            val emptyFirst = withTimeout(15_000) { XtreamLists.refresh(p, XtreamKind.Movies).await() }
+            assertEquals(1, emptyFirst.total)
+            assertEquals(listOf("Drama"), emptyFirst.rows.map { it.name })
+            assertEquals(listOf("Cat Ten"), emptyFirst.page("Drama", 1).map { it.name })
+            assertTrue(emptyFirst.page("Action", 1).isEmpty())
+
+            // a good list stays when the next read only gets part of it
+            panel.answer = base
+            val good = withTimeout(15_000) { XtreamLists.refresh(p, XtreamKind.Movies).await() }
+            assertEquals(100, good.total)
+            panel.answer = handler(two, 500 to "")
+            assertTrue(runCatching { withTimeout(15_000) { XtreamLists.refresh(p, XtreamKind.Movies).await() } }.isFailure)
+            val kept = XtreamLists.peek(p.id, XtreamKind.Movies)
+            assertEquals(100, kept?.total)
+            assertEquals(30, kept?.page("Action", 1)?.size)
+            assertEquals(1, lists().size)
+        } finally {
+            panel.answer = base
+        }
+    }
+
+    /** Finding 5: a reader that still holds the catalogue of a renewed list goes on reading from the list that took its place */
+    @Test
+    fun readersOfAnOldCatalogueKeepReadingAfterItWasRenewedAndRetired() = runBlocking<Unit> {
+        val s = signInNew(name = "Renewed")
+        val p = s.playlist
+        val old = list(p, XtreamKind.Movies)
+        assertEquals(30, old.page("Action", 1).size)
+        val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val reader = Thread {
+            try {
+                var n = 0
+                while (!stop.get() && n < 20_000) {
+                    val items = old.page("Action", 1)
+                    if (items.size != 30) throw IllegalStateException("page of the old handle had ${items.size} titles")
+                    if (old.find("2001")?.name != "Dune (2021)") throw IllegalStateException("find on the old handle failed")
+                    n++
+                }
+            } catch (t: Throwable) {
+                errors += t
+            }
+        }.apply { isDaemon = true; start() }
+        repeat(2) {
+            val before = XtreamLists.peek(p.id, XtreamKind.Movies)
+            IptvPlaylists.refresh(p.id).getOrThrow()
+            withTimeout(15_000) { while (XtreamLists.peek(p.id, XtreamKind.Movies) === before || XtreamLists.progress.isNotEmpty()) delay(10) }
+            val now = XtreamLists.peek(p.id, XtreamKind.Movies)
+            assertTrue(now != null && now !== old)
+        }
+        stop.set(true)
+        reader.join(10_000)
+        assertTrue(errors.isEmpty(), errors.joinToString { it.toString() })
+        // the old handle still serves pages, here from the list that took over
+        assertEquals(30, old.page("Action", 1).size)
+        assertEquals(40, old.page("Action", 2).size)
+        assertEquals("Dune (2021)", old.find("2001")?.name)
+        assertEquals(listOf("Dune (2021)", "Dune Part Two"), old.search("dune", 10).map { it.name })
+        // only the newest file is kept; a file that was still held open is deleted on a later try
+        val folder = File(XtreamLists.root(), p.id)
+        withTimeout(8_000) {
+            while (true) {
+                XtreamLists.of(p, XtreamKind.Movies)
+                val files = folder.listFiles().orEmpty().count { it.name.startsWith("Movies-") && it.name.endsWith(".list") }
+                if (files <= 1) break
+                delay(50)
+            }
+        }
+        assertTrue(folder.listFiles().orEmpty().any { it.name.startsWith("Movies-") && it.name.endsWith(".list") })
+    }
+
+    /** Finding 8: after a password change a channel saved under the old address keeps its number, without the old password being stored */
+    @Test
+    fun aPasswordChangeKeepsTheNumberOldLiveBookmarksWereSavedUnder() = runBlocking<Unit> {
+        val s = signInNew(name = "Rotate", prefetch = false)
+        val p = s.playlist
+        val oldPass = panel.pass
+        val oldUrl = "http://127.0.0.1:${panel.port}/live/${panel.user}/$oldPass/102.m3u8"
+        val oldId = oldUrl.replace("/", "").hashCode()
+        DataStoreHelper.setResultWatchState(oldId, WatchType.WATCHING.internalId)
+        try {
+            panel.pass = "newSecret42"
+            val edited = IptvPlaylists.signIn(panel.base, panel.user, panel.pass, editing = p.id, prefetch = false).getOrThrow().playlist
+            // only the number the data is saved under is kept with the login: no old password, no old address
+            assertEquals(oldId, edited.legacyLive["102"])
+            assertNull(edited.legacyLive["101"])
+            val json = edited.toJson().toString()
+            assertFalse(json.contains(oldPass), "the old password was kept")
+            assertFalse(json.contains(oldUrl), "the old address was kept")
+
+            val api = IptvApi(p.id, p.name, IptvSection.Live)
+            val r = api.load("iptv://${p.id}/live/102") as LiveStreamLoadResponse
+            assertEquals("iptv://${p.id}/live/102", r.url)
+            assertEquals(oldId, r.uniqueUrl.replace("/", "").hashCode())
+            assertFalse(r.uniqueUrl.contains(oldPass), r.uniqueUrl)
+            // the old address itself still opens the same channel with the same number
+            val oldR = api.load(oldUrl) as LiveStreamLoadResponse
+            assertEquals(oldId, oldR.uniqueUrl.replace("/", "").hashCode())
+            // and it plays with the new password
+            assertEquals("http://127.0.0.1:${panel.port}/live/${panel.user}/newSecret42/102.m3u8", linksOf(api, r.dataUrl).url)
+            // a channel nothing was saved for gets the plain key and no old number
+            val fresh = api.load("iptv://${p.id}/live/101") as LiveStreamLoadResponse
+            assertEquals("iptv-${p.id}-live-101", fresh.uniqueUrl)
+
+            // a second password change keeps the number
+            val middlePass = panel.pass
+            panel.pass = "thirdSecret77"
+            val again = IptvPlaylists.signIn(panel.base, panel.user, panel.pass, editing = p.id, prefetch = false).getOrThrow().playlist
+            assertEquals(oldId, again.legacyLive["102"])
+            val json2 = again.toJson().toString()
+            assertFalse(json2.contains(oldPass)); assertFalse(json2.contains(middlePass))
+            val liveNow = IptvApi(p.id, p.name, IptvSection.Live)
+            val r2 = liveNow.load("iptv://${p.id}/live/102") as LiveStreamLoadResponse
+            assertEquals(oldId, r2.uniqueUrl.replace("/", "").hashCode())
+            assertEquals("http://127.0.0.1:${panel.port}/live/${panel.user}/thirdSecret77/102.m3u8", linksOf(liveNow, r2.dataUrl).url)
+        } finally {
+            panel.pass = oldPass
+            DataStoreHelper.setResultWatchState(oldId, WatchType.NONE.internalId)
+        }
+    }
+
+    /** Findings 6 and 7: saved episode ids follow the stream id when the provider renumbers or adds episodes; stream_id-only episodes are read */
+    @Test
+    fun episodeIdentityFollowsTheStreamIdWhenTheProviderRenumbersOrAddsEpisodes() = runBlocking<Unit> {
+        val s = signInNew(name = "Episodes")
+        val p = s.playlist
+        list(p, XtreamKind.Series)
+        val api = IptvApi(p.id, p.name + " · Series", IptvSection.Series)
+        val first = api.load("iptv://${p.id}/series/3001") as TvSeriesLoadResponse
+        val mainId = first.getId()
+        fun ids(r: TvSeriesLoadResponse) = r.episodes.associate { ep ->
+            val stream = IptvAddress.parse(ep.data)!!.id
+            stream to IptvIds.episodeId(mainId, ep.data)
+        }
+        val before = ids(first)
+        assertEquals(setOf("4001", "4002", "4003"), before.keys)
+        assertEquals(3, before.values.toSet().size)
+        assertEquals(listOf(1, 1, 2), first.episodes.map { it.season })
+        assertEquals(listOf(1, 2, 1), first.episodes.map { it.episode })
+
+        // the provider adds an episode at the front and reorders: the displayed numbers of the old episodes move...
+        val base = panel.answer
+        try {
+            panel.answer = { hit ->
+                if (hit.query["action"] == "get_series_info" && hit.query["series_id"] == "3001") 200 to """{
+                    "info":{"name":"Dark","cover":"http://img.example/dark.jpg"},
+                    "episodes":{"1":[
+                        {"id":"4009","episode_num":1,"title":"New First","container_extension":"mkv"},
+                        {"id":"4001","episode_num":2,"title":"Secrets","container_extension":"mkv"},
+                        {"id":"4002","episode_num":3,"title":"Lies","container_extension":"mp4"}
+                    ],"2":[{"id":"4003","episode_num":1,"title":"Episode 1","info":[]}]}}""" else base(hit)
+            }
+            val second = api.load("iptv://${p.id}/series/3001") as TvSeriesLoadResponse
+            val after = ids(second)
+            assertEquals(listOf(1, 2, 3, 1), second.episodes.map { it.episode })
+            assertEquals(listOf("4009", "4001", "4002", "4003"), second.episodes.map { IptvAddress.parse(it.data)!!.id })
+            // ...but every episode keeps the saved id of its stream, so progress and Continue Watching stay with the right episode
+            for (stream in listOf("4001", "4002", "4003")) assertEquals(before[stream], after[stream], "stream $stream moved to another saved id")
+            assertEquals(4, after.values.toSet().size)
+            assertEquals(IptvIds.episodeId(mainId, "iptv://${p.id}/episode/4009.mkv"), after["4009"])
+
+            // episodes that only carry stream_id in a flat list are read and playable
+            panel.answer = { hit ->
+                if (hit.query["action"] == "get_series_info" && hit.query["series_id"] == "3002") 200 to """{"info":{"name":"Show 2","cover":"http://img.example/s3002.jpg"},
+                    "episodes":[{"stream_id":5101,"episode_num":1,"season":1,"title":"Flat One","container_extension":"mkv"},{"stream_id":"5102","episode_num":2,"season":1,"title":"Flat Two","container_extension":"mp4"}]}""" else base(hit)
+            }
+            val flat = api.load("iptv://${p.id}/series/3002") as TvSeriesLoadResponse
+            assertEquals(listOf("Flat One", "Flat Two"), flat.episodes.map { it.name })
+            assertEquals(listOf("iptv://${p.id}/episode/5101.mkv", "iptv://${p.id}/episode/5102.mp4"), flat.episodes.map { it.data })
+            assertEquals("http://127.0.0.1:${panel.port}/series/${panel.user}/${panel.pass}/5102.mp4", linksOf(api, flat.episodes[1].data).url)
+            assertTrue(flat.episodes.all { IptvIds.episodeId(flat.getId(), it.data) != null })
+        } finally {
+            panel.answer = base
+        }
+    }
+
+    /** Finding 10: a whole-list read that stalls falls back to the categories; a server that is unreachable does not */
+    @Test
+    fun aStalledWholeListFallsBackToCategoriesWhileAnUnreachableServerDoesNot() = runBlocking<Unit> {
+        val oldWhole = XtreamLists.wholeListSeconds
+        val oldCat = XtreamLists.categorySeconds
+        val base = panel.answer
+        try {
+            XtreamLists.wholeListSeconds = 1
+            XtreamLists.categorySeconds = 5
+            panel.answer = { hit ->
+                if (hit.query["action"] == "get_vod_streams") {
+                    when (hit.query["category_id"]) {
+                        null -> { Thread.sleep(2500); base(hit) }
+                        "1" -> 200 to """[{"stream_id":"6001","name":"Early One","category_id":"1","container_extension":"mkv"},{"stream_id":"6002","name":"Early Two","category_id":"1","container_extension":"mp4"}]"""
+                        "10" -> 200 to """[{"stream_id":"6003","name":"Late One","category_id":"10","container_extension":"mkv"}]"""
+                        else -> 200 to "[]"
+                    }
+                } else base(hit)
+            }
+            val s = signInNew(name = "Stalled", prefetch = false)
+            val p = s.playlist
+            val started = System.nanoTime()
+            val cat = withTimeout(20_000) { XtreamLists.refresh(p, XtreamKind.Movies).await() }
+            // the whole-list request timed out and the slower category read finished the list, completely
+            assertEquals(3, cat.total)
+            assertEquals(listOf("Action", "Drama"), cat.rows.map { it.name })
+            assertEquals(2, cat.page("Action", 1).size)
+            val hits = panel.hits.filter { it.query["action"] == "get_vod_streams" }
+            assertEquals(1, hits.count { it.query["category_id"] == null })
+            assertEquals(listOf("1", "10"), hits.filter { it.query["category_id"] != null }.map { it.query["category_id"] })
+            assertTrue((System.nanoTime() - started) / 1_000_000L < 15_000L, "the fallback did not wait for the stalled whole list")
+
+            // a category that stalls as well fails the read (no partial list) and is reported as a timeout, not as an unreachable server
+            XtreamLists.categorySeconds = 1
+            panel.answer = { hit ->
+                if (hit.query["action"] == "get_vod_streams") {
+                    when (hit.query["category_id"]) {
+                        null -> 500 to ""
+                        "1" -> 200 to """[{"stream_id":"6001","name":"Early One","category_id":"1","container_extension":"mkv"}]"""
+                        "10" -> { Thread.sleep(2500); 200 to "[]" }
+                        else -> 200 to "[]"
+                    }
+                } else base(hit)
+            }
+            val stalled = runCatching { withTimeout(20_000) { XtreamLists.refresh(p, XtreamKind.Movies).await() } }
+            assertTrue(stalled.isFailure)
+            assertEquals(XtreamProblem.Timeout, (stalled.exceptionOrNull() as XtreamException).problem)
+            assertEquals(3, XtreamLists.peek(p.id, XtreamKind.Movies)?.total)
+
+            // a server that cannot be reached at all is unreachable (not a timeout), and is not asked again for every category
+            val free = ServerSocket(0).use { it.localPort }
+            val down = assertFailsWith<XtreamException> { Xtream.call(p.copy(url = "http://127.0.0.1:$free"), mapOf("action" to "get_vod_streams")) { } }
+            assertEquals(XtreamProblem.Unreachable, down.problem)
+        } finally {
+            XtreamLists.wholeListSeconds = oldWhole
+            XtreamLists.categorySeconds = oldCat
+            panel.answer = base
+        }
+    }
+
+    /** Finding 11 (and 2): short-guide answers belong to the revision of the login and are dropped with the playlist */
+    @Test
+    fun shortGuideAnswersBelongToTheRevisionAndGoWithTheirPlaylist() = runBlocking<Unit> {
+        val s = signInNew(name = "Guide Rev", prefetch = false)
+        val p = s.playlist
+        val api = IptvApi(p.id, p.name, IptvSection.Live)
+        fun epgHits() = panel.hits.count { it.query["action"] == "get_short_epg" }
+        val first = api.load("iptv://${p.id}/live/101") as LiveStreamLoadResponse
+        assertTrue(first.plot.orEmpty().contains("Evening News"), first.plot)
+        assertEquals(1, epgHits())
+        // the same login keeps using the answer it has
+        val again = api.load("iptv://${p.id}/live/101") as LiveStreamLoadResponse
+        assertTrue(again.plot.orEmpty().contains("Evening News"))
+        assertEquals(1, epgHits())
+        assertTrue(Guide.shortEntries(p.id) >= 1)
+
+        // the password changes and the provider now says something else is on: the answer fetched with the old login is not shown
+        panel.epgTitle = "Breaking Now"
+        panel.pass = "newSecret42"
+        IptvPlaylists.signIn(panel.base, panel.user, panel.pass, editing = p.id, prefetch = false).getOrThrow()
+        val renewed = api.load("iptv://${p.id}/live/101") as LiveStreamLoadResponse
+        assertTrue(renewed.plot.orEmpty().contains("Breaking Now"), renewed.plot)
+        assertFalse(renewed.plot.orEmpty().contains("Evening News"), renewed.plot)
+        assertEquals(2, epgHits())
+
+        // removing the login leaves none of its short answers behind
+        IptvPlaylists.remove(p.id)
+        added -= p.id
+        assertEquals(0, Guide.shortEntries(p.id))
     }
 }
