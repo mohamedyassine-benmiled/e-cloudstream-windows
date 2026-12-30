@@ -1598,7 +1598,7 @@ private fun BoxScope.PipGrip(edge: Int, at: Alignment, size: Modifier, cursor: I
 // ------------------------------------------------------------------------------------------------
 
 @Composable
-private fun VideoSurface(s: PlayerSession, modifier: Modifier) {
+internal fun VideoSurface(s: PlayerSession, modifier: Modifier) {
     val surface = s.surface
     // a very large window is rendered smaller than it is and enlarged here (see MpvSurfaceView.scaledDrawing)
     surface.scaledDrawing = true

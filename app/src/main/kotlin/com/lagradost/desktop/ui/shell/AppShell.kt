@@ -237,6 +237,8 @@ private val DockInset = 78.dp
 
 @Composable
 fun AppShell() {
+    // TV mode has a shell of its own: slim navigation on top, the remote's cursor instead of the pointer's hover (ui.tv.TvShell)
+    if (com.lagradost.desktop.tv.TvMode.active) { com.lagradost.desktop.ui.tv.TvShell(); return }
     val c = Fluent.colors
     // Isolate Navigator.current reads behind derivedStateOf booleans so regular route changes
     // (Home <-> Search <-> Library <-> Details <-> Settings) do not recompose AppShell itself.
@@ -710,6 +712,7 @@ private fun Page(entry: Entry) {
 private fun PageBody(entry: Entry) {
     when (val r = entry.route) {
         Route.Home -> HomeScreen()
+        Route.LiveTv -> com.lagradost.desktop.ui.tv.TvLiveTv()
         is Route.Search -> SearchScreen(r)
         is Route.Person -> com.lagradost.desktop.ui.screens.person.PersonScreen(r)
         is Route.FullCast -> com.lagradost.desktop.ui.screens.details.FullCastScreen(r)
@@ -730,6 +733,7 @@ private fun PageBody(entry: Entry) {
 
 private fun titleOf(route: Route): String? = when (route) {
     Route.Home -> null
+    Route.LiveTv -> null
     is Route.Search -> null
     // these pages have a big header of their own
     is Route.Person -> null

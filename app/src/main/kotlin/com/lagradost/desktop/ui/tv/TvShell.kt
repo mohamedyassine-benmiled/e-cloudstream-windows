@@ -1,0 +1,338 @@
+package com.lagradost.desktop.ui.tv
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.lagradost.cloudstream3.ui.home.HomeViewModel
+import com.lagradost.cloudstream3.ui.APIRepository
+import com.lagradost.cloudstream3.utils.DataStoreHelper
+import com.lagradost.desktop.DesktopBootstrap
+import com.lagradost.desktop.core.Entry
+import com.lagradost.desktop.core.LocalNavEntry
+import com.lagradost.desktop.core.Navigator
+import com.lagradost.desktop.core.Route
+import com.lagradost.desktop.core.Tab
+import com.lagradost.desktop.core.appVm
+import com.lagradost.desktop.core.observeAsState
+import com.lagradost.desktop.iptv.IptvPlaylists
+import com.lagradost.desktop.tv.TvInput
+import com.lagradost.desktop.tv.TvKey
+import com.lagradost.desktop.tv.TvLayer
+import com.lagradost.desktop.tv.TvMode
+import com.lagradost.desktop.tv.TvMove
+import com.lagradost.desktop.ui.DesktopUiHost
+import com.lagradost.desktop.ui.fluent.DialogLayer
+import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.Overlays
+import com.lagradost.desktop.ui.screens.player.hasPlayerModalDialog
+import com.lagradost.desktop.ui.shell.ToastLayer
+import com.lagradost.desktop.ui.shell.showAccountPicker
+import com.lagradost.cloudstream3.utils.AppContextUtils.filterProviderByPreferredMedia
+
+/** Whether the page in front has the focus (not the navigation bar, a menu, the keyboard or a dialog) */
+val LocalTvPageActive = staticCompositionLocalOf { true }
+
+/** True while something of the app's own lies over the page (a Fluent dialog, an engine dialog) */
+internal fun tvDialogOpen(): Boolean = hasPlayerModalDialog()
+
+/**
+ * The keys of TV mode, before the window's desktop key handling ([com.lagradost.desktop.NativeKeys]). Null: the desktop handling takes this key
+ * (a dialog with real focus is open, or TV mode is off). Everything here runs only while TV mode is on.
+ */
+fun tvKey(e: KeyEvent): Boolean? {
+    if (!TvMode.active) return null
+    if (Navigator.current.route is Route.Setup) return null
+    // our own menus, questions and keyboard lie over everything, dialogs included (the keyboard opened from a dialog's text box)
+    if (TvOverlays.isOpen) return TvInput.handle(e)
+    // a dialog of the app has the keys: Compose's focus moves inside it, Esc closes it
+    if (tvDialogOpen()) return null
+    if (Navigator.current.route is Route.Player) return TvInput.handle(e, from = TvInput.PLAYER)
+    return TvInput.handle(e)
+}
+
+
+@Composable
+private fun rememberDialogsOpen(): Boolean {
+    // read the state lists so the shell follows when a dialog opens or closes
+    val fluent = Overlays.dialogs.isNotEmpty()
+    val legacy = DesktopUiHost.androidDialogs.isNotEmpty() || DesktopUiHost.popups.isNotEmpty()
+    return fluent || legacy || tvDialogOpen()
+}
+
+/** TV mode's whole interface: the slim navigation, the page in front, menus and the dialogs of the app */
+@Composable
+fun TvShell() {
+    val c = Fluent.colors
+    val entry = Navigator.current
+    val route = entry.route
+    val isPlayer = route is Route.Player
+    val isSetup = route is Route.Setup
+    val dialogsOpen = rememberDialogsOpen()
+    val overlayOpen = TvOverlays.current != null
+    val navFocused = TvNav.focused
+    // the IPTV playlists decide whether Live TV has a place in the navigation
+    LaunchedEffect(Unit) { runCatching { IptvPlaylists.load() } }
+    val liveTv = runCatching { IptvPlaylists.playlists.any { it.enabled } }.getOrDefault(false)
+    TvNav.sync(if (liveTv) listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile") else listOf("home", "search", "library", "downloads", "settings", "source", "profile"))
+    LaunchedEffect(route) {
+        if (route is Route.Player || route is Route.Setup) TvNav.leave()
+    }
+    val pageActive = !navFocused && !overlayOpen && !dialogsOpen && !isPlayer && !isSetup
+
+    Box(Modifier.fillMaxSize().background(if (isPlayer) Color.Black else c.bg)) {
+        if (isPlayer || isSetup) {
+            key(entry.id) { TvPageBody(entry) }
+        } else {
+            CompositionLocalProvider(LocalTvPageActive provides pageActive) {
+                Column(Modifier.fillMaxSize()) {
+                    TvNavBar()
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        key(entry.id) {
+                            CompositionLocalProvider(LocalTvPageActive provides pageActive) { TvPageBody(entry) }
+                        }
+                    }
+                }
+            }
+        }
+        // the app's dialogs (profile picker, extension questions) and its toasts
+        DialogLayer()
+        ToastLayer()
+        // our own menus, questions and the on-screen keyboard lie over everything, a dialog's text box included
+        TvOverlayHost()
+    }
+
+    if (!isPlayer && !isSetup) {
+        TvLayer(TvInput.SHELL) { press ->
+            if (TvNav.focused && press.key != TvKey.Back) {
+                when (press.key) {
+                    TvKey.Left, TvKey.Right -> { TvNav.cursor.move(press.key.move!!); true }
+                    TvKey.Down -> { TvNav.leave(); true }
+                    TvKey.Ok -> { TvNav.cursor.item?.let(::activateNav); true }
+                    TvKey.Menu -> { activateNav("source"); true }
+                    else -> false
+                }
+            } else when (press.key) {
+                TvKey.Back -> { handleTvBack(); true }
+                else -> false
+            }
+        }
+    }
+}
+
+/** What the app shows in the content area of a TV window */
+@Composable
+internal fun TvPageBody(entry: Entry) {
+    // the page finds what it remembers under its own entry (its cursor: the item that had the focus when Back left it)
+    CompositionLocalProvider(LocalNavEntry provides entry, com.lagradost.desktop.ui.shell.LocalPageActive provides true) {
+        TvPageRoute(entry)
+    }
+}
+
+@Composable
+private fun TvPageRoute(entry: Entry) {
+    when (val r = entry.route) {
+        Route.Home -> TvHome()
+        is Route.Search -> TvSearch(r)
+        Route.Library -> TvLibrary()
+        Route.LiveTv -> TvLiveTv()
+        Route.Downloads -> TvDownloads()
+        Route.Extensions -> TvExtensions()
+        is Route.Settings -> TvSettings()
+        is Route.Details -> TvDetails(entry, r)
+        is Route.Section -> TvSection(r)
+        Route.History -> TvHistory()
+        is Route.Player -> com.lagradost.desktop.ui.screens.player.TvPlayerScreen(entry, r)
+        Route.Setup -> com.lagradost.desktop.ui.screens.setup.SetupScreen()
+        else -> TvNotice("Not available here", "This page is not part of TV mode.", Modifier.padding(top = 24.dp))
+    }
+}
+
+/** Which item of the navigation is lit for the page in front */
+internal fun tvNavSelected(): String = when (Navigator.current.route) {
+    Route.Home -> "home"
+    is Route.Search -> "search"
+    Route.Library -> "library"
+    Route.LiveTv -> "livetv"
+    Route.Downloads -> "downloads"
+    is Route.Settings, Route.Extensions -> "settings"
+    else -> "home"
+}
+
+private fun navLabel(id: String): String = when (id) {
+    "home" -> "Home"
+    "search" -> "Search"
+    "library" -> "Library"
+    "livetv" -> "Live TV"
+    "downloads" -> "Downloads"
+    "settings" -> "Settings"
+    else -> ""
+}
+
+@Composable
+internal fun navSourceLabel(): String {
+    val vm = appVm<HomeViewModel>()
+    val apiName by vm.apiName.observeAsState()
+    val name = apiName?.takeIf { it.isNotBlank() && it != "NONE" && it != APIRepository.noneApi.name } ?: DataStoreHelper.currentHomePage
+    return name?.takeIf { it.isNotBlank() && it != "NONE" && it != APIRepository.noneApi.name } ?: "Choose source"
+}
+
+@Composable
+internal fun navProfileLabel(): String {
+    val ctx = DesktopBootstrap.activityOrNull()
+    return runCatching { ctx?.let { DataStoreHelper.getCurrentAccount() }?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Profile"
+}
+
+/** The slim top navigation: text tabs, the source in use and the profile, all inside the safe area */
+@Composable
+internal fun TvNavBar(previewSource: String? = null, previewProfile: String? = null) {
+    val c = Fluent.colors
+    val selected = tvNavSelected()
+    val sourceLabel = if (previewSource != null) previewSource else navSourceLabel()
+    val profileLabel = if (previewProfile != null) previewProfile else navProfileLabel()
+    Row(
+        Modifier.fillMaxWidth().height(TvNavHeight).background(c.bg).padding(horizontal = TvGutter),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (id in TvNav.items) {
+            if (id == "source" || id == "profile") continue
+            val isSelected = id == selected
+            val focused by remember(id) { derivedStateOf { TvNav.focused && TvNav.cursor.isAt(TvNav.ROW, id) } }
+            val label = navLabel(id)
+            Column(
+                Modifier.height(TvNavHeight).padding(end = if (id == "home") 10.dp else 0.dp).clip(RoundedCornerShape(8.dp))
+                    .background(if (focused) c.accent else Color.Transparent)
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { TvNav.cursor.focus(TvNav.ROW, id); activateNav(id) }
+                    .padding(horizontal = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+            ) {
+                TvText(
+                    label, size = 15f, heading = true, maxLines = 1, softWrap = false,
+                    weight = if (focused || isSelected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (focused) Color.White else if (isSelected) Color.White else Color(0xB3FFFFFF),
+                )
+                Box(Modifier.padding(top = 3.dp).width(if (isSelected && !focused) 22.dp else 0.dp).height(3.dp).background(c.accent, RoundedCornerShape(2.dp)))
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        NavChip("source", "Source: " + sourceLabel, maxWidth = 210.dp)
+        Spacer(Modifier.width(10.dp))
+        NavChip("profile", profileLabel, maxWidth = 130.dp)
+    }
+}
+
+@Composable
+private fun NavChip(id: String, label: String, maxWidth: androidx.compose.ui.unit.Dp) {
+    val c = Fluent.colors
+    val focused by remember(id) { derivedStateOf { TvNav.focused && TvNav.cursor.isAt(TvNav.ROW, id) } }
+    Box(
+        Modifier.height(30.dp).widthIn(max = maxWidth).clip(RoundedCornerShape(15.dp))
+            .background(if (focused) c.accent else Color(0xFF1F1F1F))
+            .then(if (focused) Modifier.border(2.dp, Color.White, RoundedCornerShape(15.dp)) else Modifier)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                TvNav.cursor.focus(TvNav.ROW, id)
+                activateNav(id)
+            }
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        TvText(label, size = 12f, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = Color.White, maxLines = 1, softWrap = false)
+    }
+}
+
+/** A navigation item was pressed */
+private fun activateNav(id: String) {
+    TvNav.leave()
+    when (id) {
+        "home" -> Navigator.goTab(Tab.Home)
+        "search" -> Navigator.goTab(Tab.Search)
+        "library" -> Navigator.goTab(Tab.Library)
+        "livetv" -> {
+            if (Navigator.current.route !is Route.LiveTv) Navigator.go(Route.LiveTv)
+        }
+        "downloads" -> Navigator.goTab(Tab.Downloads)
+        "settings" -> Navigator.goTab(Tab.Settings)
+        "source" -> com.lagradost.desktop.ui.tv.openSourcePicker()
+        "profile" -> runCatching { showAccountPicker() }
+    }
+}
+
+/** The source picker as a TV menu: the extensions that can fill Home, the random one and none */
+fun openSourcePicker() {
+    val ctx = DesktopBootstrap.activityOrNull() ?: return
+    val vm = com.lagradost.desktop.core.AppVms.get<HomeViewModel>()
+    val current = vm.apiName.value ?: DataStoreHelper.currentHomePage
+    val providers = runCatching { ctx.filterProviderByPreferredMedia().map { it.name }.distinct().sorted() }.getOrDefault(emptyList())
+    val random = APIRepository.randomApi.name
+    val items = buildList<TvChoice> {
+        add(TvChoice("Random", "A different source every time Home loads", checked = current == random) { vm.loadAndCancel(random, forceReload = true, fromUI = true); Navigator.goTab(Tab.Home) })
+        for (name in providers) {
+            add(TvChoice(name, checked = name == current) { vm.loadAndCancel(name, forceReload = true, fromUI = true); Navigator.goTab(Tab.Home) })
+        }
+        if (providers.isEmpty()) add(TvChoice("No extension is installed yet", enabled = false) {})
+    }
+    TvOverlays.menu("Choose a source", "The source fills Home; Search looks in all of them", items)
+}
+
+/**
+ * Back in TV mode, in the order of [com.lagradost.desktop.tv.TvBack]: the top layer, a page pushed on top, the navigation, Home, and the
+ * question before quitting. (Keys of a menu or the keyboard never get this far: their own layer has them first.)
+ */
+private fun handleTvBack() {
+    val action = com.lagradost.desktop.tv.TvBack.decide(
+        overlayOpen = TvOverlays.isOpen,
+        dialogOpen = tvDialogOpen(),
+        canPop = Navigator.canGoBack,
+        navFocused = TvNav.focused,
+        onHome = tvNavSelected() == "home",
+    )
+    when (action) {
+        com.lagradost.desktop.tv.TvBackAction.CloseOverlay -> TvOverlays.cancel()
+        com.lagradost.desktop.tv.TvBackAction.CloseDialog -> Overlays.onEscape()
+        com.lagradost.desktop.tv.TvBackAction.PopPage -> Navigator.back()
+        com.lagradost.desktop.tv.TvBackAction.FocusNav -> TvNav.focus(tvNavSelected())
+        com.lagradost.desktop.tv.TvBackAction.GoHomeFromNav -> {
+            Navigator.goTab(Tab.Home)
+            TvNav.cursor.sync(listOf(com.lagradost.desktop.tv.TvLine(TvNav.ROW, TvNav.items)))
+            TvNav.cursor.focus(TvNav.ROW, "home")
+        }
+        com.lagradost.desktop.tv.TvBackAction.QuitPrompt -> TvOverlays.confirm(
+            title = "Quit CloudStream?",
+            text = "Do you want to close the app?",
+            confirmLabel = "Quit",
+            cancelLabel = "Stay",
+            onConfirm = {
+                val w = DesktopUiHost.window
+                if (w != null) w.dispatchEvent(java.awt.event.WindowEvent(w, java.awt.event.WindowEvent.WINDOW_CLOSING))
+            },
+        )
+    }
+}

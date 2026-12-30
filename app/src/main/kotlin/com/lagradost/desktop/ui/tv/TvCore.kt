@@ -632,3 +632,17 @@ internal fun TvNotice(title: String, text: String? = null, modifier: Modifier = 
 
 /** Height of the top navigation bar (its items sit inside the top overscan margin) */
 val TvNavHeight: Dp = 46.dp
+
+/** Tests and screenshots draw generated pictures here instead of loading the addresses (null in the app: the pictures are loaded) */
+val LocalTvArtwork = androidx.compose.runtime.staticCompositionLocalOf<((String?) -> androidx.compose.ui.graphics.ImageBitmap?)?> { null }
+
+/** A picture of a card, backdrop or still: loaded from its address, or one made for a screenshot */
+@Composable
+internal fun TvArtImage(url: String?, modifier: Modifier, contentScale: androidx.compose.ui.layout.ContentScale = androidx.compose.ui.layout.ContentScale.Crop, alpha: Float = 1f) {
+    val made = LocalTvArtwork.current?.invoke(url)
+    if (made != null) {
+        androidx.compose.foundation.Image(made, null, modifier, contentScale = contentScale, alpha = alpha)
+    } else if (!url.isNullOrBlank()) {
+        com.lagradost.desktop.ui.components.RemoteImage(url, null, null, modifier, contentScale, alpha)
+    }
+}

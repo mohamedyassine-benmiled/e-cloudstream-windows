@@ -1,0 +1,424 @@
+package com.lagradost.desktop.ui.tv
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
+import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.isMovieType
+import com.lagradost.cloudstream3.mvvm.Resource
+import com.lagradost.cloudstream3.ui.WatchType
+import com.lagradost.cloudstream3.ui.home.HomeViewModel
+import com.lagradost.cloudstream3.ui.result.START_ACTION_LOAD_EP
+import com.lagradost.cloudstream3.utils.DataStoreHelper
+import com.lagradost.desktop.core.Kids
+import com.lagradost.desktop.core.LocalNavEntry
+import com.lagradost.desktop.core.Navigator
+import com.lagradost.desktop.core.Route
+import com.lagradost.desktop.core.Tab
+import com.lagradost.desktop.core.appVm
+import com.lagradost.desktop.core.observeAsState
+import com.lagradost.desktop.core.rememberEntryState
+import com.lagradost.desktop.tv.TvCursor
+import com.lagradost.desktop.tv.TvInput
+import com.lagradost.desktop.tv.TvKey
+import com.lagradost.desktop.tv.TvLayer
+import com.lagradost.desktop.tv.TvLine
+import com.lagradost.desktop.tv.TvMove
+import com.lagradost.desktop.tmdb.Tmdb
+import com.lagradost.desktop.tmdb.TmdbInfo
+import com.lagradost.desktop.ui.components.RemoteImage
+import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.typeLabel
+import com.lagradost.desktop.ui.fluent.watchedFraction
+import com.lagradost.desktop.ui.screens.home.HomeLayout
+import com.lagradost.desktop.ui.screens.home.oneCardPerTitle
+import com.lagradost.desktop.ui.screens.home.openCard
+import com.lagradost.desktop.ui.screens.home.playCard
+import com.lagradost.desktop.ui.screens.home.resumeSubtitle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+
+/** One row of the TV Home: cards to move along, or a message with an action (always something to focus, even while loading or after an error) */
+internal sealed class TvHomeEntry {
+    abstract val key: String
+
+    class Row(override val key: String, val title: String, val cards: List<SearchResponse>, val landscape: Boolean, val seeAll: (() -> Unit)? = null) : TvHomeEntry()
+    class Message(override val key: String, val title: String, val text: String? = null, val actionLabel: String? = null, val action: (() -> Unit)? = null) : TvHomeEntry()
+}
+
+internal fun tvCardKey(index: Int, card: SearchResponse): String = "$index|${card.url}|${card.apiName}"
+
+/** Artwork behind the titles: a colour made from the name until the picture is there, so a card is never a black hole */
+@Composable
+internal fun TvArtwork(url: String?, headers: Map<String, String>?, name: String, modifier: Modifier = Modifier, contentScale: ContentScale = ContentScale.Crop) {
+    val seed = name.hashCode()
+    val hue = ((seed % 360) + 360) % 360
+    val top = Color.hsl(hue.toFloat(), 0.42f, 0.30f)
+    val bottom = Color.hsl(((hue + 40) % 360).toFloat(), 0.48f, 0.12f)
+    Box(modifier.background(Brush.linearGradient(listOf(top, bottom)))) {
+        if (!url.isNullOrBlank()) {
+            val made = LocalTvArtwork.current?.invoke(url)
+            if (made != null) androidx.compose.foundation.Image(made, null, Modifier.fillMaxSize(), contentScale = contentScale)
+            else RemoteImage(url, headers, null, Modifier.fillMaxSize(), contentScale)
+        }
+    }
+}
+
+/** A card of a row: wide (16:9) or a poster (2:3), thin progress bar, title under it */
+@Composable
+internal fun TvCard(
+    card: SearchResponse,
+    focused: Boolean,
+    width: Dp,
+    landscape: Boolean,
+    onClick: () -> Unit,
+    subtitle: String? = null,
+) {
+    val c = Fluent.colors
+    val thumb = if (landscape) card.posterUrl?.let { if (card.type?.isMovieType() == true || true) it else it } else card.posterUrl
+    Column(Modifier.width(width).padding(vertical = 3.dp)) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
+                .tvFocus(focused, TvCardShape, if (landscape) 1.05f else 1.07f)
+                .clip(TvCardShape)
+                .background(if (focused) Color(0xFF2E2E2E) else c.card),
+        ) {
+            TvArtwork(thumb, card.posterHeaders, card.name, Modifier.fillMaxSize())
+            // the bottom of the still fades into the card so the progress bar reads on any picture
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(26.dp).background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
+            card.watchedFraction()?.let { f ->
+                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp).background(Color(0x40FFFFFF))) {
+                    Box(Modifier.fillMaxWidth(f.coerceIn(0f, 1f)).height(3.dp).background(c.accent))
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        TvText(
+            card.name, size = if (landscape) 11.5f else 12f, maxLines = if (landscape) 1 else 2,
+            weight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (focused) Color.White else Color(0xCCFFFFFF), lineHeight = 15f,
+        )
+        val sub = subtitle ?: if (landscape) null else typeLabel(card.type)
+        if (!sub.isNullOrBlank()) TvText(sub, size = 10.5f, color = if (focused) Color(0xE6FFFFFF) else c.textTertiary, maxLines = 1, lineHeight = 14f)
+    }
+}
+
+/** The backdrop, title, facts and synopsis of the focused card, above the rows */
+@Composable
+internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackText: String?, modifier: Modifier = Modifier, previewInfo: TmdbInfo? = null) {
+    val c = Fluent.colors
+    var info by remember(card) { mutableStateOf<TmdbInfo?>(previewInfo) }
+    // 300 ms after the focus stops: a held key never asks for pictures of the cards it passes, and an answer for one of them is dropped
+    LaunchedEffect(card, previewInfo) {
+        if (previewInfo != null) return@LaunchedEffect
+        info = null
+        val cardNow = card ?: return@LaunchedEffect
+        delay(300)
+        val year = Regex("""\((19|20)\d\d\)""").find(cardNow.name)?.value?.trim('(', ')')?.toIntOrNull()
+        val got = runCatching { Tmdb.info(cardNow.name, year, cardNow.type?.isMovieType() == true, emptyList()) }.getOrNull()
+        info = got?.takeIf { Tmdb.sameTitle(cardNow.name, it.title) }
+    }
+    val wide = info?.backdrop
+    val art = wide ?: card?.posterUrl
+    Box(modifier.fillMaxWidth().height(186.dp)) {
+        if (art != null) {
+            androidx.compose.runtime.key(art) {
+                if (LocalTvArtwork.current != null) TvArtImage(art, Modifier.fillMaxSize(), ContentScale.Crop, alpha = 0.62f)
+                else RemoteImage(art, if (wide == null) card?.posterHeaders else null, null, Modifier.fillMaxSize(), ContentScale.Crop, alpha = 0.62f)
+            }
+        } else {
+            Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF152B3A), Color(0xFF101010)))))
+        }
+        // from the bottom the page's own colour, from the left a shade so the words read over any picture
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x33101010), 0.55f to Color(0xB3101010), 1f to c.bg)))
+        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.55f to Color(0x66101010), 1f to Color.Transparent)))
+        Column(Modifier.align(Alignment.BottomStart).padding(start = TvGutter, end = TvGutter, bottom = 8.dp).fillMaxWidth(0.72f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            val title = info?.title ?: card?.name ?: fallbackTitle
+            TvText(title, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f)
+            val facts = buildList {
+                val year = info?.date?.take(4)?.takeIf { it.length == 4 } ?: Regex("""\((19|20)\d\d\)""").find(card?.name.orEmpty())?.value?.trim('(', ')')
+                year?.let { add(it) }
+                (typeLabel(card?.type) ?: info?.let { if (it.isMovie) "Movie" else "Series" })?.let { add(it) }
+                info?.rating?.let { if (it > 0) add("★ %.1f".format(it)) }
+                info?.certification?.takeIf { it.isNotBlank() }?.let { add(it) }
+                val runtime = info?.runtime?.takeIf { it > 0 }?.let { if (it >= 60) "${it / 60} h ${it % 60} min" else "$it min" }
+                runtime?.let { add(it) }
+            }
+            if (facts.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    for ((i, f) in facts.withIndex()) {
+                        if (i > 0) TvText("•", size = 12f, color = c.textTertiary, maxLines = 1)
+                        TvText(f, size = 12.5f, color = if (f.startsWith("★")) Color(0xFFFFC53D) else c.textSecondary, weight = if (f.startsWith("★")) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+            val plot = info?.overview?.takeIf { it.isNotBlank() } ?: card?.let { resumeSubtitle(it) } ?: fallbackText
+            if (!plot.isNullOrBlank()) TvText(plot, size = 12.5f, color = Color(0xCCFFFFFF), maxLines = 2, lineHeight = 17f)
+        }
+    }
+}
+
+/** The rows under the backdrop */
+@Composable
+internal fun TvHomeRows(
+    cursor: TvCursor,
+    entries: List<TvHomeEntry>,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    onCard: (TvHomeEntry.Row, Int, SearchResponse) -> Unit,
+) {
+    val c = Fluent.colors
+    val listState = rememberLazyListState()
+    // the focused row comes to the top of the rows area and stays there (its own place in it is remembered by the cursor)
+    LaunchedEffect(cursor.row, entries) {
+        val row = cursor.row ?: return@LaunchedEffect
+        val at = entries.indexOfFirst { it.key == row }
+        if (at >= 0) listState.animateScrollToItem(at)
+    }
+    LazyColumn(state = listState, modifier = modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 24.dp)) {
+        itemsIndexed(entries, key = { _, e -> e.key }) { _, entry ->
+            when (entry) {
+                is TvHomeEntry.Row -> {
+                    val ids = remember(entry.cards) { entry.cards.indices.map { tvCardKey(it, entry.cards[it]) } }
+                    val width = if (entry.landscape) 168.dp else 98.dp
+                    Column(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            TvText(entry.title, size = 16f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
+                            entry.seeAll?.let { TvText("See all ›", size = 11.5f, color = c.textSecondary, maxLines = 1, softWrap = false) }
+                        }
+                        TvRow(cursor, entry.key, ids, active, itemWidth = width, spacing = 12.dp) { index, _, focused ->
+                            val card = entry.cards[index]
+                            TvCard(
+                                card, focused, width, entry.landscape,
+                                onClick = { onCard(entry, index, card) },
+                                subtitle = if (entry.key == "continue") resumeSubtitle(card) else null,
+                            )
+                        }
+                    }
+                }
+                is TvHomeEntry.Message -> {
+                    val id = "action"
+                    val focused by remember(cursor, entry.key, active) { derivedStateOf { active && cursor.isAt(entry.key, id) } }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TvText(entry.title, size = 18f, heading = true, weight = FontWeight.SemiBold, maxLines = 2)
+                            entry.text?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 12.5f, color = c.textSecondary, maxLines = 2) }
+                        }
+                        if (entry.action != null && entry.actionLabel != null) {
+                            Box(
+                                Modifier.height(40.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.04f).clip(RoundedCornerShape(8.dp))
+                                    .background(if (focused) c.button else Color(0xFF2A2A2A))
+                                    .padding(horizontal = 18.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TvText(entry.actionLabel, size = 14f, weight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Builds the rows of the TV Home from the same sources as the desktop Home: continue watching, the account's lists, the source's rows */
+@Composable
+internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
+    val vm = appVm<HomeViewModel>()
+    val page by vm.page.observeAsState()
+    val resume by vm.resumeWatching.observeAsState()
+    val bookmarks by vm.bookmarks.observeAsState()
+    val apiName by vm.apiName.observeAsState()
+    val mixedSources = HomeLayout.mixed()
+    val kidsVersion = Kids.version
+    val initialMixed = if (page is Resource.Success && mixedSources.isNotEmpty()) HomeLayout.cachedMixed(apiName) else emptyList()
+    val mixedRows by produceState(initialMixed, apiName, mixedSources, kidsVersion, page is Resource.Success) {
+        if (page is Resource.Success && mixedSources.isNotEmpty()) {
+            val cached = HomeLayout.cachedMixed(apiName)
+            value = cached
+            if (cached.isEmpty()) {
+                val got = runCatching { HomeLayout.loadMixed(apiName) }.getOrDefault(emptyList())
+                ensureActive()
+                value = got
+            }
+        } else value = emptyList()
+    }
+    val successPage = page as? Resource.Success
+    val layoutHidden = if (successPage != null) HomeLayout.hidden(apiName.orEmpty()) else emptySet()
+    val layoutOrder = if (successPage != null) HomeLayout.order(apiName.orEmpty()) else emptyList()
+    return remember(page, resume, bookmarks, mixedRows, apiName, layoutHidden, layoutOrder) {
+        val out = ArrayList<TvHomeEntry>()
+        val resumeList = oneCardPerTitle(resume.orEmpty())
+        if (resumeList.isNotEmpty()) {
+            out += TvHomeEntry.Row("continue", "Continue watching", resumeList, landscape = true, seeAll = { Navigator.go(Route.History) })
+        }
+        val saved = bookmarks?.second.orEmpty()
+        if (saved.isNotEmpty()) {
+            out += TvHomeEntry.Row("mylist", "My list", saved, landscape = false)
+        }
+        when (val res = page) {
+            null, is Resource.Loading -> out += TvHomeEntry.Message(
+                "loading", "Loading your home page…", apiName?.takeIf { it.isNotBlank() }?.let { "Getting the rows from $it" },
+                actionLabel = "Reload",
+                action = { HomeLayout.clearMixedCache(); vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) },
+            )
+            is Resource.Failure -> out += TvHomeEntry.Message(
+                "error", "Could not load ${apiName?.takeIf { it.isNotBlank() } ?: "this source"}", res.errorString,
+                actionLabel = "Try again",
+                action = { HomeLayout.clearMixedCache(); vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) },
+            )
+            is Resource.Success -> {
+                val own = HomeLayout.rowsFor(apiName.orEmpty(), res.value.entries.filter { it.value.list.list.isNotEmpty() }.map { it.key to it.value })
+                val ownNames = own.mapTo(HashSet(own.size)) { it.first }
+                val rows = own + mixedRows.filter { it.first !in ownNames }
+                if (rows.isEmpty()) {
+                    val noSource = apiName.isNullOrBlank() || apiName.equals("none", ignoreCase = true)
+                    out += TvHomeEntry.Message(
+                        "empty",
+                        if (noSource) "No source is chosen yet" else "Nothing to show from $apiName yet",
+                        if (noSource) "Pick a source at the top right, or install an extension in Settings." else "Pick another source at the top right, or try again later.",
+                        actionLabel = if (noSource) "Open Settings" else "Reload",
+                        action = {
+                            if (noSource) Navigator.goTab(Tab.Settings)
+                            else { HomeLayout.clearMixedCache(); vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) }
+                        },
+                    )
+                }
+                for ((name, row) in rows) {
+                    val list = row.list.list
+                    val more: (suspend () -> Pair<List<SearchResponse>, Boolean>)? = if (!row.hasNext) null else ({
+                        val expanded = vm.expandAndReturn(name)
+                        (expanded?.list?.list ?: row.list.list).toList() to (expanded?.hasNext ?: true)
+                    })
+                    out += TvHomeEntry.Row(
+                        "row:$name", name, list, landscape = row.list.isHorizontalImages,
+                        seeAll = {
+                            Navigator.go(Route.Section(name, list.toList(), more))
+                        },
+                    )
+                }
+            }
+        }
+        out
+    }
+}
+
+@Composable
+internal fun cursorLines(entries: List<TvHomeEntry>): List<TvLine> = remember(entries) {
+    entries.map { e ->
+        when (e) {
+            is TvHomeEntry.Row -> TvLine(e.key, e.cards.indices.map { tvCardKey(it, e.cards[it]) })
+            is TvHomeEntry.Message -> TvLine(e.key, if (e.action != null) listOf("action") else emptyList())
+        }
+    }
+}
+
+/** TV mode's Home */
+@Composable
+internal fun TvHome() {
+    val vm = appVm<HomeViewModel>()
+    val cursor = rememberEntryState("tv.cursor") { TvCursor() }
+    LaunchedEffect(Unit) {
+        vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = false)
+        vm.reloadStored()
+    }
+    androidx.compose.runtime.DisposableEffect(Route.Home) {
+        val unregister = Navigator.registerRetryHandler(Route.Home) {
+            HomeLayout.clearMixedCache()
+            vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false)
+        }
+        onDispose { unregister() }
+    }
+    val entries = rememberTvHomeEntries()
+    val lines = cursorLines(entries)
+    SideEffect { cursor.sync(lines) }
+    val active = LocalTvPageActive.current
+    val focusedCard by remember(cursor, entries) {
+        derivedStateOf {
+            val row = entries.firstOrNull { it.key == cursor.row }
+            if (row is TvHomeEntry.Row) cursor.item?.toIntOrNull()?.let { row.cards.getOrNull(it) } else null
+        }
+    }
+    val focusedRow = entries.firstOrNull { it.key == cursor.row }
+    val reload: () -> Unit = { HomeLayout.clearMixedCache(); vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) }
+    fun activateCard(row: TvHomeEntry.Row, card: SearchResponse) {
+        openCard(card)
+    }
+    fun menuFor(row: TvHomeEntry.Row, index: Int, card: SearchResponse) {
+        val r = card as? DataStoreHelper.ResumeWatchingResult
+        val items = buildList {
+            add(TvChoice("Play", "Start or resume right away") { if (row.key == "continue") openCard(card) else playCard(card) })
+            add(TvChoice("Open title page") { if (row.key == "continue") Navigator.openDetails(card) else openCard(card) })
+            if (r != null) add(TvChoice("Remove from Continue watching") {
+                if (!r.isFromDownload && r.id != null) DataStoreHelper.removeLastWatched(r.parentId)
+                vm.loadResumeWatching()
+            })
+            row.seeAll?.let { seeAll -> add(TvChoice("See all in ${row.title}") { seeAll() }) }
+        }
+        TvOverlays.menu(card.name, null, items)
+    }
+    TvLayer(TvInput.PAGE, enabled = active, longOk = { cursor.item != null && focusedRow is TvHomeEntry.Row }) { press ->
+        when (press.key) {
+            TvKey.Up, TvKey.Down, TvKey.Left, TvKey.Right -> {
+                val k = press.key.move!!
+                if (cursor.move(k)) true
+                else if (k == TvMove.Up) { TvNav.focus(tvNavSelected()); true }
+                else false
+            }
+            TvKey.Ok -> {
+                val row = focusedRow
+                if (row is TvHomeEntry.Row) {
+                    val at = cursor.item?.toIntOrNull()
+                    if (at != null) row.cards.getOrNull(at)?.let { activateCard(row, it) }
+                } else if (row is TvHomeEntry.Message) row.action?.invoke()
+                true
+            }
+            TvKey.Menu -> {
+                val row = focusedRow
+                if (row is TvHomeEntry.Row) cursor.item?.toIntOrNull()?.let { row.cards.getOrNull(it)?.let { c -> menuFor(row, it, c) } }
+                true
+            }
+            else -> false
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
+        TvHomeHero(
+            focusedCard,
+            fallbackTitle = "CloudStream",
+            fallbackText = if (focusedRow is TvHomeEntry.Message) focusedRow.text else "Pick something to watch",
+        )
+        TvHomeRows(cursor, entries, active, Modifier.weight(1f)) { row, index, card -> activateCard(row, card) }
+    }
+}

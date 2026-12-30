@@ -330,6 +330,8 @@ object NativeKeys {
         // a shortcut being recorded (Settings > Keyboard shortcuts) takes every key, also the ones the app uses
         com.lagradost.desktop.ui.screens.player.KeyRecorder.listener?.let { return it(e) }
         com.lagradost.desktop.ui.fluent.InputMode.lastInputAt = System.currentTimeMillis()
+        // TV mode: the remote's keys go to the page, the menu, the keyboard or the player's TV controls; null means the desktop handling below takes this one
+        com.lagradost.desktop.ui.tv.tvKey(e)?.let { return it }
         val locked = com.lagradost.desktop.ui.shell.PinLock.covered
         // keys held to play at 2x, and Ctrl tapped alone: the player needs to see them let go
         if (e.type == KeyEventType.KeyUp) {

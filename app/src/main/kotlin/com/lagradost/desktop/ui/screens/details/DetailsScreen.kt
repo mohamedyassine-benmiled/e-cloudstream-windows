@@ -238,7 +238,7 @@ fun DetailsScreen(entry: Entry, route: Route.Details) {
     }
 }
 
-private fun showSelectPopup(p: SelectPopup) {
+internal fun showSelectPopup(p: SelectPopup) {
     val ctx = DesktopBootstrap.activity
     val title = p.getTitle(ctx)
     if (p is SelectPopup.SelectLinks) { showLinkPicker(p, title); return }
@@ -1606,7 +1606,7 @@ private suspend fun extractTrailerStreams(
 /** The trailer being looked for: a second click started a second search, and both opened a player */
 @Volatile private var trailerJob: kotlinx.coroutines.Job? = null
 
-private fun playTrailer(
+internal fun playTrailer(
     urls: List<String>,
     preferredAudioLang: String? = null,
     preferOriginal: Boolean = false,

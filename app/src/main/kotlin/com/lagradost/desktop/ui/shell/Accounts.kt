@@ -55,7 +55,7 @@ import com.lagradost.desktop.ui.fluent.rememberInteraction
 /** Profile picker: choose, edit (name, icon/character), add or remove a profile */
 fun showAccountPicker(forStartup: Boolean = false) {
     // Netflix's interface has its own profile screen
-    if (com.lagradost.desktop.ui.fluent.Skins.spec != null) { showProfileGate(forStartup); return }
+    if (com.lagradost.desktop.ui.fluent.Skins.spec != null && com.lagradost.desktop.ui.fluent.Skins.active != com.lagradost.desktop.ui.fluent.Skin.Cinema) { showProfileGate(forStartup); return }
     val ctx = DesktopBootstrap.activity
     val vm = AppVms.get<AccountViewModel>()
     Overlays.show(
