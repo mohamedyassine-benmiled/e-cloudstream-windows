@@ -167,10 +167,11 @@ internal object Xtream {
         val url = apiUrl(p, "player_api.php", params)
         return gates.getOrPut(p.id) { Semaphore(MAX_REQUESTS) }.withPermit {
             runInterruptible(Dispatchers.IO) {
-                // [seconds] bounds the whole request: a stalled answer must not hold a slot for minutes
+                // [seconds] bounds the whole request; a read that goes quiet for 60 s already counts as stalled, so a hung list goes to the
+                // slower category read early instead of holding a slot for the whole time
                 val client = app.baseClient.newBuilder()
                     .connectTimeout(minOf(15L, seconds).coerceAtLeast(1L), TimeUnit.SECONDS)
-                    .readTimeout(seconds.coerceAtLeast(1L), TimeUnit.SECONDS)
+                    .readTimeout(minOf(60L, seconds).coerceAtLeast(1L), TimeUnit.SECONDS)
                     .callTimeout(seconds.coerceAtLeast(1L), TimeUnit.SECONDS)
                     .build()
                 try {
