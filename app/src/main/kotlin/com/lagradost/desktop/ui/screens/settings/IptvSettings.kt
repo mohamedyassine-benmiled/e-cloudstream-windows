@@ -1,29 +1,41 @@
 package com.lagradost.desktop.ui.screens.settings
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.lagradost.desktop.i18n.Tr
 import com.lagradost.desktop.iptv.IptvPlaylist
 import com.lagradost.desktop.iptv.IptvPlaylists
+import com.lagradost.desktop.iptv.XtreamException
+import com.lagradost.desktop.iptv.XtreamKind
+import com.lagradost.desktop.iptv.XtreamLists
+import com.lagradost.desktop.iptv.XtreamLogin
 import com.lagradost.desktop.ui.fluent.Button
 import com.lagradost.desktop.ui.fluent.ButtonKind
+import com.lagradost.desktop.ui.fluent.Chip
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentShapes
 import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.fluent.Overlays
+import com.lagradost.desktop.ui.fluent.ProgressRing
 import com.lagradost.desktop.ui.fluent.TextBox
 import com.lagradost.desktop.ui.fluent.ToggleSwitch
 import com.lagradost.desktop.ui.fluent.cardSurface
@@ -35,63 +47,210 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun IptvCards() {
     AddPlaylistCard()
-    for (p in IptvPlaylists.playlists.toList()) PlaylistCard(p)
+    for (p in IptvPlaylists.playlists.toList()) key(p.id) { PlaylistCard(p) }
 }
+
+private const val SERVER_HINT = "Server address, with or without http:// and port. A full link fills in the user name and password too."
+private const val FAILED = "Could not sign in. Check the details and try again."
+
+/** What can be said about a failed sign-in. The text of an Xtream error is made for the person; anything else could carry an address with the login in it. */
+private fun reason(t: Throwable): String = when (t) {
+    is XtreamException -> t.message ?: Tr.t(FAILED)
+    is IllegalStateException, is IllegalArgumentException -> t.message ?: Tr.t(FAILED)
+    else -> Tr.t(FAILED)
+}
+
+private enum class AddMode { Xtream, M3u }
 
 @Composable
 private fun AddPlaylistCard() {
     val c = Fluent.colors
     val scope = rememberCoroutineScope()
+    var mode by remember { mutableStateOf(AddMode.Xtream) }
+    var name by remember { mutableStateOf("") }
+    var server by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    var showPass by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    fun signIn() {
+        if (busy || server.isBlank() || user.isBlank() || pass.isEmpty()) return
+        busy = true
+        note = null
+        val (s, u, p, n) = listOf(server, user, pass, name)
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { IptvPlaylists.signIn(s, u, p, wantedName = n) }
+            busy = false
+            r.onSuccess { signed ->
+                name = ""; server = ""; user = ""; pass = ""; showPass = false
+                note = Tr.f(
+                    "Signed in to {0}. {1}. Found: {2}.", signed.playlist.name, signed.account.summary(),
+                    signed.found().ifEmpty { Tr.t("nothing") },
+                ) to true
+            }.onFailure { note = reason(it) to false }
+        }
+    }
+
     fun add(address: String) {
         if (busy || address.isBlank()) return
         busy = true
         note = null
+        val wanted = name
         scope.launch {
-            val r = withContext(Dispatchers.IO) { IptvPlaylists.add(address) }
+            val r = withContext(Dispatchers.IO) { IptvPlaylists.add(address, wanted) }
             busy = false
-            r.onSuccess { (p, n) -> text = ""; note = "Added ${p.name}: $n channels. Pick it as the source on Home." to true }
-                .onFailure { note = (it.message ?: "Could not add it") to false }
+            r.onSuccess { (p, n) -> text = ""; note = Tr.f("Added {0}: {1} channels. Pick it as the source on Home.", p.name, n) to true }
+                .onFailure { note = reason(it) to false }
         }
     }
+
     fun pickFile() {
-        val dialog = java.awt.FileDialog(com.lagradost.desktop.ui.DesktopUiHost.window, "Choose a playlist file", java.awt.FileDialog.LOAD)
+        val dialog = java.awt.FileDialog(com.lagradost.desktop.ui.DesktopUiHost.window, Tr.t("Choose a playlist file"), java.awt.FileDialog.LOAD)
         dialog.setFilenameFilter { _, n -> n.lowercase().let { it.endsWith(".m3u") || it.endsWith(".m3u8") } }
         dialog.isVisible = true
         dialog.file?.let { add(java.io.File(dialog.directory, it).absolutePath) }
     }
+
+    // a full link pasted in the server box: the server, user name and password are taken out of it
+    fun serverChanged(v: String) {
+        val link = XtreamLogin.fromLink(v)
+        if (link != null) {
+            server = link.server; user = link.user; pass = link.pass; showPass = false
+        } else server = v
+    }
+
+    val passwordShown = if (showPass) VisualTransformation.None else PasswordVisualTransformation()
+
     Column(Modifier.fillMaxWidth().cardSurface(RoundedCornerShape(FluentShapes.card)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         FText("Add a TV playlist", style = Fluent.type.body)
-        FText("Paste an M3U playlist address, or the Xtream link of your IPTV service (…/get.php?username=…&password=…). Its channels become a source with a TV guide.", style = Fluent.type.caption, color = c.textSecondary, maxLines = 3)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextBox(text, { text = it }, Modifier.weight(1f), placeholder = "https://…/playlist.m3u", leadingIcon = Icons.Link, height = 36.dp, onSubmit = { add(text) })
-            Button(if (busy) "Adding…" else "Add", { add(text) }, kind = ButtonKind.Accent, icon = Icons.Add, height = 36.dp, enabled = !busy && text.isNotBlank())
-            Button("File…", { pickFile() }, icon = Icons.Folder, height = 36.dp, enabled = !busy)
+            Chip("Xtream login", mode == AddMode.Xtream, { mode = AddMode.Xtream; note = null }, icon = Icons.Lock)
+            Chip("M3U playlist", mode == AddMode.M3u, { mode = AddMode.M3u; note = null }, icon = Icons.Link)
         }
-        note?.let { (message, ok) -> FText(message, style = Fluent.type.caption, color = if (ok) c.success else c.critical, maxLines = 3) }
+        if (mode == AddMode.Xtream) {
+            FText(
+                "Movies and series from your provider: posters, episodes and resume. Enter your server and login, or paste the full link your provider gave you.",
+                style = Fluent.type.caption, color = c.textSecondary, maxLines = 3,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextBox(name, { name = it }, Modifier.weight(1f), placeholder = "Name (optional)", leadingIcon = Icons.Edit, enabled = !busy, onSubmit = ::signIn, height = 36.dp)
+                TextBox(server, ::serverChanged, Modifier.weight(2f), placeholder = SERVER_HINT, leadingIcon = Icons.Link, enabled = !busy, onSubmit = ::signIn, height = 36.dp)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextBox(user, { user = it }, Modifier.weight(1f), placeholder = "User name", leadingIcon = Icons.Person, enabled = !busy, onSubmit = ::signIn, height = 36.dp)
+                TextBox(pass, { pass = it }, Modifier.weight(1f), placeholder = "Password", leadingIcon = Icons.Lock, enabled = !busy, onSubmit = ::signIn, height = 36.dp, clearable = false, visualTransformation = passwordShown)
+                Button(if (showPass) "Hide" else "Show", { showPass = !showPass }, kind = ButtonKind.Subtle, icon = if (showPass) Icons.Hide else Icons.Eye, height = 36.dp, enabled = !busy)
+                Button(if (busy) "Signing in…" else "Sign in", ::signIn, kind = ButtonKind.Accent, icon = Icons.Check, height = 36.dp, enabled = !busy && server.isNotBlank() && user.isNotBlank() && pass.isNotEmpty())
+            }
+        } else {
+            FText("Paste an M3U playlist address. Its channels become a source with a TV guide.", style = Fluent.type.caption, color = c.textSecondary, maxLines = 3)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextBox(text, { text = it }, Modifier.weight(1f), placeholder = "https://…/playlist.m3u", leadingIcon = Icons.Link, enabled = !busy, onSubmit = { add(text) }, height = 36.dp)
+                Button(if (busy) "Adding…" else "Add", { add(text) }, kind = ButtonKind.Accent, icon = Icons.Add, height = 36.dp, enabled = !busy && text.isNotBlank())
+                Button("File…", { pickFile() }, icon = Icons.Folder, height = 36.dp, enabled = !busy)
+            }
+        }
+        note?.let { (message, ok) -> FText(message, style = Fluent.type.caption, color = if (ok) c.success else c.critical, maxLines = 4, translate = false) }
     }
 }
 
 @Composable
 private fun PlaylistCard(p: IptvPlaylist) {
     val c = Fluent.colors
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<String?>(null) }
+    fun refresh() {
+        if (busy) return
+        busy = true
+        note = null
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { IptvPlaylists.refresh(p.id) }
+            busy = false
+            r.onFailure { note = reason(it) }
+        }
+    }
     Row(
         Modifier.fillMaxWidth().cardSurface(RoundedCornerShape(FluentShapes.card)).padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            FText(p.name, style = Fluent.type.bodyStrong, maxLines = 1)
-            FText(if (p.xtream) "Xtream login · ${p.user}" else p.url, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
+            FText(p.name, style = Fluent.type.bodyStrong, maxLines = 1, translate = false)
+            if (p.xtream) {
+                FText(Tr.f("Xtream login · {0}", p.user.orEmpty()), style = Fluent.type.caption, color = c.textSecondary, maxLines = 1, translate = false)
+                p.account?.summary()?.let { FText(it, style = Fluent.type.caption, color = c.textSecondary, maxLines = 2, translate = false) }
+                for (kind in XtreamKind.entries) {
+                    val some = if (kind == XtreamKind.Movies) p.movies != false else p.series != false
+                    val n = XtreamLists.progress[XtreamLists.key(p.id, kind)]?.takeIf { some } ?: continue
+                    FText(
+                        Tr.f(if (kind == XtreamKind.Movies) "Reading movies… {0} titles" else "Reading series… {0} titles", n),
+                        style = Fluent.type.caption, color = c.accent, maxLines = 1,
+                    )
+                }
+            } else FText(p.url, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1, translate = false)
+            note?.let { FText(it, style = Fluent.type.caption, color = c.critical, maxLines = 3, translate = false) }
+        }
+        if (p.xtream) {
+            Button("Refresh", ::refresh, kind = ButtonKind.Subtle, icon = Icons.Refresh, height = 30.dp, enabled = !busy)
+            Button("Edit", { showEditLogin(p) }, kind = ButtonKind.Subtle, icon = Icons.Edit, height = 30.dp, enabled = !busy)
         }
         Button("Remove", {
             Overlays.show(
-                Overlays.Dialog(title = "Remove ${p.name}?", primary = "Remove", close = "Keep", onPrimary = { IptvPlaylists.remove(p.id) }) {
-                    FText("Its channels are no longer a source. You can add it again at any time.", color = c.textSecondary, maxLines = 3)
+                Overlays.Dialog(title = Tr.f("Remove {0}?", p.name), primary = "Remove", close = "Keep", onPrimary = { IptvPlaylists.remove(p.id) }) {
+                    FText(
+                        if (p.xtream) "Its channels, movies and series are no longer sources. You can add it again at any time."
+                        else "Its channels are no longer a source. You can add it again at any time.",
+                        color = c.textSecondary, maxLines = 3,
+                    )
                 },
             )
         }, kind = ButtonKind.Subtle, icon = Icons.Delete, height = 30.dp)
         ToggleSwitch(p.enabled, { IptvPlaylists.setEnabled(p.id, it) })
+    }
+}
+
+/** Changes the server, user name or password of a login; its id and name stay, so its place on Home, bookmarks and history stay too */
+private fun showEditLogin(p: IptvPlaylist) {
+    Overlays.show(Overlays.Dialog(title = "Edit login", close = "Close", width = 480.dp) { dismiss -> EditLoginBody(p, dismiss) })
+}
+
+@Composable
+private fun EditLoginBody(p: IptvPlaylist, dismiss: () -> Unit) {
+    val c = Fluent.colors
+    val scope = rememberCoroutineScope()
+    var server by remember { mutableStateOf(p.url) }
+    var user by remember { mutableStateOf(p.user.orEmpty()) }
+    var pass by remember { mutableStateOf(p.pass.orEmpty()) }
+    var showPass by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf<String?>(null) }
+    fun submit() {
+        if (busy || server.isBlank() || user.isBlank() || pass.isEmpty()) return
+        busy = true
+        note = null
+        val (s, u, pw) = Triple(server, user, pass)
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { IptvPlaylists.signIn(s, u, pw, editing = p.id) }
+            busy = false
+            r.onSuccess { dismiss() }.onFailure { note = reason(it) }
+        }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        FText("The name stays the same, so its place on Home, bookmarks and history are kept.", style = Fluent.type.caption, color = c.textSecondary, maxLines = 3)
+        TextBox(server, { v -> val link = XtreamLogin.fromLink(v); if (link != null) { server = link.server; user = link.user; pass = link.pass } else server = v }, Modifier.fillMaxWidth(), placeholder = SERVER_HINT, leadingIcon = Icons.Link, enabled = !busy, onSubmit = ::submit, height = 36.dp)
+        TextBox(user, { user = it }, Modifier.fillMaxWidth(), placeholder = "User name", leadingIcon = Icons.Person, enabled = !busy, onSubmit = ::submit, height = 36.dp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            TextBox(pass, { pass = it }, Modifier.weight(1f), placeholder = "Password", leadingIcon = Icons.Lock, enabled = !busy, onSubmit = ::submit, height = 36.dp, clearable = false, visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation())
+            Button(if (showPass) "Hide" else "Show", { showPass = !showPass }, kind = ButtonKind.Subtle, icon = if (showPass) Icons.Hide else Icons.Eye, height = 36.dp, enabled = !busy)
+        }
+        note?.let { FText(it, style = Fluent.type.caption, color = c.critical, maxLines = 6, translate = false) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(if (busy) "Signing in…" else "Sign in", ::submit, Modifier.weight(1f), ButtonKind.Accent, enabled = !busy && server.isNotBlank() && user.isNotBlank() && pass.isNotEmpty())
+            Button("Cancel", { dismiss() }, Modifier.weight(1f), enabled = !busy)
+            if (busy) Box(Modifier.size(24.dp)) { ProgressRing(size = 20.dp, strokeWidth = 2.dp) }
+        }
     }
 }
