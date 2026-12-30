@@ -1262,6 +1262,8 @@ class PlayerSession(
         if (bufferedMs - position < 20_000L) return
         if (player.liveStream || !seekable || !player.isSeekable || com.lagradost.desktop.net.SourceSeekability.isNonSeekable(selectedLink?.first)) return
         if (duration < 90_000L || meta?.tvType?.isLiveStream() == true || source.url.startsWith("magnet:", true)) return
+        // an IPTV login with one or two streams: the previews would be another one, and the server would cut the film off
+        if (com.lagradost.desktop.iptv.IptvPlaylists.fewStreams(selectedLink?.first?.source)) return
         thumbsFor = source.url
         seekThumbs?.close()
         seekThumbs = com.lagradost.desktop.player.SeekThumbs(
