@@ -75,7 +75,7 @@ internal fun TvSearchContent(
 ) {
     val c = Fluent.colors
     val columns = tvColumns(112.dp)
-    val ids = remember(results) { results.indices.map { "r|${results[it].url}|${results[it].apiName}|${results[it].name}" } }
+    val ids = remember(results) { tvSearchIds(results) }
     val lines = remember(ids, query) { listOf(TvLine("field", listOf("query"))) + gridLines("results", ids, columns) }
     SideEffect { cursor.sync(lines) }
     Column(modifier.fillMaxSize()) {
@@ -186,12 +186,12 @@ internal fun TvSearch(route: Route.Search) {
             }
             TvKey.Ok -> {
                 if (cursor.row == "field") openKeyboard(query)
-                else cursor.item?.let { id -> results.getOrNull(ids(results).indexOf(id))?.let { openCard(it) } }
+                else cursor.item?.let { id -> results.getOrNull(tvSearchIds(results).indexOf(id))?.let { openCard(it) } }
                 true
             }
             TvKey.Menu -> {
                 if (cursor.row != "field") cursor.item?.let { id ->
-                    results.getOrNull(ids(results).indexOf(id))?.let { card ->
+                    results.getOrNull(tvSearchIds(results).indexOf(id))?.let { card ->
                         TvOverlays.menu(card.name, null, listOf(
                             TvChoice("Play", "Start or resume right away") { playCard(card) },
                             TvChoice("Open title page") { openCard(card) },
@@ -211,7 +211,8 @@ internal fun TvSearch(route: Route.Search) {
     }
 }
 
-private fun ids(results: List<SearchResponse>) = results.indices.map { "r|${results[it].url}|${results[it].apiName}|${results[it].name}" }
+/** Keys of the result cards of the search grid: numbered when two results share address, extension and name (a lazy grid needs unique keys) */
+internal fun tvSearchIds(results: List<SearchResponse>): List<String> = tvUniqueIds(results.indices.map { "r|${results[it].url}|${results[it].apiName}|${results[it].name}" })
 
 /**
  * Whether the view model has to search: a blank box only clears the results; the query whose results it still holds (coming Back from a

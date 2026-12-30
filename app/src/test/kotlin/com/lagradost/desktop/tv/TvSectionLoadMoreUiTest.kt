@@ -18,6 +18,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performKeyInput
@@ -39,6 +40,7 @@ import com.lagradost.desktop.ui.fluent.InputMode
 import com.lagradost.desktop.ui.tv.TvNav
 import com.lagradost.desktop.ui.tv.TvOverlays
 import com.lagradost.desktop.ui.tv.TvSection
+import com.lagradost.desktop.ui.tv.tvUniqueIds
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.After
 import org.junit.Before
@@ -49,8 +51,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * A "See all" row (TV Section) loads its next page while the remote is already moving on: moving the cursor must not cancel the page that is on
- * its way and mark the row as having no more (which stopped it at the first page for good).
+ * A "See all" row (TV Section) with the real page and keys: loading its next page while the remote is already moving on (moving the
+ * cursor must not cancel the page that is on its way and mark the row as having no more), and a row with repeated titles (the same
+ * address twice: a lazy grid crashes on two items with one key).
  */
 class TvSectionLoadMoreUiTest {
     @get:Rule
@@ -106,20 +109,7 @@ class TvSectionLoadMoreUiTest {
         compose.waitForIdle()
     }
 
-    @Test
-    fun movingTheCursorDoesNotCancelThePageBeingLoaded() {
-        val first = (1..4).map(::card)
-        val second = (5..8).map(::card)
-        val third = (9..12).map(::card)
-        val route = Route.Section(
-            title = "Trending", items = first,
-            more = {
-                calls++
-                val page = CompletableDeferred<Pair<List<SearchResponse>, Boolean>>()
-                pages.addLast(page)
-                page.await()
-            },
-        )
+    private fun start(route: Route.Section) {
         compose.setContent {
             FluentTheme {
                 val fm = LocalFocusManager.current
@@ -139,6 +129,23 @@ class TvSectionLoadMoreUiTest {
         compose.waitForIdle()
         compose.runOnIdle { runCatching { catcher.requestFocus() } }
         settle()
+    }
+
+    @Test
+    fun movingTheCursorDoesNotCancelThePageBeingLoaded() {
+        val first = (1..4).map(::card)
+        val second = (5..8).map(::card)
+        val third = (9..12).map(::card)
+        val route = Route.Section(
+            title = "Trending", items = first,
+            more = {
+                calls++
+                val page = CompletableDeferred<Pair<List<SearchResponse>, Boolean>>()
+                pages.addLast(page)
+                page.await()
+            },
+        )
+        start(route)
 
         // the first page is asked for as soon as the row opens (the focus is already near its end: the columns of the window decide)
         assertEquals(1, calls, "the first page of the row must be requested")
@@ -162,5 +169,22 @@ class TvSectionLoadMoreUiTest {
         compose.onNodeWithText("12 titles").assertExists()
         compose.onNodeWithText("Title 12").assertExists()
         assertTrue(calls >= 2)
+    }
+
+    @Test
+    fun repeatedTitlesInARowGetUniqueListKeys() {
+        // the same title (address, extension and name) twice, once more and another one: a lazy grid crashes on repeated keys
+        fun same(): SearchResponse = with(DemoApi) { newMovieSearchResponse("Same Title", "https://demo.test/same", TvType.Movie) }
+        val route = Route.Section(title = "Duplicates", items = listOf(same(), same(), card(9), same()))
+        assertEquals(listOf("a", "a#1", "b", "a#2"), tvUniqueIds(listOf("a", "a", "b", "a")), "the helper numbers repeated keys")
+        start(route)
+        assertEquals(3, compose.onAllNodesWithText("Same Title").fetchSemanticsNodes().size, "all three copies of the repeated title are shown (no crash on a duplicate key)")
+        compose.onNodeWithText("Title 9").assertExists()
+        // the last copy (the third "Same Title") is reachable with the arrows and is its own cursor item
+        press(Key.DirectionRight)
+        press(Key.DirectionRight)
+        press(Key.DirectionRight)
+        settle()
+        compose.onNodeWithText("Duplicates").assertExists()
     }
 }

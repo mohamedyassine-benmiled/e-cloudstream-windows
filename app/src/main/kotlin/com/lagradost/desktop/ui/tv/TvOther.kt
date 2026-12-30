@@ -177,7 +177,9 @@ private fun TvCardGridPage(
     top: (@Composable () -> Unit)? = null,
 ) {
     val columns = tvColumns()
-    val ids = remember(cards) { cards.indices.map { "${cards[it].url}|${cards[it].apiName}|${cards[it].name}" } }
+    // repeated titles (the same address twice in a row, an account with two editions of one title) get numbered keys: a lazy grid
+    // crashes on two items with one key
+    val ids = remember(cards) { tvUniqueIds(cards.indices.map { "${cards[it].url}|${cards[it].apiName}|${cards[it].name}" }) }
     val lines = remember(ids, topLine, columns) { listOfNotNull(topLine) + gridLines("cards", ids, columns) }
     SideEffect { cursor.sync(lines) }
     val focusIndex by remember(cursor, ids) { derivedStateOf { if (cursor.row?.startsWith("cards:") == true) ids.indexOf(cursor.item ?: "") else -1 } }
@@ -374,15 +376,15 @@ internal fun TvLiveTv() {
     }
     // the group chips are the first line, the channels a grid under them
     val columns = tvColumns(148.dp, 14.dp)
-    val lines = remember(groups, shown, columns, group) {
-        val ids = shown.indices.map { "${shown[it].card.url}|${shown[it].card.name}" }
+    // two channels of a playlist may share address and name: numbered keys, a lazy grid needs unique ones
+    val channelIds = remember(shown) { tvUniqueIds(shown.indices.map { "${shown[it].card.url}|${shown[it].card.name}" }) }
+    val lines = remember(groups, channelIds, columns, group) {
         listOfNotNull(
             if (groups.size > 1) TvLine("groups", listOf("all") + groups) else null,
-            *gridLines("channels", ids, columns).toTypedArray(),
+            *gridLines("channels", channelIds, columns).toTypedArray(),
         )
     }
     SideEffect { cursor.sync(lines) }
-    val channelIds = remember(shown) { shown.indices.map { "${shown[it].card.url}|${shown[it].card.name}" } }
     TvCursorKeys(cursor, active, longOk = false, onOk = {
         when {
             cursor.row == "groups" -> {
