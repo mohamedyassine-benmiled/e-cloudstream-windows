@@ -1,0 +1,634 @@
+package com.lagradost.desktop.ui.tv
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.lagradost.desktop.tv.TvCursor
+import com.lagradost.desktop.tv.TvInput
+import com.lagradost.desktop.tv.TvKey
+import com.lagradost.desktop.tv.TvLayer
+import com.lagradost.desktop.tv.TvLine
+import com.lagradost.desktop.tv.TvMetrics
+import com.lagradost.desktop.tv.TvMove
+import com.lagradost.desktop.ui.fluent.Appearance
+import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.FluentFonts
+import com.lagradost.desktop.ui.fluent.Motion
+
+/** Margins of TV mode: the edge an old TV may cut off, and the rows of the page */
+val TvGutter: Dp = TvMetrics.EDGE_X.dp
+val TvEdgeTop: Dp = TvMetrics.EDGE_Y.dp
+val TvCardShape = RoundedCornerShape(8.dp)
+val TvFocusColor = Color.White
+
+/** Text of TV mode: the app's fonts, a size in the 960 x 540 units of the layout */
+@Composable
+internal fun TvText(
+    text: String,
+    modifier: Modifier = Modifier,
+    size: Float = 14f,
+    color: Color = Color.Unspecified,
+    weight: FontWeight = FontWeight.Normal,
+    heading: Boolean = false,
+    maxLines: Int = 2,
+    lineHeight: Float = size * 1.28f,
+    textAlign: TextAlign = TextAlign.Start,
+    letterSpacing: Float = 0f,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
+    softWrap: Boolean = true,
+) {
+    val col = if (color == Color.Unspecified) Fluent.colors.text else color
+    BasicText(
+        text = text,
+        modifier = modifier,
+        style = TextStyle(
+            color = col, fontSize = size.sp, lineHeight = lineHeight.sp, fontWeight = weight,
+            fontFamily = if (heading) FluentFonts.heading else FluentFonts.text,
+            textAlign = textAlign, letterSpacing = letterSpacing.sp,
+        ),
+        overflow = overflow, softWrap = softWrap, maxLines = maxLines,
+    )
+}
+
+/** What a focused card looks like: a white ring and a little larger; the scale is read only where it is drawn */
+@Composable
+internal fun Modifier.tvFocus(focused: Boolean, shape: Shape = TvCardShape, scale: Float = 1.06f): Modifier {
+    val grow by animateFloatAsState(
+        if (focused) scale else 1f,
+        if (Appearance.motion == Motion.Off) tween(1) else tween(110),
+        label = "tvFocusScale",
+    )
+    return this
+        .graphicsLayer { scaleX = grow; scaleY = grow }
+        .then(if (focused) Modifier.border(2.dp, TvFocusColor, shape) else Modifier)
+}
+
+/** Lines of a vertical list: one item on each */
+internal fun verticalLines(prefix: String, ids: List<String>): List<TvLine> = ids.mapIndexed { i, id -> TvLine("$prefix:$i", listOf(id)) }
+
+/** Lines of a grid: the items of one row share a group, so moving up and down keeps the column */
+internal fun gridLines(prefix: String, ids: List<String>, columns: Int): List<TvLine> =
+    ids.chunked(columns.coerceAtLeast(1)).mapIndexed { i, row -> TvLine("$prefix:$i", row, group = prefix) }
+
+/**
+ * A horizontal row of cards, scrolled by the virtual cursor: the focused card is scrolled fully into view, smoothly, and a held key that
+ * moves on retargets the scroll instead of starting over.
+ */
+@Composable
+internal fun TvRow(
+    cursor: TvCursor,
+    row: String,
+    ids: List<String>,
+    active: Boolean,
+    itemWidth: Dp,
+    modifier: Modifier = Modifier,
+    spacing: Dp = 14.dp,
+    state: LazyListState = remember(row) { LazyListState() },
+    content: @Composable (index: Int, id: String, focused: Boolean) -> Unit,
+) {
+    val focusIndex by remember(cursor, row, active, ids) {
+        derivedStateOf { if (active && cursor.row == row) ids.indexOf(cursor.itemOf(row) ?: "") else -1 }
+    }
+    LaunchedEffect(focusIndex, ids, active) {
+        if (focusIndex < 0 || focusIndex >= ids.size) return@LaunchedEffect
+        keepHorizontal(state, focusIndex)
+    }
+    LazyRow(
+        state = state, modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = TvGutter),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+    ) {
+        itemsIndexed(ids, key = { _, id -> id }) { _, id ->
+            val focused by remember(cursor, row, id, active) { derivedStateOf { active && cursor.isAt(row, id) } }
+            Box(Modifier.width(itemWidth)) { content(ids.indexOf(id), id, focused) }
+        }
+    }
+}
+
+/** The focused card of a lazy row is brought fully inside the margins of the page */
+private suspend fun keepHorizontal(state: LazyListState, index: Int) {
+    val layout = state.layoutInfo
+    val info = layout.visibleItemsInfo.firstOrNull { it.index == index }
+    val gap = 4
+    val hidden = info == null || info.offset < layout.viewportStartOffset + gap || info.offset + info.size > layout.viewportEndOffset - gap
+    if (hidden) state.animateScrollToItem(index)
+}
+
+/** The row of the focused item in a line of [prefix]:row keys, null when the focus is elsewhere */
+private fun rowOf(c: TvCursor, prefix: String): Int? {
+    val row = c.row ?: return null
+    return if (row.startsWith("$prefix:")) row.removePrefix("$prefix:").toIntOrNull() else null
+}
+
+/**
+ * Keeps the row of the focused item whole in view in a vertical list of lines: a row below the view comes up (to the top when the next row
+ * would not fit), a row above comes down. A held key retargets the running scroll from where the list is now.
+ */
+private suspend fun keepListRow(state: LazyListState, c: TvCursor, prefix: String, columns: Int) {
+    val at = rowOf(c, prefix) ?: return
+    val first = at * columns
+    val layout = state.layoutInfo
+    val info = layout.visibleItemsInfo.firstOrNull { it.index == first }
+    val top = layout.viewportStartOffset
+    val bottom = layout.viewportEndOffset
+    if (info == null) {
+        state.scrollToItem(first)
+    } else if (info.offset < top) {
+        state.animateScrollToItem(first)
+    } else if (info.offset + info.size > bottom) {
+        if (info.offset > top + info.size) state.animateScrollToItem(first) else state.animateScrollBy((info.offset + info.size - bottom).toFloat())
+    }
+}
+
+@Composable
+internal fun rememberListRowKeeper(state: LazyListState, prefix: String, columns: Int): suspend (TvCursor) -> Unit =
+    remember(state, prefix, columns) { { c -> keepListRow(state, c, prefix, columns) } }
+
+private suspend fun keepGridRow(state: androidx.compose.foundation.lazy.grid.LazyGridState, c: TvCursor, prefix: String, columns: Int) {
+    val at = rowOf(c, prefix) ?: return
+    val first = at * columns
+    val layout = state.layoutInfo
+    val info = layout.visibleItemsInfo.firstOrNull { it.index == first }
+    val top = layout.viewportStartOffset
+    val bottom = layout.viewportEndOffset
+    if (info == null) {
+        state.scrollToItem(first)
+    } else if (info.offset.y < top) {
+        state.animateScrollToItem(first)
+    } else if (info.offset.y + info.size.height > bottom) {
+        if (info.offset.y > top + info.size.height) state.animateScrollToItem(first) else state.animateScrollBy((info.offset.y + info.size.height - bottom).toFloat())
+    }
+}
+
+@Composable
+internal fun rememberGridRowKeeper(state: androidx.compose.foundation.lazy.grid.LazyGridState, prefix: String, columns: Int): suspend (TvCursor) -> Unit =
+    remember(state, prefix, columns) { { c -> keepGridRow(state, c, prefix, columns) } }
+
+/** A grid of cards: only the cards in view are composed, and the focused row is kept whole in view */
+@Composable
+internal fun TvGrid(
+    cursor: TvCursor,
+    prefix: String,
+    ids: List<String>,
+    columns: Int,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(horizontal = TvGutter, vertical = 6.dp),
+    spacing: Dp = 14.dp,
+    content: @Composable (index: Int, id: String, focused: Boolean) -> Unit,
+) {
+    val state = rememberLazyGridState()
+    val focusIndex by remember(cursor, prefix, ids, active) {
+        derivedStateOf {
+            val r = cursor.row
+            if (active && r != null && r.startsWith("$prefix:")) ids.indexOf(cursor.item ?: "") else -1
+        }
+    }
+    val keep = rememberGridRowKeeper(state, prefix, columns)
+    LaunchedEffect(focusIndex, ids, active) { if (focusIndex >= 0) keep(cursor) }
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns), state = state, modifier = modifier.fillMaxSize(),
+        contentPadding = contentPadding,
+        horizontalArrangement = Arrangement.spacedBy(spacing), verticalArrangement = Arrangement.spacedBy(spacing),
+    ) {
+        itemsIndexed(ids, key = { _, id -> id }) { index, id ->
+            val focused by remember(cursor, prefix, id, active) { derivedStateOf { active && cursor.isAt(cursor.row ?: "", id) } }
+            content(index, id, focused)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Navigation bar and layers above the page
+// ---------------------------------------------------------------------------------------------
+
+/** The slim top navigation: whether it has the focus, what it can be on, and which item is focused */
+object TvNav {
+    const val ROW = "nav"
+    var focused by mutableStateOf(false)
+    val cursor = TvCursor()
+    var items by mutableStateOf(listOf("home", "search", "library", "downloads", "settings", "source", "profile"))
+
+    fun sync(next: List<String>) {
+        if (items != next) items = next
+        cursor.sync(listOf(TvLine(ROW, items)))
+    }
+
+    /** Back came to the navigation (or Down from the first row of a page): the item of the page in front gets the focus */
+    fun focus(item: String? = null) {
+        focused = true
+        cursor.sync(listOf(TvLine(ROW, items)))
+        cursor.focus(ROW, item ?: items.firstOrNull() ?: return)
+    }
+
+    fun leave() { focused = false }
+
+    fun reset() {
+        focused = false
+        cursor.reset()
+    }
+}
+
+/** An entry of a [TvOverlay.Menu] */
+class TvChoice(val label: String, val hint: String? = null, val checked: Boolean = false, val enabled: Boolean = true, val onSelect: () -> Unit)
+
+/** What lies over the page: a menu, a question, or the on-screen keyboard */
+sealed class TvOverlay {
+    abstract val title: String?
+
+    class Menu(override val title: String?, val subtitle: String? = null, val items: List<TvChoice>, val onDismiss: () -> Unit = {}) : TvOverlay()
+
+    class Confirm(override val title: String, val text: String, val confirmLabel: String, val cancelLabel: String = "Cancel", val onConfirm: () -> Unit, val onCancel: () -> Unit = {}) : TvOverlay()
+
+    class Keyboard(
+        override val title: String, val initial: String, val hint: String? = null, val password: Boolean = false,
+        val doneLabel: String = "Done", val onChange: ((String) -> Unit)? = null, val onDone: (String) -> Unit, val onCancel: () -> Unit = {},
+    ) : TvOverlay()
+}
+
+object TvOverlays {
+    var current by mutableStateOf<TvOverlay?>(null)
+        internal set
+
+    val isOpen: Boolean get() = current != null
+
+    fun menu(title: String?, subtitle: String? = null, items: List<TvChoice>, onDismiss: () -> Unit = {}) {
+        current = TvOverlay.Menu(title, subtitle, items, onDismiss)
+    }
+
+    fun confirm(title: String, text: String, confirmLabel: String, cancelLabel: String = "Cancel", onConfirm: () -> Unit, onCancel: () -> Unit = {}) {
+        current = TvOverlay.Confirm(title, text, confirmLabel, cancelLabel, onConfirm, onCancel)
+    }
+
+    fun keyboard(title: String, initial: String, hint: String? = null, password: Boolean = false, doneLabel: String = "Done", onChange: ((String) -> Unit)? = null, onDone: (String) -> Unit, onCancel: () -> Unit = {}) {
+        current = TvOverlay.Keyboard(title, initial, hint, password, doneLabel, onChange, onDone, onCancel)
+    }
+
+    /** Picks an entry: the menu closes first, so the action may open the next one (a keyboard, another menu) */
+    internal fun pick(item: TvChoice) {
+        if (item.enabled) { current = null; item.onSelect() }
+    }
+
+    /** Back: closes what is on top and tells it why */
+    fun cancel() {
+        val c = current ?: return
+        current = null
+        when (c) {
+            is TvOverlay.Menu -> c.onDismiss()
+            is TvOverlay.Confirm -> c.onCancel()
+            is TvOverlay.Keyboard -> c.onCancel()
+        }
+    }
+
+    fun reset() { current = null }
+}
+
+@Composable
+internal fun TvOverlayHost() {
+    val overlay = TvOverlays.current ?: return
+    key(overlay) {
+        Box(Modifier.fillMaxSize().background(Color(0xBF000000))) {
+            when (overlay) {
+                is TvOverlay.Menu -> TvMenuOverlay(overlay)
+                is TvOverlay.Confirm -> TvConfirmOverlay(overlay)
+                is TvOverlay.Keyboard -> TvKeyboardOverlay(overlay)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvMenuOverlay(o: TvOverlay.Menu) {
+    val c = Fluent.colors
+    val cursor = remember { TvCursor() }
+    val ids = remember(o.items) { o.items.indices.map { it.toString() } }
+    val lines = remember(ids) { verticalLines("menu", ids) }
+    SideEffect { cursor.sync(lines) }
+    TvLayer(TvInput.MENU, modal = true) { press ->
+        when (press.key) {
+            TvKey.Up -> { cursor.move(TvMove.Up); true }
+            TvKey.Down -> { cursor.move(TvMove.Down); true }
+            TvKey.Ok -> { cursor.item?.toIntOrNull()?.let { o.items.getOrNull(it)?.let(TvOverlays::pick) }; true }
+            TvKey.Back -> { TvOverlays.cancel(); true }
+            else -> true
+        }
+    }
+    val state = rememberLazyListState()
+    val keep = rememberListRowKeeper(state, "menu", 1)
+    LaunchedEffect(cursor.row) { if (cursor.row != null) keep(cursor) }
+    Column(Modifier.fillMaxSize().padding(horizontal = TvGutter, vertical = TvEdgeTop * 2), horizontalAlignment = Alignment.CenterHorizontally) {
+        Spacer(Modifier.weight(1f))
+        Box(Modifier.widthIn(max = 620.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.flyout).border(1.dp, c.strokeStrong, RoundedCornerShape(14.dp)).padding(vertical = 8.dp)) {
+            Column {
+                if (!o.title.isNullOrBlank() || !o.subtitle.isNullOrBlank()) {
+                    Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+                        o.title?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 18f, heading = true, weight = FontWeight.SemiBold, maxLines = 1) }
+                        o.subtitle?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 12f, color = c.textSecondary, maxLines = 2) }
+                    }
+                }
+                LazyColumn(state = state, modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp)) {
+                    itemsIndexed(ids, key = { _, id -> id }) { index, id ->
+                        val focused by remember(cursor, id) { derivedStateOf { cursor.isAt("menu:$index", id) } }
+                        val item = o.items[index]
+                        val bg = if (focused) Color(0xFF2A2A2A) else Color.Transparent
+                        val fg = if (!item.enabled) c.textDisabled else if (focused) Color.White else c.text.copy(alpha = 0.9f)
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).height(38.dp).clip(RoundedCornerShape(8.dp)).background(bg)
+                                .then(if (focused) Modifier.border(2.dp, TvFocusColor, RoundedCornerShape(8.dp)) else Modifier)
+                                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                                    if (item.enabled) { cursor.focus("menu:$index", id); TvOverlays.pick(item) }
+                                }.padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (item.checked) TvText("✓", size = 14f, color = c.accent, weight = FontWeight.Bold, modifier = Modifier.width(20.dp), maxLines = 1)
+                            else Spacer(Modifier.width(20.dp))
+                            Column(Modifier.weight(1f)) {
+                                TvText(item.label, size = 14f, color = fg, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
+                                item.hint?.let { TvText(it, size = 11f, color = c.textTertiary, maxLines = 1) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun TvConfirmOverlay(o: TvOverlay.Confirm) {
+    val c = Fluent.colors
+    val cursor = remember { TvCursor() }
+    val ids = remember { listOf("cancel", "confirm") }
+    SideEffect {
+        cursor.sync(listOf(TvLine("buttons", ids)))
+        cursor.focus("buttons", "cancel")
+    }
+    fun pick(id: String) {
+        if (id == "confirm") { TvOverlays.current = null; o.onConfirm() } else TvOverlays.cancel()
+    }
+    TvLayer(TvInput.MENU, modal = true) { press ->
+        when (press.key) {
+            TvKey.Left -> { cursor.move(TvMove.Left); true }
+            TvKey.Right -> { cursor.move(TvMove.Right); true }
+            TvKey.Ok -> { cursor.item?.let(::pick); true }
+            TvKey.Back -> { TvOverlays.cancel(); true }
+            else -> true
+        }
+    }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.widthIn(max = 520.dp).clip(RoundedCornerShape(14.dp)).background(c.flyout).border(1.dp, c.strokeStrong, RoundedCornerShape(14.dp)).padding(horizontal = 26.dp, vertical = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TvText(o.title, size = 20f, heading = true, weight = FontWeight.Bold, maxLines = 2, textAlign = TextAlign.Center)
+            TvText(o.text, size = 14f, color = c.textSecondary, maxLines = 4, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                for (id in ids) {
+                    val focused by remember(cursor, id) { derivedStateOf { cursor.isAt("buttons", id) } }
+                    val primary = id == "confirm"
+                    val label = if (primary) o.confirmLabel else o.cancelLabel
+                    Box(
+                        Modifier.width(180.dp).height(44.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.04f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (focused) (if (primary) c.button else Color(0xFF3A3A3A)) else (if (primary) c.button.copy(alpha = 0.8f) else c.card))
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus("buttons", id); pick(id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TvText(label, size = 15f, weight = FontWeight.SemiBold, color = if (primary) c.onButton else Color.White, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// On-screen keyboard
+// ---------------------------------------------------------------------------------------------
+
+object TvKeyboardLayout {
+    const val SHIFT = "shift"
+    const val SPACE = "space"
+    const val BACKSPACE = "backspace"
+    const val CLEAR = "clear"
+    const val CANCEL = "cancel"
+    const val DONE = "done"
+
+    val letters = listOf(
+        listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+        listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
+        listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "@"),
+        listOf("z", "x", "c", "v", "b", "n", "m", ".", "-", "_"),
+    )
+    val symbols = listOf(
+        listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+        listOf("-", "_", ":", "/", "@", "#", "&", "?", "=", "+"),
+        listOf("!", "$", "%", "*", "(", ")", "[", "]", "{", "}"),
+        listOf(".", ",", "'", "\"", ";", "~", "^", "|", "<", ">"),
+    )
+    val actions = listOf(SHIFT, SPACE, BACKSPACE, CLEAR, CANCEL, DONE)
+
+    /** All keys of the keyboard for the shift and symbol state as cursor lines: the four key rows are one grid, the actions a row of their own */
+    fun lines(shift: Boolean, symbolsOn: Boolean): List<TvLine> {
+        val rows = if (symbolsOn) symbols else letters.map { row -> if (shift) row.map { it.uppercase() } else row }
+        return rows.mapIndexed { i, keys -> TvLine("k$i", keys, group = "keys") } + TvLine("actions", actions)
+    }
+
+    /** The characters a key types: null for the keys that do something else */
+    fun char(key: String, shift: Boolean, symbolsOn: Boolean): String? = when (key) {
+        SHIFT, SPACE, BACKSPACE, CLEAR, CANCEL, DONE -> null
+        in letters.flatten() -> if (shift && !symbolsOn) key.uppercase() else key
+        else -> key
+    }
+
+    fun label(key: String, shift: Boolean, symbolsOn: Boolean, doneLabel: String = "Done"): String = when (key) {
+        SPACE -> "Space"
+        BACKSPACE -> "Delete"
+        CLEAR -> "Clear"
+        CANCEL -> "Cancel"
+        DONE -> doneLabel
+        SHIFT -> if (symbolsOn) "ABC" else if (shift) "abc" else "Symbols"
+        else -> if (shift && !symbolsOn) key.uppercase() else key
+    }
+}
+
+@Composable
+private fun TvKeyboardOverlay(o: TvOverlay.Keyboard) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+        TvKeyboardPanel(
+            title = o.title, initial = o.initial, hint = o.hint, password = o.password, doneLabel = o.doneLabel,
+            onChange = o.onChange, onDone = o.onDone, onCancel = o.onCancel,
+        )
+    }
+}
+
+/**
+ * The on-screen keyboard of TV mode: the text being typed and a grid of keys the remote moves on, while a real keyboard types into it too.
+ * It shows with [TvOverlays.keyboard] over the page, or inside a page as part of it.
+ */
+@Composable
+internal fun TvKeyboardPanel(
+    title: String,
+    initial: String,
+    modifier: Modifier = Modifier,
+    hint: String? = null,
+    password: Boolean = false,
+    doneLabel: String = "Done",
+    onChange: ((String) -> Unit)? = null,
+    onDone: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val c = Fluent.colors
+    var text by remember { mutableStateOf(initial) }
+    var shift by remember { mutableStateOf(false) }
+    var symbols by remember { mutableStateOf(false) }
+    val cursor = remember { TvCursor() }
+    val lines = remember(shift, symbols) { TvKeyboardLayout.lines(shift, symbols) }
+    fun setText(next: String) {
+        text = next
+        onChange?.invoke(next)
+    }
+    fun type(key: String) {
+        when (key) {
+            TvKeyboardLayout.SHIFT -> if (symbols) { symbols = false; shift = false } else shift = !shift
+            TvKeyboardLayout.SPACE -> setText(text + " ")
+            TvKeyboardLayout.BACKSPACE -> if (text.isNotEmpty()) setText(text.dropLast(1))
+            TvKeyboardLayout.CLEAR -> setText("")
+            TvKeyboardLayout.CANCEL -> onCancel()
+            TvKeyboardLayout.DONE -> onDone(text)
+            else -> TvKeyboardLayout.char(key, shift, symbols)?.let { setText(text + it) }
+        }
+    }
+    // the cursor follows the layout when shift or symbols changed; it starts on the first letter row
+    SideEffect {
+        cursor.sync(lines)
+        if (cursor.row == null) cursor.focus("k1", lines[1].items.first())
+    }
+    TvLayer(
+        TvInput.KEYBOARD, modal = true,
+        onText = { typed -> setText(text + typed); true },
+        onBackspace = { if (text.isNotEmpty()) setText(text.dropLast(1)); true },
+    ) { press ->
+        when (press.key) {
+            TvKey.Up, TvKey.Down, TvKey.Left, TvKey.Right -> { cursor.move(press.key.move!!); true }
+            TvKey.Ok -> { cursor.item?.let(::type); true }
+            TvKey.Back -> { onCancel(); true }
+            else -> true
+        }
+    }
+    Column(
+        modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)).background(Color(0xF21B1B1B)).padding(horizontal = TvGutter, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TvText(title, size = 18f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
+            TvText("Type here or on a keyboard", size = 11f, color = c.textTertiary, maxLines = 1, softWrap = false)
+        }
+        val shown = if (password) "•".repeat(text.length) else text
+        Box(
+            Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF262626)).border(2.dp, c.accent, RoundedCornerShape(8.dp)).padding(horizontal = 14.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (shown.isEmpty() && hint != null) TvText(hint, size = 16f, color = c.textTertiary, maxLines = 1)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TvText(shown, size = 18f, weight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, modifier = Modifier.weight(1f, fill = false))
+                Box(Modifier.width(2.dp).height(22.dp).background(c.accent))
+            }
+        }
+        for (line in lines) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (id in line.items) {
+                    val focused by remember(cursor, line.key, id) { derivedStateOf { cursor.isAt(line.key, id) } }
+                    val isAction = line.key == "actions"
+                    val label = TvKeyboardLayout.label(id, shift, symbols, doneLabel)
+                    val lit = id == TvKeyboardLayout.SHIFT && (shift || symbols)
+                    val weight = when {
+                        !isAction -> 1f
+                        id == TvKeyboardLayout.SPACE -> 2.4f
+                        id == TvKeyboardLayout.SHIFT || id == TvKeyboardLayout.BACKSPACE -> 1.3f
+                        else -> 1f
+                    }
+                    Box(
+                        Modifier.weight(weight).height(38.dp)
+                            .tvFocus(focused, RoundedCornerShape(7.dp), 1.08f)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (focused) c.accent else if (id == TvKeyboardLayout.DONE && isAction) c.accent.copy(alpha = 0.5f) else if (lit) Color(0xFF3D3D3D) else if (isAction) Color(0xFF333333) else Color(0xFF2A2A2A))
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(line.key, id); type(id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TvText(
+                            label, size = if (isAction) 12f else 16f,
+                            weight = if (focused || id == TvKeyboardLayout.DONE) FontWeight.Bold else FontWeight.Medium,
+                            color = if (focused) Color.White else Color(0xE6FFFFFF), maxLines = 1, softWrap = false, overflow = TextOverflow.Clip,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** A notice on a page: what happened, and what can be done about it */
+@Composable
+internal fun TvNotice(title: String, text: String? = null, modifier: Modifier = Modifier) {
+    val c = Fluent.colors
+    Column(modifier.padding(horizontal = TvGutter, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        TvText(title, size = 20f, heading = true, weight = FontWeight.Bold, maxLines = 2)
+        text?.let { TvText(it, size = 14f, color = c.textSecondary, maxLines = 4) }
+    }
+}
+
+/** Height of the top navigation bar (its items sit inside the top overscan margin) */
+val TvNavHeight: Dp = 46.dp
