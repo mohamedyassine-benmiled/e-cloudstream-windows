@@ -157,6 +157,18 @@ class APIRepository(val api: MainAPI) {
     suspend fun getMainPage(page: Int, nameIndex: Int? = null): Resource<List<HomePageResponse?>> =
         getMainPage(page, nameIndex, null)
 
+    /**
+     * One row of [api] as it was asked for (a caller keeps the [data] a mixed Home row answered its first page with and asks the next pages
+     * with it, also after the source's own list of rows changed).
+     */
+    suspend fun getMainPage(page: Int, data: com.lagradost.cloudstream3.MainPageData): Resource<List<HomePageResponse?>> =
+        safeApiCall {
+            withTimeout(getTimeout(api.getMainPageTimeoutMs)) {
+                api.lastHomepageRequest = unixTimeMS
+                listOf(api.getMainPage(page, MainPageRequest(data.name, data.data, data.horizontalImages)))
+            }
+        }
+
     // Home can display art from a completed row while siblings are still fetching.
     // Keep the existing public JVM signature and return rows in provider order.
     internal suspend fun getMainPage(

@@ -1,9 +1,11 @@
 package com.lagradost.desktop.ui.screens.home
 
 import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.mainPageOf
@@ -17,6 +19,8 @@ import com.lagradost.desktop.core.Kids
 import com.lagradost.desktop.core.VmScope
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.ui.fluent.Appearance
+import com.lagradost.desktop.ui.tv.tvMixedRowMore
+import com.lagradost.desktop.ui.tv.tvSectionMerge
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -35,6 +39,8 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class HomeLayoutCacheTest {
@@ -389,5 +395,79 @@ class HomeLayoutCacheTest {
         val underKids = HomeLayout.loadMixed("Primary")
         assertTrue(underKids.isEmpty(), "Disallowed provider must not be returned under kids profile")
         assertEquals(1, calls.get(), "Disallowed provider should be filtered out before fetching")
+    }
+
+    @Test
+    fun mixedRowSeeAllPagesOnWithTheSameSourceRow() = runBlocking {
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, MainPageRequest>>()
+        val providerName = "MixedPagingProvider"
+        registerProvider(object : MainAPI() {
+            override var name = providerName
+            override var mainUrl = "https://example.invalid"
+            override val hasMainPage = true
+            override val supportedTypes = setOf(TvType.Movie)
+            override val mainPage = listOf(MainPageData("Popular", "popular-row", false))
+            override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+                requests += page to request
+                val items = if (page == 1) (1..30).map { i -> newMovieSearchResponse("Title $i", "https://example.invalid/t/$i", TvType.Movie, false) }
+                else (31..40).map { i -> newMovieSearchResponse("Title $i", "https://example.invalid/t/$i", TvType.Movie, false) }
+                return newHomePageResponse(HomePageList(request.name, items, false), hasNext = page == 1)
+            }
+        })
+        HomeLayout.setMixed(listOf(providerName))
+        val rows = HomeLayout.loadMixed("Primary")
+        assertEquals(listOf("Popular · $providerName"), rows.map { it.first })
+        val preview = rows.single().second.list.list
+        assertEquals(30, preview.size)
+        assertTrue(preview.none { it.name == "Title 31" }, "a mixed row starts as the preview of its first page")
+        val req = HomeLayout.mixedRowRequest("Popular · $providerName")
+        assertNotNull(req)
+        assertEquals(HomeLayout.MixedRowRequest(providerName, "Popular", "popular-row", false), req)
+        // the request of the row as the source listed it is kept, not guessed from the title (which is the response's row name)
+        val more = tvMixedRowMore(req, preview)
+        val got = more()
+        val (items, hasMore) = tvSectionMerge(preview, got)
+        assertEquals(40, items.size, "See all goes past the first page of thirty")
+        assertEquals("Title 40", items.last().name)
+        assertFalse(hasMore, "the source said there is no page after 40")
+        assertEquals(listOf(1, 2), requests.map { it.first })
+        assertEquals(listOf("Popular", "Popular"), requests.map { it.second.name })
+        assertEquals(listOf("popular-row", "popular-row"), requests.map { it.second.data })
+        // once the last page came, the next call asks nothing more
+        val (again, moreAgain) = tvSectionMerge(items, more())
+        assertEquals(40, again.size)
+        assertFalse(moreAgain)
+        assertEquals(2, requests.size)
+
+        // a row whose source answers the next page with nothing gives no more pages; a row whose source was removed neither
+        val quietRequests = AtomicInteger(0)
+        val quietName = "MixedQuietProvider"
+        registerProvider(object : MainAPI() {
+            override var name = quietName
+            override var mainUrl = "https://example.invalid"
+            override val hasMainPage = true
+            override val supportedTypes = setOf(TvType.Movie)
+            override val mainPage = listOf(MainPageData("Only", "only-row", false))
+            override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+                quietRequests.incrementAndGet()
+                val items = if (page == 1) (1..2).map { i -> newMovieSearchResponse("Quiet $i", "https://example.invalid/q/$i", TvType.Movie, false) } else emptyList()
+                return newHomePageResponse(HomePageList(request.name, items, false), hasNext = page == 1)
+            }
+        })
+        HomeLayout.setMixed(listOf(quietName))
+        val quietRows = HomeLayout.loadMixed("Primary")
+        val quietReq = HomeLayout.mixedRowRequest("Only · $quietName")
+        assertNotNull(quietReq)
+        val quietPreview = quietRows.single().second.list.list
+        val quietMore = tvMixedRowMore(quietReq, quietPreview)
+        val (quietItems, quietHasMore) = tvSectionMerge(quietPreview, quietMore())
+        assertEquals(2, quietItems.size)
+        assertFalse(quietHasMore)
+        assertEquals(2, quietRequests.get(), "page 1 of the preview and one empty page 2")
+        // a request whose source is not installed any more stops without throwing
+        val missing = HomeLayout.MixedRowRequest("NoSuchProvider", "Popular", "popular-row", false)
+        val (missingItems, missingMore) = tvSectionMerge(preview, tvMixedRowMore(missing, preview)())
+        assertEquals(30, missingItems.size)
+        assertFalse(missingMore)
     }
 }

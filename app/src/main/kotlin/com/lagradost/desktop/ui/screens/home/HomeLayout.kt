@@ -95,7 +95,11 @@ object HomeLayout {
         val profileIndex: Int,
     )
 
+    /** What a mixed row came from: the other source and the request its first page answered, so "See all" can load the next pages */
+    data class MixedRowRequest(val apiName: String, val name: String, val data: String, val horizontal: Boolean)
+
     private val mixedScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val mixedRequests = java.util.concurrent.ConcurrentHashMap<String, MixedRowRequest>()
     private val mixedCache = java.util.concurrent.ConcurrentHashMap<MixedKey, Pair<Long, List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>>>>()
     private val mixedInFlight = java.util.concurrent.ConcurrentHashMap<MixedKey, kotlinx.coroutines.Deferred<List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>>>>()
     private val mixedCacheGen = java.util.concurrent.atomic.AtomicLong(0L)
@@ -107,6 +111,9 @@ object HomeLayout {
         kidsVersion = com.lagradost.desktop.core.Kids.version,
         profileIndex = runCatching { com.lagradost.cloudstream3.utils.DataStoreHelper.selectedKeyIndex }.getOrDefault(0),
     )
+
+    /** The request a mixed row ("Row · Source") answered its first page with, null when it is not a row of a mixed-in source */
+    fun mixedRowRequest(displayName: String): MixedRowRequest? = mixedRequests[displayName]
 
     /** The other sources whose first rows are shown under the rows of the Home source */
     fun mixed(): List<String> { version; return read(MIX_KEY) }
@@ -131,6 +138,7 @@ object HomeLayout {
         mixedCacheGen.incrementAndGet()
         mixedCache.clear()
         mixedInFlight.clear()
+        mixedRequests.clear()
     }
 
     /** Sweeps expired mixed-home rows and bounds retained entries across source/profile switches. */
@@ -163,15 +171,20 @@ object HomeLayout {
                     apis.map { api ->
                         async(kotlinx.coroutines.Dispatchers.IO) {
                             val repo = com.lagradost.cloudstream3.ui.APIRepository(api)
-                            (0 until minOf(MIX_ROWS, api.mainPage.size)).map { i ->
+                            // the request of each row is kept with it (the source's rows can change later, as an IPTV login's do once its list
+                            // is read): "See all" pages on with that same row
+                            val entries = api.mainPage.take(MIX_ROWS)
+                            entries.map { entry ->
                                 async {
-                                    val res = kotlinx.coroutines.withTimeoutOrNull(20_000L) { repo.getMainPage(1, i) }
+                                    val res = kotlinx.coroutines.withTimeoutOrNull(20_000L) { repo.getMainPage(1, entry) }
                                     if (res == null) timedOut.set(true)
                                     (res as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value.orEmpty()
                                         .filterNotNull().flatMap { it.items }.filter { it.list.isNotEmpty() }
+                                        .map { list -> list to entry }
                                 }
-                            }.flatMap { it.await() }.map { list ->
+                            }.flatMap { it.await() }.map { (list, entry) ->
                                 val name = "${list.name} · ${api.name}"
+                                mixedRequests[name] = MixedRowRequest(api.name, entry.name, entry.data, entry.horizontalImages)
                                 name to com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList(com.lagradost.cloudstream3.HomePageList(name, list.list, list.isHorizontalImages), 1, false)
                             }
                         }

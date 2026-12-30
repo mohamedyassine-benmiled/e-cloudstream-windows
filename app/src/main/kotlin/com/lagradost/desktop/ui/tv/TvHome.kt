@@ -331,10 +331,17 @@ internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
                 }
                 for ((name, row) in rows) {
                     val list = row.list.list
-                    val more: (suspend () -> Pair<List<SearchResponse>, Boolean>)? = if (!row.hasNext) null else ({
-                        val expanded = vm.expandAndReturn(name)
-                        (expanded?.list?.list ?: row.list.list).toList() to (expanded?.hasNext ?: true)
-                    })
+                    // a row of a mixed-in source ("Row · Source") pages on with that source's own next pages; the source's row keeps its
+                    // first-page request, so paging works even when the rows it lists have changed since (IPTV rows once their list arrived)
+                    val mixed = if (row.hasNext) null else HomeLayout.mixedRowRequest(name)
+                    val more: (suspend () -> Pair<List<SearchResponse>, Boolean>)? = when {
+                        mixed != null -> tvMixedRowMore(mixed, list)
+                        row.hasNext -> ({
+                            val expanded = vm.expandAndReturn(name)
+                            (expanded?.list?.list ?: row.list.list).toList() to (expanded?.hasNext ?: true)
+                        })
+                        else -> null
+                    }
                     out += TvHomeEntry.Row(
                         "row:$name", name, list, landscape = row.list.isHorizontalImages,
                         seeAll = {
@@ -345,6 +352,46 @@ internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
             }
         }
         out
+    }
+}
+
+/**
+ * "See all" for a row of a mixed-in source: pages on with that source's own next pages, starting after the preview page already shown.
+ * [preview] is that first page; each call answers everything shown so far and whether the source says another page follows.
+ */
+internal fun tvMixedRowMore(req: HomeLayout.MixedRowRequest, preview: List<SearchResponse>): suspend () -> Pair<List<SearchResponse>, Boolean> {
+    var page = 1
+    var all = preview.toList()
+    var more = true
+    return more@{
+        if (!more) return@more all to false
+        val api = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(req.apiName)
+        if (api == null) {
+            more = false
+            return@more all to false
+        }
+        val nextPage = page + 1
+        val res = try {
+            kotlinx.coroutines.withTimeoutOrNull(60_000L) {
+                api.getMainPage(nextPage, com.lagradost.cloudstream3.MainPageRequest(req.name, req.data, req.horizontal))
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (res == null) {
+            more = false
+            return@more all to false
+        }
+        val fresh = res.items.flatMap { it.list }.filter { n -> all.none { it.url == n.url && it.apiName == n.apiName } }
+        if (fresh.isNotEmpty()) {
+            all = all + fresh
+            page = nextPage
+        }
+        // a source that says there is more but only repeats titles already shown stops here (TvSection would stop for the same reason)
+        more = res.hasNext && fresh.isNotEmpty()
+        all to res.hasNext
     }
 }
 
