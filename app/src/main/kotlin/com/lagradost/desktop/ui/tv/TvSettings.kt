@@ -140,7 +140,8 @@ internal fun TvSettings() {
         TvSettingItem("accent", "Accent colour", "The one colour of buttons, bars and the chosen item", accentName, swatch = accent ?: Color(0xFF00A4DC)),
         TvSettingItem("performance", "Performance", "Light is used in TV mode unless another mode is chosen", Appearance.performance.label),
         TvSettingItem("autoplay", "Autoplay next episode", "Starts the next episode when one ends", if (autoplay) "On" else "Off", header = "Playback"),
-        TvSettingItem("spoilers", "Hide spoilers in episode lists", "Titles and pictures of episodes ahead are covered", if (Appearance.hideSpoilers) "On" else "Off"),
+        TvSettingItem("spoilers", "Hide spoilers in episode lists", "Stills of episodes ahead are covered and their descriptions hidden", if (Appearance.hideSpoilers) "On" else "Off"),
+        TvSettingItem("spoilerTitles", "Hide titles of unreached episodes", "An episode ahead shows only its number instead of its name", if (Appearance.hideSpoilerTitles) "On" else "Off"),
         TvSettingItem("smooth", "Smooth motion", "Stops 24 and 25 fps video from juddering", if (Appearance.smoothMotion) "On" else "Off"),
         TvSettingItem("source", "Home source", "The extension whose rows fill Home", navSourceLabel(), header = "Sources and profiles"),
         TvSettingItem("iptv", "IPTV and playlists", "M3U addresses and Xtream logins: add, remove, switch off", "Open"),
@@ -165,6 +166,7 @@ internal fun TvSettings() {
             })
             "autoplay" -> { autoplay = !autoplay; prefs.edit().putBoolean(autoplayKey, autoplay).apply(); tick++ }
             "spoilers" -> { Appearance.hideSpoilers = !Appearance.hideSpoilers; Appearance.save(); tick++ }
+            "spoilerTitles" -> { Appearance.hideSpoilerTitles = !Appearance.hideSpoilerTitles; Appearance.save(); tick++ }
             "smooth" -> { Appearance.smoothMotion = !Appearance.smoothMotion; Appearance.save(); tick++ }
             "source" -> openSourcePicker()
             "iptv" -> sub = "iptv"

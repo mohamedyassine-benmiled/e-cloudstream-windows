@@ -257,17 +257,22 @@ private fun rowOf(c: TvCursor, prefix: String): Int? {
  */
 private suspend fun keepListRow(state: LazyListState, c: TvCursor, prefix: String, columns: Int) {
     val at = rowOf(c, prefix) ?: return
-    val first = at * columns
+    keepListIndex(state, at * columns)
+}
+
+/** Keeps the item at [index] of a vertical list whole in view: a row below the view comes up (to the top when it is taller than the room left), a row above comes down */
+internal suspend fun keepListIndex(state: LazyListState, index: Int) {
+    if (index < 0) return
     val layout = state.layoutInfo
-    val info = layout.visibleItemsInfo.firstOrNull { it.index == first }
+    val info = layout.visibleItemsInfo.firstOrNull { it.index == index }
     val top = layout.viewportStartOffset
     val bottom = layout.viewportEndOffset
     if (info == null) {
-        state.scrollToItem(first)
+        state.scrollToItem(index)
     } else if (info.offset < top) {
-        state.animateScrollToItem(first)
+        state.animateScrollToItem(index)
     } else if (info.offset + info.size > bottom) {
-        if (info.offset > top + info.size) state.animateScrollToItem(first) else state.animateScrollBy((info.offset + info.size - bottom).toFloat())
+        if (info.offset > top + info.size) state.animateScrollToItem(index) else state.animateScrollBy((info.offset + info.size - bottom).toFloat())
     }
 }
 

@@ -123,10 +123,10 @@ class TvSettingsIptvUiTest {
         compose.runOnIdle { runCatching { catcher.requestFocus() } }
         settle()
 
-        // the list opens on the first setting; "IPTV and playlists" is the eighth (tv, accent, performance, autoplay, spoilers, smooth, source, iptv)
+        // the list opens on the first setting; "IPTV and playlists" is the ninth (tv, accent, performance, autoplay, spoilers, spoiler titles, smooth, source, iptv)
         compose.onNodeWithText("Settings").assertExists()
         compose.onNodeWithText("IPTV and playlists").assertExists()
-        repeat(7) { press(Key.DirectionDown) }
+        repeat(8) { press(Key.DirectionDown) }
         press(Key.Enter)
         settle()
 

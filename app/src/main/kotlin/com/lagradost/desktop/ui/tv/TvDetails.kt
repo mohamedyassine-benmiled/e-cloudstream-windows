@@ -76,8 +76,11 @@ import com.lagradost.desktop.tv.TvLayer
 import com.lagradost.desktop.tv.TvLine
 import com.lagradost.desktop.tv.TvMove
 import com.lagradost.desktop.ui.components.RemoteImage
+import com.lagradost.desktop.ui.fluent.Appearance
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.watchedFraction
+import com.lagradost.desktop.ui.screens.details.isSeasonPack
+import com.lagradost.desktop.ui.screens.details.openEpisodeIds
 import com.lagradost.desktop.ui.screens.details.playTrailer
 import com.lagradost.desktop.ui.screens.details.showSelectPopup
 import com.lagradost.desktop.ui.screens.home.openCard
@@ -92,9 +95,18 @@ internal class TvDetailAction(val id: String, val label: String, val icon: Strin
 
 internal class TvEpisodeModel(
     val key: String, val code: String, val title: String, val still: String?, val progress: Float, val watched: Boolean, val current: Boolean,
-)
+    /** an episode ahead of the viewer while spoilers are hidden: its still is covered and its description put away (the title too with hideSpoilerTitles) */
+    val spoiler: Boolean = false,
+    /** the viewer chose "Show spoiler" for this episode */
+    val revealed: Boolean = false,
+) {
+    val covered: Boolean get() = spoiler && !revealed
+}
 
 internal class TvCastModel(val key: String, val name: String, val role: String?, val image: String?)
+
+/** A dub or sub edition of the title when it has more than one */
+internal class TvDubModel(val id: String, val label: String, val status: DubStatus)
 
 /** Everything the title page shows, taken from the result view model once and drawn without it */
 internal class TvDetailsModel(
@@ -104,6 +116,8 @@ internal class TvDetailsModel(
     val facts: List<String>,
     val plot: String?,
     val actions: List<TvDetailAction>,
+    val dubs: List<TvDubModel> = emptyList(),
+    val selectedDubIndex: Int = 0,
     val seasons: List<Pair<String, Int>>,
     val selectedSeasonIndex: Int,
     val ranges: List<String>,
@@ -119,12 +133,56 @@ internal class TvDetailsModel(
 )
 
 internal fun tvEpisodeKey(ep: ResultEpisode): String = ep.id?.toString() ?: "${ep.season ?: 0}:${ep.episode}:${ep.headerName.orEmpty()}"
+
+/** Row keys and LazyColumn keys must be unique per list: titles, similar titles or episodes with the same address/name would crash the list */
+internal fun tvSeasonLabel(text: String?, n: Int): String = text?.replace(Regex("^Season\\s+"), "S") ?: "S$n"
+
+internal fun tvUniqueIds(keys: List<String>): List<String> {
+    val seen = HashMap<String, Int>()
+    return keys.map { k ->
+        val n = seen[k] ?: 0
+        seen[k] = n + 1
+        if (n == 0) k else "$k#$n"
+    }
+}
 private fun ResultEpisode.isWatched(): Boolean {
     val p = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
     return videoWatchState == VideoWatchState.Watched || p > 0.95f
 }
 
 private fun ResultEpisode.progressFraction(): Float = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+
+/**
+ * The episodes whose stills are open with spoilers hidden: null when spoilers are shown; otherwise the desktop rule of the title page
+ * (every episode up to the furthest watched or started, or for the account's cloud progress what it knows better; see openEpisodeIds).
+ */
+internal fun tvOpenEpisodeIds(eps: List<ResultEpisode>, hideSpoilers: Boolean, cloud: ((ResultEpisode) -> Boolean?)? = null): Set<Int>? = when {
+    !hideSpoilers -> null
+    cloud == null -> openEpisodeIds(eps)
+    else -> {
+        val local = openEpisodeIds(eps)
+        eps.filter { cloud(it) ?: (it.id in local) }.map { it.id }.toSet()
+    }
+}
+
+/** The episodes of the title page: which ones are ahead (spoilers hidden: covered still) and the titles shown (number only with hideSpoilerTitles) */
+internal fun tvEpisodeModels(
+    eps: List<ResultEpisode>,
+    resumeKey: String?,
+    resumePosition: Long,
+    openIds: Set<Int>?,
+    revealed: Set<Int>,
+    hideSpoilerTitles: Boolean,
+): List<TvEpisodeModel> = eps.map { ep ->
+    val spoiler = openIds != null && ep.id !in openIds && !isSeasonPack(ep)
+    val covered = spoiler && ep.id !in revealed
+    val title = if (covered && hideSpoilerTitles) "Episode ${ep.episode}" else ep.name ?: ep.headerName
+    TvEpisodeModel(
+        tvEpisodeKey(ep), "E${ep.episode}", title, ep.poster, ep.progressFraction(), ep.isWatched(),
+        resumeKey != null && tvEpisodeKey(ep) == resumeKey && resumePosition > 0,
+        spoiler = spoiler, revealed = ep.id in revealed,
+    )
+}
 
 private fun UiText?.str(): String? = this?.let { runCatching { it.asStringNull(DesktopBootstrap.activity) }.getOrNull() }?.takeIf { it.isNotBlank() }
 
@@ -170,38 +228,52 @@ internal fun TvDetailsHero(model: TvDetailsModel, modifier: Modifier = Modifier)
 }
 
 /** One of the rows (lines) of the title page: the cursor's keys and what it draws */
-private sealed class DetailRow(val line: TvLine) {
+internal sealed class DetailRow(val line: TvLine) {
     class Actions(line: TvLine, val actions: List<TvDetailAction>) : DetailRow(line)
+    class Dubs(line: TvLine, val dubs: List<TvDubModel>, val selected: Int) : DetailRow(line)
     class Seasons(line: TvLine, val seasons: List<Pair<String, Int>>, val selected: Int) : DetailRow(line)
     class Ranges(line: TvLine, val ranges: List<String>, val selected: Int, val jump: String?) : DetailRow(line)
     class Episodes(line: TvLine, val episodes: List<TvEpisodeModel>) : DetailRow(line)
     class Cast(line: TvLine, val cast: List<TvCastModel>) : DetailRow(line)
     class Similar(line: TvLine, val cards: List<com.lagradost.cloudstream3.SearchResponse>) : DetailRow(line)
 }
-private class DetailLayout(val fixed: List<DetailRow>, val scroll: List<DetailRow>) {
+
+internal class DetailLayout(val fixed: List<DetailRow>, val scroll: List<DetailRow>) {
     val all: List<DetailRow> get() = fixed + scroll
+
+    /** The row of the episodes (its key does not move when other rows come or go: a row that arrives later never takes its place) */
+    val episodeRow: DetailRow.Episodes? get() = scroll.firstOrNull { it is DetailRow.Episodes } as? DetailRow.Episodes
 }
 
+/** The keys of the scrolling rows: fixed by what the row is, not by where it is in the list */
+internal const val TV_ROW_EPISODES = "scroll:episodes"
+internal const val TV_ROW_CAST = "scroll:cast"
+internal const val TV_ROW_SIMILAR = "scroll:similar"
+
 /**
- * The rows of the title page as cursor lines: the actions, the season picker and the range chips stay above (they never scroll away);
- * episodes, cast and similar titles scroll under them, so a thousand episodes are one lazy row of a hundred at a time.
+ * The rows of the title page as cursor lines: the actions, the dub choices, the season picker and the range chips stay above (they never
+ * scroll away); episodes, cast and similar titles scroll under them, so a thousand episodes are one lazy row of a hundred at a time.
+ * Every row and every item has a key of its own: the rows are named by what they show (an episode row that arrives after cast and similar
+ * takes no row key away from them) and repeated titles/episodes get numbered keys, which LazyRow/LazyColumn (and the cursor) need.
  */
-private fun detailRows(model: TvDetailsModel): DetailLayout {
+internal fun detailRows(model: TvDetailsModel): DetailLayout {
     val fixed = ArrayList<DetailRow>()
     val scroll = ArrayList<DetailRow>()
-    if (model.actions.isNotEmpty()) fixed += DetailRow.Actions(TvLine("fixed:actions", model.actions.map { it.id }), model.actions)
-    if (model.seasons.size > 1) fixed += DetailRow.Seasons(TvLine("fixed:seasons", model.seasons.indices.map { "s$it" }, first = "s${model.selectedSeasonIndex.coerceAtLeast(0)}"), model.seasons, model.selectedSeasonIndex)
+    if (model.actions.isNotEmpty()) fixed += DetailRow.Actions(TvLine("fixed:actions", tvUniqueIds(model.actions.map { it.id })), model.actions)
+    if (model.dubs.size > 1) fixed += DetailRow.Dubs(TvLine("fixed:dubs", model.dubs.indices.map { "d$it" }, first = "d${model.selectedDubIndex.coerceIn(0, model.dubs.lastIndex)}"), model.dubs, model.selectedDubIndex)
+    if (model.seasons.size > 1) fixed += DetailRow.Seasons(TvLine("fixed:seasons", model.seasons.indices.map { "s$it" }, first = "s${model.selectedSeasonIndex.coerceIn(0, model.seasons.lastIndex)}"), model.seasons, model.selectedSeasonIndex)
     if (model.ranges.size > 1 || model.jumpLabel != null) {
         val ids = model.ranges.indices.map { "r$it" } + if (model.jumpLabel != null) listOf("jump") else emptyList()
         val first = model.selectedRangeIndex.takeIf { it in model.ranges.indices }?.let { "r$it" } ?: "jump"
         fixed += DetailRow.Ranges(TvLine("fixed:ranges", ids, first = first), model.ranges, model.selectedRangeIndex, model.jumpLabel)
     }
     if (model.episodes.isNotEmpty()) {
-        val first = model.nextEpisodeKey?.takeIf { k -> model.episodes.any { it.key == k } }
-        scroll += DetailRow.Episodes(TvLine("scroll:${scroll.size}", model.episodes.map { it.key }, first = first), model.episodes)
+        val ids = tvUniqueIds(model.episodes.map { it.key })
+        val first = model.nextEpisodeKey?.let { k -> model.episodes.indexOfFirst { it.key == k }.takeIf { it >= 0 }?.let { ids[it] } }
+        scroll += DetailRow.Episodes(TvLine(TV_ROW_EPISODES, ids, first = first), model.episodes)
     }
-    if (model.cast.isNotEmpty()) scroll += DetailRow.Cast(TvLine("scroll:${scroll.size}", model.cast.map { it.key }), model.cast)
-    if (model.similar.isNotEmpty()) scroll += DetailRow.Similar(TvLine("scroll:${scroll.size}", model.similar.indices.map { "m|${model.similar[it].url}|${model.similar[it].apiName}" }), model.similar)
+    if (model.cast.isNotEmpty()) scroll += DetailRow.Cast(TvLine(TV_ROW_CAST, tvUniqueIds(model.cast.map { it.key })), model.cast)
+    if (model.similar.isNotEmpty()) scroll += DetailRow.Similar(TvLine(TV_ROW_SIMILAR, model.similar.indices.map { "m$it" }), model.similar)
     return DetailLayout(fixed, scroll)
 }
 
@@ -213,6 +285,7 @@ private fun DetailRowView(
     cursor: TvCursor,
     active: Boolean,
     onAction: (TvDetailAction) -> Unit,
+    onDub: (String, Int) -> Unit,
     onSeason: (String, Int) -> Unit,
     onRange: (String, Int?) -> Unit,
     onJump: () -> Unit,
@@ -243,6 +316,21 @@ private fun DetailRowView(
                         color = if (action.primary) c.onButton else Color.White,
                     )
                 }
+            }
+        }
+
+        // a title with both dubs and subs: OK changes the edition, like the selector of the desktop title page
+        is DetailRow.Dubs -> TvChipRow(cursor, rowKey, row.line.items, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 7.dp) { i, id, focused ->
+            val dub = row.dubs.getOrNull(i) ?: return@TvChipRow
+            val selected = i == row.selected
+            Box(
+                Modifier.height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.07f).clip(RoundedCornerShape(15.dp))
+                    .background(if (focused) c.accent else if (selected) Color(0xFF3A3A3A) else Color(0xFF202020))
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onDub(id, i) }
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                TvText(dub.label, size = 12.5f, maxLines = 1, softWrap = false, weight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || selected) Color.White else Color(0xCCFFFFFF))
             }
         }
 
@@ -295,13 +383,22 @@ private fun DetailRowView(
                 model.episodesNote?.let { TvText(it, size = 11.5f, color = c.textSecondary, maxLines = 1, softWrap = false) }
             }
             val rowWidth = 196.dp
-            TvRow(cursor, rowKey, row.line.items, active, itemWidth = rowWidth, spacing = 12.dp) { _, id, focused ->
-                val ep = row.episodes.firstOrNull { it.key == id } ?: return@TvRow
+            TvRow(cursor, rowKey, row.line.items, active, itemWidth = rowWidth, spacing = 12.dp) { index, id, focused ->
+                val ep = row.episodes.getOrNull(index) ?: return@TvRow
                 Box(Modifier.padding(vertical = 3.dp).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onEpisode(ep) }) {
                     Column(Modifier.width(rowWidth)) {
                         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).tvFocus(focused, TvCardShape, 1.05f).clip(TvCardShape).background(if (focused) Color(0xFF2E2E2E) else Color(0xFF1B1B1B))) {
-                            TvArtwork(ep.still, null, ep.title.ifBlank { model.title + " " + ep.code }, Modifier.fillMaxSize())
-                            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
+                            if (ep.covered) {
+                                // an episode ahead of the viewer while spoilers are hidden: no still (it would give the story away), a dark card and a word
+                                Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF26323C), Color(0xFF14181C)))))
+                                Box(Modifier.fillMaxSize().background(Color(0x66000000)))
+                                Box(Modifier.align(Alignment.Center).clip(RoundedCornerShape(50)).background(Color(0x99000000)).padding(horizontal = 11.dp, vertical = 5.dp)) {
+                                    TvText("Spoiler hidden", size = 11f, weight = FontWeight.SemiBold, color = Color.White, maxLines = 1, softWrap = false)
+                                }
+                            } else {
+                                TvArtwork(ep.still, null, ep.title.ifBlank { model.title + " " + ep.code }, Modifier.fillMaxSize())
+                                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
+                            }
                             if (ep.watched) {
                                 Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(20.dp).clip(CircleShape).background(Fluent.colors.accent), contentAlignment = Alignment.Center) {
                                     TvText("✓", size = 11f, color = ColorsWhite, weight = FontWeight.Bold, maxLines = 1)
@@ -361,6 +458,7 @@ internal fun TvDetailsContent(
     cursor: TvCursor,
     active: Boolean,
     onAction: (TvDetailAction) -> Unit,
+    onDub: (String, Int) -> Unit = { _, _ -> },
     onSeason: (String, Int) -> Unit,
     onRange: (String, Int?) -> Unit,
     onJump: () -> Unit,
@@ -375,12 +473,15 @@ internal fun TvDetailsContent(
     val lines = remember(layout) { layout.all.map { it.line } }
     SideEffect { cursor.sync(lines) }
     val state = rememberLazyListState()
-    val keep = rememberListRowKeeper(state, "scroll", 1)
-    LaunchedEffect(cursor.row, lines) { if (cursor.row?.startsWith("scroll:") == true) keep(cursor) }
+    // the scrolling rows are found by their own keys (never by their place): a row that only arrives with the late data keeps its key,
+    // and the focused row is kept in view when the rows above it appear or disappear (episodes loading after cast and similar)
+    val scrollKeys = remember(layout) { layout.scroll.map { it.line.key } }
+    val scrollAt = scrollKeys.indexOf(cursor.row)
+    LaunchedEffect(cursor.row, scrollKeys) { if (scrollAt >= 0) keepListIndex(state, scrollAt) }
     Column(modifier.fillMaxSize()) {
         TvDetailsHero(model)
         for (row in layout.fixed) {
-            DetailRowView(row, model, cursor, active, onAction, onSeason, onRange, onJump, onEpisode, onEpisodeMenu, onSimilar)
+            DetailRowView(row, model, cursor, active, onAction, onDub, onSeason, onRange, onJump, onEpisode, onEpisodeMenu, onSimilar)
         }
         if (layout.scroll.isEmpty()) {
             model.episodesNote?.let { TvText(it, size = 12.5f, color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = TvGutter, vertical = 8.dp)) }
@@ -390,7 +491,7 @@ internal fun TvDetailsContent(
                 contentPadding = PaddingValues(top = 2.dp, bottom = 14.dp),
             ) {
                 itemsIndexed(layout.scroll, key = { _, r -> r.line.key }) { _, row ->
-                    DetailRowView(row, model, cursor, active, onAction, onSeason, onRange, onJump, onEpisode, onEpisodeMenu, onSimilar)
+                    DetailRowView(row, model, cursor, active, onAction, onDub, onSeason, onRange, onJump, onEpisode, onEpisodeMenu, onSimilar)
                 }
             }
         }
@@ -398,6 +499,68 @@ internal fun TvDetailsContent(
 }
 
 private val ColorsWhite = Color.White
+
+/**
+ * The keys of the title page: cursor moves, OK and Menu on its rows. It is the layer of the page itself, and off-screen tests compose it
+ * with [TvDetailsContent] to drive the real title page rows without a view model.
+ */
+@Composable
+internal fun TvDetailsKeyLayer(
+    layout: DetailLayout?,
+    cursor: TvCursor,
+    active: Boolean,
+    episodeRowKey: String?,
+    onAction: (TvDetailAction) -> Unit,
+    onDub: (Int) -> Unit,
+    onSeason: (Int) -> Unit,
+    onRange: (String, Int?) -> Unit,
+    onEpisode: (Int) -> Unit,
+    onEpisodeMenu: (Int) -> Unit,
+    onSimilar: (com.lagradost.cloudstream3.SearchResponse) -> Unit,
+    onSimilarMenu: (com.lagradost.cloudstream3.SearchResponse) -> Unit,
+) {
+    val rows = layout?.all.orEmpty()
+    TvLayer(TvInput.PAGE, enabled = active, longOk = { true }) { press ->
+        val row = rows.firstOrNull { it.line.key == cursor.row }
+        fun itemIndex(): Int {
+            val item = cursor.item ?: return -1
+            return row?.line?.items?.indexOf(item) ?: -1
+        }
+        when (press.key) {
+            TvKey.Up, TvKey.Down, TvKey.Left, TvKey.Right -> {
+                val k = press.key.move!!
+                val moved = cursor.move(k)
+                if (moved) true
+                else if (k == TvMove.Up && cursor.rowIndex == 0) { TvNav.focus(tvNavSelected()); true }
+                else if (row is DetailRow.Ranges && k == TvMove.Down && episodeRowKey != null) {
+                    cursor.focus(episodeRowKey, cursor.itemOf(episodeRowKey)); true
+                } else false
+            }
+            TvKey.Ok -> {
+                when (row) {
+                    is DetailRow.Actions -> row.actions.firstOrNull { it.id == cursor.item }?.let(onAction)
+                    is DetailRow.Dubs -> itemIndex().takeIf { it >= 0 }?.let(onDub)
+                    is DetailRow.Seasons -> itemIndex().takeIf { it >= 0 }?.let(onSeason)
+                    is DetailRow.Ranges -> cursor.item?.let { id -> onRange(id, id.removePrefix("r").toIntOrNull()) }
+                    is DetailRow.Episodes -> itemIndex().takeIf { it >= 0 }?.let(onEpisode)
+                    is DetailRow.Cast -> {}
+                    is DetailRow.Similar -> row.cards.getOrNull(itemIndex())?.let(onSimilar)
+                    null -> {}
+                }
+                true
+            }
+            TvKey.Menu -> {
+                when (row) {
+                    is DetailRow.Episodes -> itemIndex().takeIf { it >= 0 }?.let(onEpisodeMenu)
+                    is DetailRow.Similar -> row.cards.getOrNull(itemIndex())?.let(onSimilarMenu)
+                    else -> {}
+                }
+                true
+            }
+            else -> false
+        }
+    }
+}
 
 /** TV mode's title page: the same view model and actions as the desktop title page, with a cursor and a row of episodes that holds a thousand */
 @Composable
@@ -454,14 +617,15 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     val recommendations by vm.recommendations.observeAsState()
     val watch by vm.watchStatus.observeAsState()
     val trailers by vm.trailers.observeAsState()
+    val dubs by vm.dubSubSelections.observeAsState()
+    val dubIdx by vm.selectedDubStatusIndex.observeAsState()
     val active = LocalTvPageActive.current
-    val reload: () -> Unit = {
-        val prefs = PreferenceManager.getDefaultSharedPreferences(ctx)
-        val fillers = prefs.getBoolean(ctx.getString(com.lagradost.cloudstream3.R.string.show_fillers_key), false)
-        val dub = if (ctx.getApiDubstatusSettings().contains(DubStatus.Dubbed)) DubStatus.Dubbed else DubStatus.Subbed
-        vm.load(ctx, route.url, route.apiName, fillers, dub, null)
-        reloadTick++
-    }
+    val hideSpoilers = Appearance.hideSpoilers
+    val hideSpoilerTitles = Appearance.hideSpoilerTitles
+    // episodes the viewer chose to reveal from their menu ("Show spoiler") while spoilers are hidden
+    var revealed by remember { mutableStateOf(setOf<Int>()) }
+    // one reload at a time: bumping the tick asks the loader below to fetch the title again (calling vm.load here as well loaded it twice)
+    val reload: () -> Unit = { reloadTick++ }
     DisposableEffect(route) {
         val unregister = Navigator.registerRetryHandler(route) { reload() }
         onDispose { unregister() }
@@ -472,15 +636,12 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     val eps = (episodesRes as? Resource.Success)?.value.orEmpty()
     val resumeTarget = resume?.result
     val playEp = resumeTarget ?: eps.firstOrNull { it.getRealPosition() > 0 } ?: eps.firstOrNull()
-    val playModel = playEp?.let { ep ->
-        TvEpisodeModel(tvEpisodeKey(ep), "E${ep.episode}", ep.name ?: ep.headerName, ep.poster, ep.progressFraction(), ep.isWatched(), false)
-    }
     val nextKey: String? = if (playEp != null && (eps.size > 1 || TvEpisodes.chips(eps.size) != null)) tvEpisodeKey(playEp) else null
-    val model: TvDetailsModel? = remember(d, eps, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, route.name) {
+    // the spoiler rule of the desktop title page (openEpisodeIds), with the account's cloud progress when it knows better
+    val openIds: Set<Int>? = tvOpenEpisodeIds(eps, hideSpoilers, if (vm.hasCloudProgress()) ({ ep -> vm.cloudEpisodeIsRevealed(ep) }) else null)
+    val model: TvDetailsModel? = remember(d, eps, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, route.name, dubs, dubIdx, hideSpoilers, hideSpoilerTitles, revealed) {
         d?.let { data ->
-            val epModels = eps.map { ep ->
-                TvEpisodeModel(tvEpisodeKey(ep), "E${ep.episode}", ep.name ?: ep.headerName, ep.poster, ep.progressFraction(), ep.isWatched(), resumeTarget?.let { tvEpisodeKey(it) == tvEpisodeKey(ep) && it.position > 0 } == true)
-            }
+            val epModels = tvEpisodeModels(eps, resumeTarget?.let { tvEpisodeKey(it) }, resumeTarget?.position ?: 0L, openIds, revealed, hideSpoilerTitles)
             val inLib = watch != null && watch != WatchType.NONE
             val movieLike = playEp?.let { it.tvType?.isMovieType() == true } ?: false
             val label = when {
@@ -510,7 +671,9 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
                 facts = tvFacts(data),
                 plot = data.plotText.str(),
                 actions = actions,
-                seasons = seasons.orEmpty().map { (text, n) -> (text.str()?.replace(Regex("^Season\\\\s+"), "S") ?: "S$n") to n },
+                dubs = dubs.orEmpty().mapIndexed { i, (text, status) -> TvDubModel("d$i", text.str() ?: status.name, status) },
+                selectedDubIndex = dubIdx ?: 0,
+                seasons = seasons.orEmpty().map { (text, n) -> tvSeasonLabel(text.str(), n) to n },
                 selectedSeasonIndex = selectedSeasonIdx ?: 0,
                 ranges = rangeLabels,
                 selectedRangeIndex = selectedRangeIdx ?: -1,
@@ -523,8 +686,16 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
             )
         }
     }
-    val episodeRowKey: String? = remember(model) { model?.let { m -> detailRows(m).scroll.firstOrNull { it is DetailRow.Episodes }?.line?.key } }
+    val layout: DetailLayout? = remember(model) { model?.let(::detailRows) }
+    val episodeRowKey: String? = layout?.episodeRow?.line?.key
 
+    fun chooseDub(index: Int) {
+        val pick = dubs.orEmpty().getOrNull(index) ?: return
+        if ((dubIdx ?: 0) != index) {
+            vm.changeDubStatus(pick.second)
+            episodeRowKey?.let { cursor.forget(it) }
+        }
+    }
     fun onAction(a: TvDetailAction) {
         when (a.id) {
             "play" -> playEp?.let { vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, it)) }
@@ -541,8 +712,10 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     fun jumpToEpisode(ep: ResultEpisode) {
         val key = tvEpisodeKey(ep)
         val row = episodeRowKey ?: return
-        if (eps.any { tvEpisodeKey(it) == key }) {
-            cursor.focus(row, key)
+        val at = eps.indexOfFirst { tvEpisodeKey(it) == key }
+        if (at >= 0) {
+            // the item of that episode in the row (an episode key that repeats gets a numbered id)
+            cursor.focus(row, layout?.episodeRow?.line?.items?.getOrNull(at) ?: key)
             return
         }
         val target = ranges.orEmpty().indexOfFirst { ep.episode in it.second.startEpisode..it.second.endEpisode }
@@ -567,68 +740,49 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
         }
     }
     fun epMenu(ep: TvEpisodeModel) {
-        val real = eps.firstOrNull { tvEpisodeKey(it) == ep.key } ?: return
-        TvOverlays.menu("${ep.code} · ${ep.title}", ep.synopsis(real), listOf(
-            TvChoice("Play") { vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, real)) },
-            TvChoice("Start from the beginning") { StartOver.request(real.id); vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, real)) },
-            TvChoice(if (ep.watched) "Mark as unwatched" else "Mark as watched") { vm.handleAction(EpisodeClickEvent(ACTION_MARK_AS_WATCHED, real)) },
-            TvChoice("Mark all up to here as watched") { vm.handleAction(EpisodeClickEvent(ACTION_MARK_WATCHED_UP_TO_THIS_EPISODE, real)) },
-            TvChoice("Reload sources") { vm.handleAction(EpisodeClickEvent(ACTION_RELOAD_EPISODE, real)) },
-        ))
+        // the model's episodes are the list shown, in the same order as the loaded episodes
+        val real = eps.getOrNull(model?.episodes?.indexOf(ep) ?: -1) ?: return
+        val choices = buildList {
+            add(TvChoice("Play") { vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, real)) })
+            add(TvChoice("Start from the beginning") { StartOver.request(real.id); vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, real)) })
+            // an episode ahead of the viewer can be shown and hidden again here, as on the desktop title page
+            if (ep.spoiler) add(TvChoice(if (ep.revealed) "Hide spoiler" else "Show spoiler", if (ep.revealed) "Cover the still again" else "Reveal the still of this episode") {
+                revealed = if (ep.revealed) revealed - real.id else revealed + real.id
+            })
+            add(TvChoice(if (ep.watched) "Mark as unwatched" else "Mark as watched") { vm.handleAction(EpisodeClickEvent(ACTION_MARK_AS_WATCHED, real)) })
+            add(TvChoice("Mark all up to here as watched") { vm.handleAction(EpisodeClickEvent(ACTION_MARK_WATCHED_UP_TO_THIS_EPISODE, real)) })
+            add(TvChoice("Reload sources") { vm.handleAction(EpisodeClickEvent(ACTION_RELOAD_EPISODE, real)) })
+        }
+        TvOverlays.menu("${ep.code} · ${if (ep.covered) "Spoiler hidden" else ep.title}", if (ep.covered) null else ep.synopsis(real), choices)
     }
     Box(Modifier.fillMaxSize()) {
         when {
             d != null && model != null -> {
-                val layout = remember(model) { detailRows(model) }
-                val rows = layout.all
-                // Jump and menu of the title page: handled in the same layer as the cursor
-                TvLayer(TvInput.PAGE, enabled = active, longOk = { true }) { press ->
-                    val row = rows.firstOrNull { it.line.key == cursor.row }
-                    when (press.key) {
-                        TvKey.Up, TvKey.Down, TvKey.Left, TvKey.Right -> {
-                            val k = press.key.move!!
-                            val moved = cursor.move(k)
-                            if (moved) true
-                            else if (k == TvMove.Up && cursor.rowIndex == 0) { TvNav.focus(tvNavSelected()); true }
-                            else if (row is DetailRow.Ranges && k == TvMove.Down && episodeRowKey != null) {
-                                cursor.focus(episodeRowKey, cursor.itemOf(episodeRowKey)); true
-                            } else false
-                        }
-                        TvKey.Ok -> {
-                            when (row) {
-                                is DetailRow.Actions -> row.actions.firstOrNull { it.id == cursor.item }?.let(::onAction)
-                                is DetailRow.Seasons -> cursor.item?.let { id -> row.seasons.getOrNull(id.removePrefix("s").toIntOrNull() ?: -1)?.let { (_, n) -> vm.changeSeason(n); cursor.forget("episodes") } }
-                                is DetailRow.Ranges -> cursor.item?.let { id -> chooseRange(id, id.removePrefix("r").toIntOrNull()) }
-                                is DetailRow.Episodes -> row.episodes.firstOrNull { it.key == cursor.item }?.let { ep -> vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, eps.first { tvEpisodeKey(it) == ep.key })) }
-                                is DetailRow.Cast -> {}
-                                is DetailRow.Similar -> cursor.item?.let { id -> row.line.items.indexOf(id).let { row.cards.getOrNull(it)?.let { openCard(it) } } }
-                                null -> {}
-                            }
-                            true
-                        }
-                        TvKey.Menu -> {
-                            when (row) {
-                                is DetailRow.Episodes -> row.episodes.firstOrNull { it.key == cursor.item }?.let(::epMenu)
-                                is DetailRow.Similar -> cursor.item?.let { id -> row.line.items.indexOf(id).let { row.cards.getOrNull(it)?.let { card ->
-                                    TvOverlays.menu(card.name, null, listOf(
-                                        TvChoice("Play", "Start or resume right away") { playCard(card) },
-                                        TvChoice("Open title page") { openCard(card) },
-                                    ))
-                                } } }
-                                else -> {}
-                            }
-                            true
-                        }
-                        else -> false
-                    }
-                }
+                // jump, menu and OK of the title page: the same layer the off-screen tests compose with the content
+                TvDetailsKeyLayer(
+                    layout = layout, cursor = cursor, active = active, episodeRowKey = episodeRowKey,
+                    onAction = ::onAction,
+                    onDub = { i -> dubs.orEmpty().getOrNull(i)?.let { chooseDub(i) } },
+                    onSeason = { i -> seasons.orEmpty().getOrNull(i)?.let { (_, n) -> vm.changeSeason(n); episodeRowKey?.let { cursor.forget(it) } } },
+                    onRange = { id, idx -> chooseRange(id, idx) },
+                    onEpisode = { i -> eps.getOrNull(i)?.let { real -> vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, real)) } },
+                    onEpisodeMenu = { i -> layout?.episodeRow?.episodes?.getOrNull(i)?.let(::epMenu) },
+                    onSimilar = { openCard(it) },
+                    onSimilarMenu = { card ->
+                        TvOverlays.menu(card.name, null, listOf(
+                            TvChoice("Play", "Start or resume right away") { playCard(card) },
+                            TvChoice("Open title page") { openCard(card) },
+                        ))
+                    },
+                )
                 TvDetailsContent(
                     model, cursor, active,
                     onAction = ::onAction,
+                    onDub = { _, i -> chooseDub(i) },
                     onSeason = { _, n -> vm.changeSeason(n); episodeRowKey?.let { cursor.forget(it) } },
                     onRange = { id, idx -> chooseRange(id, idx) },
                     onJump = { playEp?.let { jumpToEpisode(it) } },
-                    onEpisode = { ep -> eps.firstOrNull { tvEpisodeKey(it) == ep.key }?.let { vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, it)) } },
+                    onEpisode = { ep -> eps.getOrNull(model.episodes.indexOf(ep))?.let { vm.handleAction(EpisodeClickEvent(ACTION_CLICK_DEFAULT, it)) } },
                     onEpisodeMenu = ::epMenu,
                     onSimilar = { openCard(it) },
                     onSimilarMenu = { card -> TvOverlays.menu(card.name, null, listOf(TvChoice("Play") { playCard(card) }, TvChoice("Open title page") { openCard(card) })) },
