@@ -28,6 +28,7 @@ import com.lagradost.cloudstream3.ui.player.PRELOAD_NEXT_EPISODE_PERCENTAGE
 import com.lagradost.cloudstream3.ui.player.PlayerEvent
 import com.lagradost.cloudstream3.ui.player.PlayerGeneratorViewModel
 import com.lagradost.cloudstream3.ui.player.PositionEvent
+import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.cloudstream3.ui.player.ResizedEvent
 import com.lagradost.cloudstream3.ui.player.StatusEvent
 import com.lagradost.cloudstream3.ui.player.SubtitleData
@@ -66,6 +67,7 @@ import com.lagradost.cloudstream3.ui.player.ExtractorUri
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
 import com.lagradost.desktop.DesktopBootstrap
+import com.lagradost.desktop.iptv.IptvLiveChannels
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.ui.MpvSurfaceView
 import com.lagradost.desktop.ui.Toasts
@@ -351,6 +353,11 @@ class PlayerSession(
     private var preferredSubLang: String? = getAutoSelectLanguageTagIETF()
     internal var playerActive = false
     private var isNextEpisode = false
+    /**
+     * The live channels of the IPTV playlist the playing channel belongs to (null: not a live channel of an IPTV login). The TV remote's channel
+     * up/down and the player's list change channel through this, inside the same live source only.
+     */
+    private var liveChannels by mutableStateOf<IptvLiveChannels.Listing?>(null)
     private var qualityProfile = 1
     private var maxEpisodeSet: Int? = null
     private var requestedStamps = false
@@ -369,8 +376,9 @@ class PlayerSession(
 
     private val currentMeta: Any? get() = vm.state.generatorState?.meta
     private val nextMeta: Any? get() = vm.state.generatorState?.nextMeta
-    val hasNext: Boolean get() = vm.hasNextEpisode() == true
-    val hasPrev: Boolean get() = vm.hasPrevEpisode() == true
+    // a live IPTV channel has the channels of its playlist before and after it instead of episodes
+    val hasNext: Boolean get() = liveChannels?.hasNext ?: (vm.hasNextEpisode() == true)
+    val hasPrev: Boolean get() = liveChannels?.hasPrev ?: (vm.hasPrevEpisode() == true)
 
     init {
         active = this
@@ -518,6 +526,15 @@ class PlayerSession(
         }
         watchStalls()
         vm.loadLinks()
+        // a live channel of an IPTV login: the channels of its playlist are loaded on the side, for the remote's channel up/down
+        if (IptvLiveChannels.isLiveChannel(titleResponse)) {
+            scope.launch {
+                val found = withContext(Dispatchers.IO) { runCatching { IptvLiveChannels.of(titleResponse) }.getOrNull() } ?: return@launch
+                if (released) return@launch
+                liveChannels = found
+                episodeVersion++
+            }
+        }
     }
 
     // ---- a source that stops delivering data: retry once, then move on (instead of buffering for ever)
@@ -2555,6 +2572,12 @@ class PlayerSession(
     class EpisodeItem(val episode: ResultEpisode, val index: Int, val current: Boolean, val fraction: Float)
 
     fun episodes(): List<EpisodeItem> {
+        // a live IPTV channel lists the channels around it (a window of them, so a playlist of 20,000 channels makes no list of 20,000)
+        liveChannels?.let { live ->
+            val first = (live.current - LIVE_LIST_BEFORE).coerceIn(0, (live.items.size - LIVE_LIST_SIZE).coerceAtLeast(0))
+            val last = (first + LIVE_LIST_SIZE).coerceAtMost(live.items.size)
+            return (first until last).map { i -> EpisodeItem(live.items[i].episode, i, i == live.current, 0f) }
+        }
         episodeVersion
         val all = vm.state.generatorState?.allMeta?.filterIsInstance<ResultEpisode>().orEmpty()
         val currentId = vm.state.generatorState?.id
@@ -2566,6 +2589,10 @@ class PlayerSession(
     }
 
     fun playEpisode(item: EpisodeItem) {
+        if (liveChannels != null) {
+            if (item.index != liveChannels?.current) switchLiveChannel(item.index)
+            return
+        }
         if (item.current) return
         // an episode picked from the list carries on where it was left (its bar in the list shows that)
         releaseForReload()
@@ -2574,6 +2601,11 @@ class PlayerSession(
     }
 
     fun nextEpisode() {
+        val live = liveChannels
+        if (live != null) {
+            if (live.hasNext) switchLiveChannel(live.current + 1)
+            return
+        }
         if (!hasNext) return
         releaseForReload()
         isNextEpisode = true
@@ -2582,10 +2614,44 @@ class PlayerSession(
     }
 
     fun prevEpisode() {
+        val live = liveChannels
+        if (live != null) {
+            if (live.hasPrev) switchLiveChannel(live.current - 1)
+            return
+        }
         if (!hasPrev) return
         releaseForReload()
         vm.loadLinksPrev()
         episodeVersion++
+    }
+
+    /**
+     * Changes to another channel of the same live IPTV playlist. The links of the new channel come from that playlist's live source (the only
+     * source used), through the same generator path as the first channel: the new channel starts at its live picture and nothing of the channel
+     * before is saved or carried over.
+     */
+    private fun switchLiveChannel(index: Int) {
+        val live = liveChannels ?: return
+        val target = live.items.getOrNull(index) ?: return
+        if (released || index == live.current) return
+        releaseForReload()
+        isNextEpisode = false
+        resumeMs = 0L
+        liveChannels = live.at(index)
+        episodeVersion++
+        scope.launch {
+            val listing = liveChannels ?: return@launch
+            val page = withContext(Dispatchers.IO) { runCatching { IptvLiveChannels.page(listing, index) }.getOrNull() }
+            if (released || liveChannels?.current != index) return@launch
+            if (page == null) {
+                loadingText = null
+                failure = "This channel could not be opened from its playlist."
+                return@launch
+            }
+            vm.attachGenerator(RepoLinkGenerator(listOf(target.episode), page = page), 0)
+            vm.loadLinks()
+            episodeVersion++
+        }
     }
 
     // ------------------------------------------------------------------ transport
@@ -3440,6 +3506,10 @@ class PlayerSession(
 
         /** The live bar's window moves on by this much at a time when the channel does not say how long its segments are */
         const val LIVE_STEP_MS = 4_000L
+
+        /** How many live channels of an IPTV playlist the player's list shows around the channel playing (so a playlist of 20,000 makes no long list) */
+        const val LIVE_LIST_SIZE = 40
+        const val LIVE_LIST_BEFORE = 20
 
         /** Playback this far before the start of the window is out of it */
         const val LIVE_GONE_MS = 8_000L

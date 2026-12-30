@@ -126,6 +126,14 @@ private fun ResultEpisode.isWatched(): Boolean {
 
 private fun ResultEpisode.progressFraction(): Float = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
 
+/**
+ * What the Play button of a title page plays: the episode left half watched, a film's (or live channel's) single playable item when the page has
+ * no episode list, else the first episode with saved progress or the first one. A film or live channel only has its item in the movie slot of
+ * the result model (episodes is empty there), so it is part of the choice too.
+ */
+internal fun tvPlayTarget(resumeTarget: ResultEpisode?, movieEpisode: ResultEpisode?, eps: List<ResultEpisode>): ResultEpisode? =
+    resumeTarget ?: movieEpisode ?: eps.firstOrNull { it.getRealPosition() > 0 } ?: eps.firstOrNull()
+
 private fun UiText?.str(): String? = this?.let { runCatching { it.asStringNull(DesktopBootstrap.activity) }.getOrNull() }?.takeIf { it.isNotBlank() }
 
 /** The facts of a title: year, type, score, certificate, length */
@@ -458,6 +466,7 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     val popup by vm.selectPopup.observeAsState()
     LaunchedEffect(popup) { popup?.let { showSelectPopup(it) } }
     val episodesRes by vm.episodes.observeAsState()
+    val movieRes by vm.movie.observeAsState()
     val ranges by vm.rangeSelections.observeAsState()
     val selectedRangeIdx by vm.selectedRangeIndex.observeAsState()
     val seasons by vm.seasonSelections.observeAsState()
@@ -482,13 +491,15 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     val success = page as? Resource.Success
     val d = success?.value
     val eps = (episodesRes as? Resource.Success)?.value.orEmpty()
+    // a film or a live channel has no episode list: its one playable item is the result model's movie slot
+    val movieEp = (movieRes as? Resource.Success)?.value?.second
     val resumeTarget = resume?.result
-    val playEp = resumeTarget ?: eps.firstOrNull { it.getRealPosition() > 0 } ?: eps.firstOrNull()
+    val playEp = tvPlayTarget(resumeTarget, movieEp, eps)
     val playModel = playEp?.let { ep ->
         TvEpisodeModel(tvEpisodeKey(ep), "E${ep.episode}", ep.name ?: ep.headerName, ep.poster, ep.progressFraction(), ep.isWatched(), false)
     }
     val nextKey: String? = if (playEp != null && (eps.size > 1 || TvEpisodes.chips(eps.size) != null)) tvEpisodeKey(playEp) else null
-    val model: TvDetailsModel? = remember(d, eps, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, route.name) {
+    val model: TvDetailsModel? = remember(d, eps, movieEp, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, route.name) {
         d?.let { data ->
             val epModels = eps.map { ep ->
                 TvEpisodeModel(tvEpisodeKey(ep), "E${ep.episode}", ep.name ?: ep.headerName, ep.poster, ep.progressFraction(), ep.isWatched(), resumeTarget?.let { tvEpisodeKey(it) == tvEpisodeKey(ep) && it.position > 0 } == true)

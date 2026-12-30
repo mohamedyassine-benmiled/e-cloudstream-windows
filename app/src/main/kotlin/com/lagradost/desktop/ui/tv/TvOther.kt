@@ -220,6 +220,17 @@ internal fun TvHistory() {
     )
 }
 
+/**
+ * Joins a "See all" page with what is already shown: only cards not there yet, and whether another page can follow (the provider said so and
+ * gave something new).
+ */
+internal fun tvSectionMerge(items: List<SearchResponse>, got: Pair<List<SearchResponse>, Boolean>?): Pair<List<SearchResponse>, Boolean> {
+    if (got == null) return items to false
+    val fresh = got.first.filter { n -> items.none { it.url == n.url && it.apiName == n.apiName } }
+    val next = if (fresh.isNotEmpty()) items + fresh else items
+    return next to (got.second && fresh.isNotEmpty())
+}
+
 /** A whole row of the desktop Home ("See all"): pages of cards are loaded as the focus comes near the end */
 @Composable
 internal fun TvSection(route: Route.Section) {
@@ -233,11 +244,9 @@ internal fun TvSection(route: Route.Section) {
         if (more != null && hasMore && !loading) {
             loading = true
             val got = runCatching { more() }.getOrNull()
-            if (got != null) {
-                val fresh = got.first.filter { n -> items.none { it.url == n.url && it.apiName == n.apiName } }
-                if (fresh.isNotEmpty()) items = items + fresh
-                if (!got.second || fresh.isEmpty()) hasMore = false
-            } else hasMore = false
+            val (next, another) = tvSectionMerge(items, got)
+            if (next !== items) items = next
+            hasMore = another
             loading = false
             true
         } else false
@@ -275,20 +284,26 @@ private class TvChannel(val card: SearchResponse, val group: String)
 internal fun TvLiveTv() {
     val cursor = rememberEntryState("tv.cursor") { TvCursor() }
     LaunchedEffect(Unit) { runCatching { IptvPlaylists.load() } }
-    val playlists = IptvPlaylists.playlists.filter { it.enabled }
+    // only a login that offers live TV: a films/series-only login has no live source and nothing to tune here
+    val playlists = IptvPlaylists.playlists.filter { it.enabled && it.live != false }
     var loading by remember { mutableStateOf(true) }
     var channels by remember { mutableStateOf<List<TvChannel>>(emptyList()) }
     var group by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(playlists.map { it.id }) {
         loading = true
-        val out = ArrayList<TvChannel>()
-        for (p in playlists) {
-            val list = runCatching { Channels.of(p) }.getOrDefault(emptyList())
-            for (c in list) {
+        // the channels of every live login (Xtream and M3U), made off the UI thread: a big login has thousands of them
+        val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val out = ArrayList<TvChannel>()
+            for (p in playlists) {
+                val list = runCatching { Channels.of(p) }.getOrDefault(emptyList())
+                // the live source of the playlist: its own name, so a channel always opens in the live lane of its own login
                 val api = com.lagradost.desktop.iptv.IptvApi(p.id, p.name)
-                val card = runCatching { with(api) { newLiveSearchResponse(c.name, c.url, TvType.Live, false) { posterUrl = c.logo } } }.getOrNull() ?: continue
-                out += TvChannel(card, c.group)
+                for (c in list) {
+                    val card = runCatching { with(api) { newLiveSearchResponse(c.name, c.url, TvType.Live, false) { posterUrl = c.logo } } }.getOrNull() ?: continue
+                    out += TvChannel(card, c.group)
+                }
             }
+            out
         }
         channels = out
         loading = false
