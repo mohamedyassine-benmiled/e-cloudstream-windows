@@ -168,7 +168,7 @@ internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackTe
         Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.55f to Color(0x66101010), 1f to Color.Transparent)))
         Column(Modifier.align(Alignment.BottomStart).padding(start = TvGutter, end = TvGutter, bottom = 8.dp).fillMaxWidth(0.72f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             val title = info?.title ?: card?.name ?: fallbackTitle
-            TvText(title, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f)
+            TvText(title, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f, modifier = Modifier.testTag("tv-home-hero-title"))
             val facts = buildList {
                 val year = info?.date?.take(4)?.takeIf { it.length == 4 } ?: Regex("""\((19|20)\d\d\)""").find(card?.name.orEmpty())?.value?.trim('(', ')')
                 year?.let { add(it) }

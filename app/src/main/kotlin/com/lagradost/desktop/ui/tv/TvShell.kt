@@ -131,7 +131,13 @@ fun TvShell() {
     // the IPTV playlists decide whether Live TV has a place in the navigation
     LaunchedEffect(Unit) { tvCatching { IptvPlaylists.load() } }
     val liveTv = runCatching { IptvPlaylists.playlists.any { it.enabled } }.getOrDefault(false)
-    TvNav.sync(if (liveTv) listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile") else listOf("home", "search", "library", "downloads", "settings", "source", "profile"))
+    // after composition, never during it: TvNav.sync writes the cursor's snapshot state, and writing a state read in the same composition
+    // (TvCursor.sync reads its lines while it replaces them) makes Compose recompose the shell again and again
+    val navItems = remember(liveTv) {
+        if (liveTv) listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile")
+        else listOf("home", "search", "library", "downloads", "settings", "source", "profile")
+    }
+    androidx.compose.runtime.SideEffect { TvNav.sync(navItems) }
     LaunchedEffect(route) {
         if (route is Route.Player || route is Route.Setup) TvNav.leave()
     }
