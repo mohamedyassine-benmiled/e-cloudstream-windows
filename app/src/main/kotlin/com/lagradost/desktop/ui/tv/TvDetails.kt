@@ -412,7 +412,7 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     LaunchedEffect(entry.id, reloadTick) {
         if (vm.page.value is Resource.Success) {
             vm.reloadEpisodes()
-            runCatching { sync.updateUserData() }
+            tvCatching { sync.updateUserData() }
             return@LaunchedEffect
         }
         val prefs = PreferenceManager.getDefaultSharedPreferences(ctx)
@@ -429,13 +429,13 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
             if (resolved == null || !vm.resumeRemote(remote, resolved)) {
                 com.lagradost.desktop.ui.Toasts.show("The saved episode could not be resumed.", true)
             }
-            runCatching { sync.addFromUrl(url) }
+            tvCatching { sync.addFromUrl(url) }
             return@LaunchedEffect
         }
         val start = if (route.startAction != 0 && !entry.autoStartDone) AutoResume(season = null, episode = null, id = route.startValue, startAction = route.startAction) else null
         entry.autoStartDone = true
         vm.load(ctx, route.url, route.apiName, fillers, dub, start)
-        runCatching { sync.addFromUrl(route.url) }
+        tvCatching { sync.addFromUrl(route.url) }
     }
     DisposableEffect(entry.id) {
         val listener = { _: Int? -> runCatching { sync.updateUserData() }; vm.reloadEpisodes() }

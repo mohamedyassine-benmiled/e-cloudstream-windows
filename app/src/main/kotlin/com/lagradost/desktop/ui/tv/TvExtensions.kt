@@ -162,7 +162,7 @@ internal fun TvExtensions() {
             loadStats = { ext.loadStats() },
         )
     }
-    LaunchedEffect(Unit) { runCatching { ext.loadRepositories(); ext.loadStats() } }
+    LaunchedEffect(Unit) { tvCatching { ext.loadRepositories(); ext.loadStats() } }
     LaunchedEffect(repoList) { if (tabs.none { it.id == selected }) selected = TV_EXT_INSTALLED }
     // what the chosen tab lists: installed ones from the machine, a repository's (or all repositories') from their addresses
     LaunchedEffect(selected, repoList.size) {
@@ -249,10 +249,10 @@ internal fun TvExtensions() {
             "addrepo" -> TvOverlays.keyboard("Add repository", "", hint = "https://example.com/repo.json", doneLabel = "Add", onDone = { url ->
                 val address = url.trim()
                 if (address.isNotEmpty()) ioTask {
-                    val parsed = runCatching { RepositoryManager.parseRepository(address) }.getOrNull()
-                    if (parsed != null) runCatching { RepositoryManager.addRepository(RepositoryData(parsed.name, address)) }
+                    val parsed = tvCatching { RepositoryManager.parseRepository(address) }.getOrNull()
+                    if (parsed != null) tvCatching { RepositoryManager.addRepository(RepositoryData(parsed.name, address)) }
                     withContextMain {
-                        runCatching { ext.loadRepositories() }
+                        tvCatching { ext.loadRepositories() }
                         tick++
                     }
                 }
@@ -284,8 +284,8 @@ internal fun TvExtensions() {
                             repoList.firstOrNull { it.url == tab.id }?.let { repo -> add(TvChoice("Remove repository", "Its extensions stay installed") {
                                 com.lagradost.desktop.ui.fluent.Overlays.message("Remove ${repo.name.ifBlank { repo.url }}?", "Its extensions are no longer updated from it.", primary = "Remove", onPrimary = {
                                     ioTask {
-                                        runCatching { RepositoryManager.removeRepository(ctx, repo) }
-                                        withContextMain { runCatching { ext.loadRepositories(); ext.loadStats() }; tick++ }
+                                        tvCatching { RepositoryManager.removeRepository(ctx, repo) }
+                                        withContextMain { tvCatching { ext.loadRepositories(); ext.loadStats() }; tick++ }
                                     }
                                 })
                             }) }

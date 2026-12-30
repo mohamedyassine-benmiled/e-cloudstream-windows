@@ -1,6 +1,8 @@
 package com.lagradost.desktop.ui.tv
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -73,6 +75,7 @@ import com.lagradost.desktop.ui.screens.home.openCard
 import com.lagradost.desktop.ui.screens.home.playCard
 import com.lagradost.desktop.ui.screens.home.resumeSubtitle
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import java.io.File
 
 /** A heading of a page: its title and a line about it */
@@ -168,24 +171,35 @@ private fun TvCardGridPage(
     onOpen: (SearchResponse) -> Unit,
     onMenu: ((SearchResponse) -> Unit)? = null,
     loadMore: (suspend () -> Boolean)? = null,
+    /** a line of its own above the cards (the watch type chips of Library): its keys, what OK on one does and how it is drawn */
+    topLine: TvLine? = null,
+    onTop: ((String) -> Unit)? = null,
+    top: (@Composable () -> Unit)? = null,
 ) {
     val columns = tvColumns()
     val ids = remember(cards) { cards.indices.map { "${cards[it].url}|${cards[it].apiName}|${cards[it].name}" } }
-    val lines = remember(ids) { gridLines("cards", ids, columns) }
+    val lines = remember(ids, topLine, columns) { listOfNotNull(topLine) + gridLines("cards", ids, columns) }
     SideEffect { cursor.sync(lines) }
     val focusIndex by remember(cursor, ids) { derivedStateOf { if (cursor.row?.startsWith("cards:") == true) ids.indexOf(cursor.item ?: "") else -1 } }
+    // the next page is asked for in the page's own scope: moving the cursor cancels the effect, not the load that was already on its way
+    val pageScope = androidx.compose.runtime.rememberCoroutineScope()
     LaunchedEffect(focusIndex, cards.size) {
-        if (loadMore != null && focusIndex >= cards.size - columns * 2) loadMore()
+        if (loadMore != null && focusIndex >= cards.size - columns * 2) pageScope.launch { loadMore() }
     }
+    val onTopRow = topLine != null && cursor.row == topLine.key
     TvCursorKeys(cursor, active, longOk = onMenu != null, onOk = {
-        cursor.item?.let { id -> ids.indexOf(id).takeIf { it >= 0 }?.let { cards.getOrNull(it)?.let(onOpen) } }
-    }, onMenu = onMenu?.let { menu -> { cursor.item?.let { id -> ids.indexOf(id).takeIf { it >= 0 }?.let { cards.getOrNull(it)?.let(menu) } } } })
+        if (onTopRow) cursor.item?.let { onTop?.invoke(it) }
+        else cursor.item?.let { id -> ids.indexOf(id).takeIf { it >= 0 }?.let { cards.getOrNull(it)?.let(onOpen) } }
+    }, onMenu = onMenu?.let { menu -> {
+        if (!onTopRow) cursor.item?.let { id -> ids.indexOf(id).takeIf { it >= 0 }?.let { cards.getOrNull(it)?.let(menu) } }
+    } })
     Column(Modifier.fillMaxSize()) {
         TvPageHeading(title, subtitle)
+        top?.invoke()
         if (cards.isEmpty()) {
-            TvNotice(emptyTitle, emptyText)
+            if (top == null) TvNotice(emptyTitle, emptyText) else TvNotice(emptyTitle, emptyText, Modifier.padding(top = 12.dp))
         } else {
-            TvGrid(cursor, "cards", ids, columns, active) { index, _, focused ->
+            TvGrid(cursor, "cards", ids, columns, active, contentPadding = PaddingValues(start = TvGutter, end = TvGutter, top = if (top != null) 2.dp else 0.dp, bottom = 20.dp)) { index, _, focused ->
                 cards.getOrNull(index)?.let { card -> TvPosterGridCard(card, focused, if (title == "Continue watching") resumeSubtitle(card) else null) }
             }
         }
@@ -227,18 +241,21 @@ internal fun TvSection(route: Route.Section) {
     var items by rememberEntryState("section:items") { mutableStateOf(route.items) }
     var hasMore by rememberEntryState("section:hasMore") { mutableStateOf(route.more != null) }
     var loading by remember { mutableStateOf(false) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val loadMore: suspend () -> Boolean = {
         val more = route.more
         if (more != null && hasMore && !loading) {
             loading = true
-            val got = runCatching { more() }.getOrNull()
-            if (got != null) {
-                val fresh = got.first.filter { n -> items.none { it.url == n.url && it.apiName == n.apiName } }
-                if (fresh.isNotEmpty()) items = items + fresh
-                if (!got.second || fresh.isEmpty()) hasMore = false
-            } else hasMore = false
-            loading = false
+            try {
+                // a cancelled load is not a failure: only a real error stops asking for more
+                val got = try { more() } catch (e: kotlinx.coroutines.CancellationException) { loading = false; throw e } catch (_: Throwable) { null }
+                if (got != null) {
+                    val fresh = got.first.filter { n -> items.none { it.url == n.url && it.apiName == n.apiName } }
+                    if (fresh.isNotEmpty()) items = items + fresh
+                    if (!got.second || fresh.isEmpty()) hasMore = false
+                } else hasMore = false
+            } finally {
+                loading = false
+            }
             true
         } else false
     }
@@ -249,18 +266,59 @@ internal fun TvSection(route: Route.Section) {
     )
 }
 
-/** TV mode's Library: the titles saved on the account */
+/** TV mode's Library: the titles saved on the account, with a chip per watch type that has any (OK switches the type on or off) */
 @Composable
 internal fun TvLibrary() {
     val vm = appVm<HomeViewModel>()
     val cursor = rememberEntryState("tv.cursor") { TvCursor() }
-    LaunchedEffect(Unit) { vm.reloadStored() }
+    LaunchedEffect(Unit) { tvLoadSaved(vm) }
     val bookmarks by vm.bookmarks.observeAsState()
+    val statusTypes by vm.availableWatchStatusTypes.observeAsState()
     val cards = bookmarks?.second.orEmpty()
+    val active = LocalTvPageActive.current
+    val selected = statusTypes?.first.orEmpty()
+    val allTypes = statusTypes?.second.orEmpty()
+    val chips = remember(allTypes, selected) {
+        tvWatchTypeChips(allTypes, selected) { type -> runCatching { DesktopBootstrap.activity.getString(type.stringRes) }.getOrNull()?.takeIf { it.isNotBlank() } ?: type.name }
+    }
+    val chipIds = remember(chips) { chips.map { it.id } }
+    val chipLine = remember(chipIds) { if (chips.isEmpty()) null else TvLine("types", chipIds) }
     TvCardGridPage(
-        title = "Library", subtitle = if (cards.isEmpty()) null else "${cards.size} titles", cards = cards, cursor = cursor, active = LocalTvPageActive.current,
+        title = "Library", subtitle = buildString {
+            if (cards.isEmpty()) return@buildString
+            append("${cards.size} ${if (cards.size == 1) "title" else "titles"}")
+            if (chips.size > 1) append(" · ${chips.count { it.selected }} of ${chips.size} types")
+        }.takeIf { it.isNotBlank() },
+        cards = cards, cursor = cursor, active = active,
         emptyTitle = "Your library is empty", emptyText = "Open a title and choose Library to keep it here.",
         onOpen = { openCard(it) }, onMenu = { cardMenu(null, it) },
+        topLine = chipLine,
+        onTop = { id ->
+            val chip = chips.firstOrNull { it.id == id }
+            if (chip != null) vm.loadStoredData(tvToggleWatchType(selected, chip.type))
+        },
+        top = chipLine?.let {
+            {
+                TvChipRow(cursor, "types", chipIds, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 7.dp) { index, _, focused ->
+                    val chip = chips.getOrNull(index) ?: return@TvChipRow
+                    Box(
+                        Modifier.height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.07f).clip(RoundedCornerShape(15.dp))
+                            .background(if (focused) Fluent.colors.accent else if (chip.selected) Color(0xFF3A3A3A) else Color(0xFF1F1F1F))
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                                cursor.focus("types", chip.id); vm.loadStoredData(tvToggleWatchType(selected, chip.type))
+                            }
+                            .padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TvText(
+                            if (chip.selected) "✓ ${chip.label}" else chip.label, size = 12.5f, maxLines = 1, softWrap = false,
+                            weight = if (focused || chip.selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (focused || chip.selected) Color.White else Color(0xCCFFFFFF),
+                        )
+                    }
+                }
+            }
+        },
     )
 }
 
@@ -274,7 +332,7 @@ private class TvChannel(val card: SearchResponse, val group: String)
 @Composable
 internal fun TvLiveTv() {
     val cursor = rememberEntryState("tv.cursor") { TvCursor() }
-    LaunchedEffect(Unit) { runCatching { IptvPlaylists.load() } }
+    LaunchedEffect(Unit) { tvCatching { IptvPlaylists.load() } }
     val playlists = IptvPlaylists.playlists.filter { it.enabled }
     var loading by remember { mutableStateOf(true) }
     var channels by remember { mutableStateOf<List<TvChannel>>(emptyList()) }
@@ -283,10 +341,10 @@ internal fun TvLiveTv() {
         loading = true
         val out = ArrayList<TvChannel>()
         for (p in playlists) {
-            val list = runCatching { Channels.of(p) }.getOrDefault(emptyList())
+            val list = tvCatching { Channels.of(p) }.getOrDefault(emptyList())
             for (c in list) {
                 val api = com.lagradost.desktop.iptv.IptvApi(p.id, p.name)
-                val card = runCatching { with(api) { newLiveSearchResponse(c.name, c.url, TvType.Live, false) { posterUrl = c.logo } } }.getOrNull() ?: continue
+                val card = tvCatching { with(api) { newLiveSearchResponse(c.name, c.url, TvType.Live, false) { posterUrl = c.logo } } }.getOrNull() ?: continue
                 out += TvChannel(card, c.group)
             }
         }

@@ -120,6 +120,18 @@ internal fun Modifier.tvFocus(focused: Boolean, shape: Shape = TvCardShape, scal
 /** Lines of a vertical list: one item on each */
 internal fun verticalLines(prefix: String, ids: List<String>): List<TvLine> = ids.mapIndexed { i, id -> TvLine("$prefix:$i", listOf(id)) }
 
+/**
+ * runCatching for the suspending work of TV pages: a CancellationException is let through. A load cancelled because the cursor moved on or
+ * the page was left is not a failed load: swallowing it would stop further loading ("no more items") or write a half answer over the next one.
+ */
+internal inline fun <T> tvCatching(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: kotlinx.coroutines.CancellationException) {
+    throw e
+} catch (t: Throwable) {
+    Result.failure(t)
+}
+
 /** Lines of a grid: the items of one row share a group, so moving up and down keeps the column */
 internal fun gridLines(prefix: String, ids: List<String>, columns: Int): List<TvLine> =
     ids.chunked(columns.coerceAtLeast(1)).mapIndexed { i, row -> TvLine("$prefix:$i", row, group = prefix) }

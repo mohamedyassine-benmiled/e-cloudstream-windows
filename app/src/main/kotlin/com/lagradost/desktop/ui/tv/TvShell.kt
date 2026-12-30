@@ -129,7 +129,7 @@ fun TvShell() {
     val overlayOpen = TvOverlays.current != null
     val navFocused = TvNav.focused
     // the IPTV playlists decide whether Live TV has a place in the navigation
-    LaunchedEffect(Unit) { runCatching { IptvPlaylists.load() } }
+    LaunchedEffect(Unit) { tvCatching { IptvPlaylists.load() } }
     val liveTv = runCatching { IptvPlaylists.playlists.any { it.enabled } }.getOrDefault(false)
     TvNav.sync(if (liveTv) listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile") else listOf("home", "search", "library", "downloads", "settings", "source", "profile"))
     LaunchedEffect(route) {

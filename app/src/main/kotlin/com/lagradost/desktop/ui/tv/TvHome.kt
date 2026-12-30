@@ -282,7 +282,7 @@ internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
             val cached = HomeLayout.cachedMixed(apiName)
             value = cached
             if (cached.isEmpty()) {
-                val got = runCatching { HomeLayout.loadMixed(apiName) }.getOrDefault(emptyList())
+                val got = tvCatching { HomeLayout.loadMixed(apiName) }.getOrDefault(emptyList())
                 ensureActive()
                 value = got
             }
@@ -377,7 +377,8 @@ internal fun TvHome() {
     val cursor = rememberEntryState("tv.cursor") { TvCursor() }
     LaunchedEffect(Unit) {
         vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = false)
-        vm.reloadStored()
+        // saved titles (the My list row): all watch types when nothing was chosen yet, so the row is there on a fresh install too
+        tvLoadSaved(vm)
     }
     androidx.compose.runtime.DisposableEffect(Route.Home) {
         val unregister = Navigator.registerRetryHandler(Route.Home) {
