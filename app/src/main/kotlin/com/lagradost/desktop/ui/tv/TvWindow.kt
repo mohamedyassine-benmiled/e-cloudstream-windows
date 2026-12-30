@@ -1,6 +1,7 @@
 package com.lagradost.desktop.ui.tv
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,6 +18,8 @@ import com.lagradost.desktop.platform.WinChrome
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.tv.TvMode
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
 import java.awt.Point
 import java.awt.Toolkit
 import java.awt.image.BufferedImage
@@ -93,4 +96,33 @@ internal fun Modifier.tvPointer(): Modifier {
             }
         }
         .then(if (visible) Modifier else Modifier.pointerHoverIcon(hiddenPointer, overrideDescendants = true))
+}
+
+/**
+ * TV mode's link to the text fields of extension screens and dialogs (an extension's login form, drawn as Android views by the runtime):
+ * OK opens the on-screen keyboard (one dot per character for a password field), the arrows leave the field, and the shared InputMode
+ * learns about the focus so Back leaves the field first. Nothing is set while TV mode is off.
+ */
+@Composable
+internal fun TvTextInputBridge() {
+    val active = TvMode.active
+    DisposableEffect(active) {
+        if (!active) return@DisposableEffect onDispose {}
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+        com.lagradost.desktop.runtime.ui.TvTextInput.set(
+            handler = { _, current, password, apply, restore ->
+                TvOverlays.keyboard(
+                    title = if (password) "Password" else "Type here", initial = current, password = password,
+                    onDone = { text -> apply(text); scope.launch { androidx.compose.runtime.withFrameNanos { }; restore() } },
+                    onCancel = { scope.launch { androidx.compose.runtime.withFrameNanos { }; restore() } },
+                )
+                true
+            },
+            focus = { token, focused -> com.lagradost.desktop.ui.fluent.InputMode.setTextInputFocused(token, focused) },
+        )
+        onDispose {
+            com.lagradost.desktop.runtime.ui.TvTextInput.clear()
+            scope.cancel()
+        }
+    }
 }

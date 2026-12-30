@@ -246,57 +246,45 @@ private fun DetailRowView(
             }
         }
 
-        is DetailRow.Seasons -> Row(
-            Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TvText("Season", size = 12f, color = c.textSecondary, maxLines = 1, softWrap = false, modifier = Modifier.padding(end = 4.dp))
-            for ((i, season) in row.seasons.withIndex()) {
-                val id = "s$i"
-                val focused by remember(cursor, rowKey, id) { derivedStateOf { active && cursor.isAt(rowKey, id) } }
-                val selected = i == row.selected
-                Box(
-                    Modifier.height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.07f).clip(RoundedCornerShape(15.dp))
-                        .background(if (focused) c.accent else if (selected) Color(0xFF3A3A3A) else Color(0xFF202020))
-                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onSeason(id, season.second) }
-                        .padding(horizontal = 14.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TvText(season.first, size = 12.5f, maxLines = 1, softWrap = false, weight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || selected) Color.White else Color(0xCCFFFFFF))
-                }
+        // the chips of seasons and episode ranges scroll sideways when the title has many, and the focused chip is kept fully in view
+        is DetailRow.Seasons -> TvChipRow(cursor, rowKey, row.line.items, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 7.dp) { i, id, focused ->
+            val season = row.seasons.getOrNull(i) ?: return@TvChipRow
+            val selected = i == row.selected
+            Box(
+                Modifier.height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.07f).clip(RoundedCornerShape(15.dp))
+                    .background(if (focused) c.accent else if (selected) Color(0xFF3A3A3A) else Color(0xFF202020))
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onSeason(id, season.second) }
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                TvText(season.first, size = 12.5f, maxLines = 1, softWrap = false, weight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || selected) Color.White else Color(0xCCFFFFFF))
             }
         }
 
-        is DetailRow.Ranges -> Row(
-            Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // the heading right below names the row: the chips get the whole width (ten ranges and the jump button fit at 960 units)
-            for ((i, range) in row.ranges.withIndex()) {
-                val id = "r$i"
-                val focused by remember(cursor, rowKey, id) { derivedStateOf { active && cursor.isAt(rowKey, id) } }
+        is DetailRow.Ranges -> TvChipRow(cursor, rowKey, row.line.items, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 7.dp) { _, id, focused ->
+            if (id == "jump") {
+                val label = row.jump ?: return@TvChipRow
+                Box(
+                    Modifier.height(28.dp).tvFocus(focused, RoundedCornerShape(14.dp), 1.07f).clip(RoundedCornerShape(14.dp))
+                        .background(if (focused) c.accent else Color(0xFF16384A))
+                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onJump() }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TvText(label, size = 12f, maxLines = 1, softWrap = false, weight = if (focused) FontWeight.Bold else FontWeight.SemiBold, color = Color.White)
+                }
+            } else {
+                val i = id.removePrefix("r").toIntOrNull() ?: return@TvChipRow
+                val range = row.ranges.getOrNull(i) ?: return@TvChipRow
                 val selected = i == row.selected
                 Box(
                     Modifier.height(28.dp).tvFocus(focused, RoundedCornerShape(14.dp), 1.07f).clip(RoundedCornerShape(14.dp))
                         .background(if (focused) c.accent else if (selected) Color(0xFF3A3A3A) else Color(0xFF202020))
                         .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onRange(id, i) }
-                        .padding(horizontal = 9.dp),
+                        .padding(horizontal = 11.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    TvText(range, size = 11.5f, maxLines = 1, softWrap = false, weight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || selected) Color.White else Color(0xB3FFFFFF))
-                }
-            }
-            row.jump?.let { label ->
-                val id = "jump"
-                val focused by remember(cursor, rowKey, id) { derivedStateOf { active && cursor.isAt(rowKey, id) } }
-                Box(
-                    Modifier.height(28.dp).padding(start = 2.dp).tvFocus(focused, RoundedCornerShape(14.dp), 1.07f).clip(RoundedCornerShape(14.dp))
-                        .background(if (focused) c.accent else Color(0xFF16384A))
-                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onJump() }
-                        .padding(horizontal = 10.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TvText(label, size = 11.5f, maxLines = 1, softWrap = false, weight = if (focused) FontWeight.Bold else FontWeight.SemiBold, color = Color.White)
+                    TvText(range, size = 12f, maxLines = 1, softWrap = false, weight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || selected) Color.White else Color(0xB3FFFFFF))
                 }
             }
         }

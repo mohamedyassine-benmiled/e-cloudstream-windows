@@ -30,6 +30,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
@@ -71,6 +73,17 @@ internal fun tvDialogOpen(): Boolean = hasPlayerModalDialog()
 fun tvKey(e: KeyEvent): Boolean? {
     if (!TvMode.active) return null
     if (Navigator.current.route is Route.Setup) return null
+    // TV mode is driven by keys: while one of the app's own controls has the focus (in a dialog, or the hosted playlist panel) its focus ring
+    // shows whatever the pointer did before
+    if (e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown) {
+        when (e.key) {
+            androidx.compose.ui.input.key.Key.DirectionUp, androidx.compose.ui.input.key.Key.DirectionDown,
+            androidx.compose.ui.input.key.Key.DirectionLeft, androidx.compose.ui.input.key.Key.DirectionRight,
+            androidx.compose.ui.input.key.Key.Enter, androidx.compose.ui.input.key.Key.NumPadEnter,
+            -> com.lagradost.desktop.ui.fluent.InputMode.keyboard = true
+            else -> {}
+        }
+    }
     // our own menus, questions and keyboard lie over everything, dialogs included (the keyboard opened from a dialog's text box)
     if (TvOverlays.isOpen) return TvInput.handle(e)
     // a dialog of the app has the keys: Compose's focus moves inside it, Esc closes it
@@ -123,7 +136,9 @@ fun TvShell() {
                 }
             }
         }
-        // the app's dialogs (profile picker, extension questions) and its toasts
+        // the app's dialogs: extension settings and login forms (Android dialogs drawn by the runtime), engine questions, Fluent dialogs, toasts
+        com.lagradost.desktop.ui.FluentRequestDialogs()
+        com.lagradost.desktop.ui.LegacyOverlays()
         DialogLayer()
         ToastLayer()
         // our own menus, questions and the on-screen keyboard lie over everything, a dialog's text box included

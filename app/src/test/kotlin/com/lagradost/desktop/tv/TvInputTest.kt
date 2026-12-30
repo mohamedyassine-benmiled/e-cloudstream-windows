@@ -120,6 +120,35 @@ class TvInputTest {
     }
 
     @Test
+    fun anOkWhoseReleaseWasLostIsPressedAgainWhenTimeHasPassed() {
+        var count = 0
+        TvInput.add(TvInput.Layer(TvInput.PAGE) { if (it.key == TvKey.Ok) count++; true })
+        time += 1_000
+        TvInput.handle(TvKey.Ok, null, false, down = true)   // the press; its release never arrives
+        assertEquals(1, count)
+        time += 12
+        TvInput.handle(TvKey.Ok, null, false, down = true)   // a repeat while it is held: not a second press
+        assertEquals(1, count)
+        time += 400
+        // much later: a new press (the release of the first was lost, a hold repeats every 30 to 50 ms)
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        assertEquals(2, count)
+    }
+
+    @Test
+    fun theReleaseOfOkGoesBackToThePageWhileAModalLayerKeepsIt() {
+        val page = TvInput.add(TvInput.Layer(TvInput.PAGE) { true })
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
+        assertFalse(TvInput.handle(TvKey.Ok, null, false, down = false), "the page does not keep the release of OK: a focused button of the app is pressed on it")
+        page()
+        TvInput.add(TvInput.Layer(TvInput.KEYBOARD, modal = true) { true })
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false), "a keyboard or a menu keeps the whole press")
+    }
+
+    @Test
     fun typedTextGoesToTheLayerThatTakesIt() {
         val typed = StringBuilder()
         TvInput.add(TvInput.Layer(TvInput.PAGE, onText = { typed.append(it); true }, onBackspace = { typed.isNotEmpty().also { if (it) typed.setLength(typed.length - 1) } }) { false })

@@ -144,6 +144,7 @@ fun ApplicationScope.NativeWindow() {
         remember { com.lagradost.desktop.platform.AppIcon.install(window) }
         remember { FluentSettings.load(); com.lagradost.desktop.ui.fluent.Appearance.load() }
         com.lagradost.desktop.ui.tv.TvWindow()
+        com.lagradost.desktop.ui.tv.TvTextInputBridge()
         FluentTheme {
             val c = Fluent.colors
             // Paint the AWT/Swing container tree and Win32 erase brush synchronously during composition before the first frame

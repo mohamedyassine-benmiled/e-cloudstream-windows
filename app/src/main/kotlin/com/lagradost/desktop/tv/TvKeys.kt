@@ -127,6 +127,9 @@ class TvPressReader(private val now: () -> Long = System::currentTimeMillis) {
         if (!longOk) {
             // at once, and one time only however long it is held
             if (!down) { okHandled = true; return null }
+            // the release of the last press was never seen (the window lost the focus, a control went away) and time has passed since:
+            // this is a new press, not a repeat of the old hold
+            if (!okHandled && !repeating) okHandled = true
             val held = !okHandled || repeating
             okHandled = false
             return if (held) null else TvPress(TvKey.Ok)

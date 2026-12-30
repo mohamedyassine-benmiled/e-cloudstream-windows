@@ -65,7 +65,13 @@ object TvInput {
             if (layer.modal) break
         }
         if (key == null) return false
-        val press = reader.read(key, down, order.first().longOk()) ?: return true
+        val press = reader.read(key, down, order.first().longOk())
+        if (press == null) {
+            // a key going up, or a repeat of a held OK that is taken once: on the way down the layer had its say, a modal layer keeps the
+            // whole press (keyboard, menu, player), while a page that does not take keys must let the release of OK reach the focused control
+            // of the app (a button or switch is pressed when Enter is let go)
+            return if (down) true else order.first().modal
+        }
         for (layer in order) {
             if (layer.onKey(press)) return true
             if (layer.modal) return true

@@ -46,6 +46,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -55,6 +57,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.desktop.tv.TvCursor
 import com.lagradost.desktop.tv.TvInput
+import com.lagradost.desktop.tv.TvKeyboardKeys
+import com.lagradost.desktop.tv.TvKeyboardModel
 import com.lagradost.desktop.tv.TvKey
 import com.lagradost.desktop.tv.TvLayer
 import com.lagradost.desktop.tv.TvLine
@@ -121,8 +125,9 @@ internal fun gridLines(prefix: String, ids: List<String>, columns: Int): List<Tv
     ids.chunked(columns.coerceAtLeast(1)).mapIndexed { i, row -> TvLine("$prefix:$i", row, group = prefix) }
 
 /**
- * A horizontal row of cards, scrolled by the virtual cursor: the focused card is scrolled fully into view, smoothly, and a held key that
- * moves on retargets the scroll instead of starting over.
+ * A horizontal row of cards, scrolled by the virtual cursor. The focused card is scrolled fully into view (inside the page margins, with room
+ * for its focus ring); on the first layout (initial or restored focus) and when the row's content changes it is put there at once, later moves
+ * scroll smoothly and a held key retargets the running scroll from where the list is now.
  */
 @Composable
 internal fun TvRow(
@@ -133,35 +138,99 @@ internal fun TvRow(
     itemWidth: Dp,
     modifier: Modifier = Modifier,
     spacing: Dp = 14.dp,
-    state: LazyListState = remember(row) { LazyListState() },
+    state: LazyListState? = null,
     content: @Composable (index: Int, id: String, focused: Boolean) -> Unit,
 ) {
+    val initialIndex = remember(row) {
+        if (cursor.row == row) ids.indexOf(cursor.itemOf(row) ?: "").coerceAtLeast(0) else 0
+    }
+    val listState = state ?: remember(row) { LazyListState(initialIndex, 0) }
+    val density = LocalDensity.current
+    val startPad = with(density) { TvGutter.roundToPx() }
+    val ring = with(density) { 8.dp.roundToPx() }
     val focusIndex by remember(cursor, row, active, ids) {
         derivedStateOf { if (active && cursor.row == row) ids.indexOf(cursor.itemOf(row) ?: "") else -1 }
     }
+    var placed by remember(row) { mutableStateOf(false) }
+    var lastIds by remember(row) { mutableStateOf(ids) }
     LaunchedEffect(focusIndex, ids, active) {
+        val changed = ids != lastIds
+        lastIds = ids
         if (focusIndex < 0 || focusIndex >= ids.size) return@LaunchedEffect
-        keepHorizontal(state, focusIndex)
+        keepHorizontal(listState, focusIndex, startPad, ring, instant = !placed || changed)
+        placed = true
     }
     LazyRow(
-        state = state, modifier = modifier.fillMaxWidth(),
+        state = listState, modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = TvGutter),
         horizontalArrangement = Arrangement.spacedBy(spacing),
     ) {
-        itemsIndexed(ids, key = { _, id -> id }) { _, id ->
+        itemsIndexed(ids, key = { _, id -> id }) { index, id ->
             val focused by remember(cursor, row, id, active) { derivedStateOf { active && cursor.isAt(row, id) } }
-            Box(Modifier.width(itemWidth)) { content(ids.indexOf(id), id, focused) }
+            Box(Modifier.width(itemWidth)) { content(index, id, focused) }
         }
     }
 }
 
-/** The focused card of a lazy row is brought fully inside the margins of the page */
-private suspend fun keepHorizontal(state: LazyListState, index: Int) {
+/**
+ * A row of chips of different widths (seasons, episode ranges) that scrolls sideways when they do not fit: the focused chip is kept fully in
+ * view inside the margins, at once on the first layout and when the chips change, smoothly when the focus moves.
+ */
+@Composable
+internal fun TvChipRow(
+    cursor: TvCursor,
+    row: String,
+    ids: List<String>,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    spacing: Dp = 8.dp,
+    startInset: Dp = TvGutter,
+    content: @Composable (index: Int, id: String, focused: Boolean) -> Unit,
+) {
+    val initialIndex = remember(row) {
+        if (cursor.row == row) ids.indexOf(cursor.itemOf(row) ?: "").coerceAtLeast(0) else 0
+    }
+    val listState = remember(row) { LazyListState(initialIndex, 0) }
+    val density = LocalDensity.current
+    val startPad = with(density) { startInset.roundToPx() }
+    val ring = with(density) { 6.dp.roundToPx() }
+    val focusIndex by remember(cursor, row, active, ids) {
+        derivedStateOf { if (active && cursor.row == row) ids.indexOf(cursor.itemOf(row) ?: "") else -1 }
+    }
+    var placed by remember(row) { mutableStateOf(false) }
+    var lastIds by remember(row) { mutableStateOf(ids) }
+    LaunchedEffect(focusIndex, ids, active) {
+        val changed = ids != lastIds
+        lastIds = ids
+        if (focusIndex < 0 || focusIndex >= ids.size) return@LaunchedEffect
+        keepHorizontal(listState, focusIndex, startPad, ring, instant = !placed || changed)
+        placed = true
+    }
+    LazyRow(
+        state = listState, modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(start = startInset, end = TvGutter),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+    ) {
+        itemsIndexed(ids, key = { _, id -> id }) { _, id ->
+            val focused by remember(cursor, row, id, active) { derivedStateOf { active && cursor.isAt(row, id) } }
+            content(ids.indexOf(id), id, focused)
+        }
+    }
+}
+
+/**
+ * Brings item [index] of a horizontal list fully inside the margins of the page, with [ring] room on both sides for its focus ring.
+ * In the coordinates of LazyListItemInfo.offset the visible box inside the margins is [startPad + viewportStartOffset,
+ * viewportEndOffset + viewportStartOffset] (with 48 dp content padding on both sides of a 500 dp row: [0, 404]).
+ */
+internal suspend fun keepHorizontal(state: LazyListState, index: Int, startPad: Int, ring: Int, instant: Boolean) {
     val layout = state.layoutInfo
     val info = layout.visibleItemsInfo.firstOrNull { it.index == index }
-    val gap = 4
-    val hidden = info == null || info.offset < layout.viewportStartOffset + gap || info.offset + info.size > layout.viewportEndOffset - gap
-    if (hidden) state.animateScrollToItem(index)
+    val lower = startPad + layout.viewportStartOffset + ring
+    val upper = layout.viewportEndOffset + layout.viewportStartOffset - ring
+    val hidden = info == null || info.offset < lower || info.offset + info.size > upper
+    if (!hidden) return
+    if (instant) state.scrollToItem(index) else state.animateScrollToItem(index)
 }
 
 /** The row of the focused item in a line of [prefix]:row keys, null when the focus is elsewhere */
@@ -458,52 +527,6 @@ private fun TvConfirmOverlay(o: TvOverlay.Confirm) {
 // On-screen keyboard
 // ---------------------------------------------------------------------------------------------
 
-object TvKeyboardLayout {
-    const val SHIFT = "shift"
-    const val SPACE = "space"
-    const val BACKSPACE = "backspace"
-    const val CLEAR = "clear"
-    const val CANCEL = "cancel"
-    const val DONE = "done"
-
-    val letters = listOf(
-        listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
-        listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
-        listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "@"),
-        listOf("z", "x", "c", "v", "b", "n", "m", ".", "-", "_"),
-    )
-    val symbols = listOf(
-        listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
-        listOf("-", "_", ":", "/", "@", "#", "&", "?", "=", "+"),
-        listOf("!", "$", "%", "*", "(", ")", "[", "]", "{", "}"),
-        listOf(".", ",", "'", "\"", ";", "~", "^", "|", "<", ">"),
-    )
-    val actions = listOf(SHIFT, SPACE, BACKSPACE, CLEAR, CANCEL, DONE)
-
-    /** All keys of the keyboard for the shift and symbol state as cursor lines: the four key rows are one grid, the actions a row of their own */
-    fun lines(shift: Boolean, symbolsOn: Boolean): List<TvLine> {
-        val rows = if (symbolsOn) symbols else letters.map { row -> if (shift) row.map { it.uppercase() } else row }
-        return rows.mapIndexed { i, keys -> TvLine("k$i", keys, group = "keys") } + TvLine("actions", actions)
-    }
-
-    /** The characters a key types: null for the keys that do something else */
-    fun char(key: String, shift: Boolean, symbolsOn: Boolean): String? = when (key) {
-        SHIFT, SPACE, BACKSPACE, CLEAR, CANCEL, DONE -> null
-        in letters.flatten() -> if (shift && !symbolsOn) key.uppercase() else key
-        else -> key
-    }
-
-    fun label(key: String, shift: Boolean, symbolsOn: Boolean, doneLabel: String = "Done"): String = when (key) {
-        SPACE -> "Space"
-        BACKSPACE -> "Delete"
-        CLEAR -> "Clear"
-        CANCEL -> "Cancel"
-        DONE -> doneLabel
-        SHIFT -> if (symbolsOn) "ABC" else if (shift) "abc" else "Symbols"
-        else -> if (shift && !symbolsOn) key.uppercase() else key
-    }
-}
-
 @Composable
 private fun TvKeyboardOverlay(o: TvOverlay.Keyboard) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
@@ -516,7 +539,8 @@ private fun TvKeyboardOverlay(o: TvOverlay.Keyboard) {
 
 /**
  * The on-screen keyboard of TV mode: the text being typed and a grid of keys the remote moves on, while a real keyboard types into it too.
- * It shows with [TvOverlays.keyboard] over the page, or inside a page as part of it.
+ * A password field shows one dot per character ([password]); the symbols page (the "#+=" key) has the punctuation of a server URL. It shows
+ * with [TvOverlays.keyboard] over the page, or inside a page as part of it.
  */
 @Composable
 internal fun TvKeyboardPanel(
@@ -531,59 +555,63 @@ internal fun TvKeyboardPanel(
     onCancel: () -> Unit,
 ) {
     val c = Fluent.colors
-    var text by remember { mutableStateOf(initial) }
-    var shift by remember { mutableStateOf(false) }
-    var symbols by remember { mutableStateOf(false) }
+    val model = remember { TvKeyboardModel(initial) }
+    var revision by remember { mutableStateOf(0) }
     val cursor = remember { TvCursor() }
-    val lines = remember(shift, symbols) { TvKeyboardLayout.lines(shift, symbols) }
-    fun setText(next: String) {
-        text = next
-        onChange?.invoke(next)
+    val lines = remember(revision) { model.lines() }
+    fun changed() { revision++; onChange?.invoke(model.text) }
+    fun finish(done: Boolean) {
+        val text = model.text
+        // a keyboard that was opened as an overlay closes itself first, then the caller gets its text (or its cancel)
+        if (TvOverlays.current is TvOverlay.Keyboard) TvOverlays.current = null
+        if (done) onDone(text) else onCancel()
     }
     fun type(key: String) {
         when (key) {
-            TvKeyboardLayout.SHIFT -> if (symbols) { symbols = false; shift = false } else shift = !shift
-            TvKeyboardLayout.SPACE -> setText(text + " ")
-            TvKeyboardLayout.BACKSPACE -> if (text.isNotEmpty()) setText(text.dropLast(1))
-            TvKeyboardLayout.CLEAR -> setText("")
-            TvKeyboardLayout.CANCEL -> onCancel()
-            TvKeyboardLayout.DONE -> onDone(text)
-            else -> TvKeyboardLayout.char(key, shift, symbols)?.let { setText(text + it) }
+            TvKeyboardKeys.CANCEL -> finish(false)
+            TvKeyboardKeys.DONE -> finish(true)
+            TvKeyboardKeys.BACKSPACE, TvKeyboardKeys.CLEAR, TvKeyboardKeys.SPACE -> { model.press(key); changed() }
+            TvKeyboardKeys.SHIFT, TvKeyboardKeys.SYMBOLS -> { model.press(key); revision++ }
+            else -> if (model.press(key) != null) changed()
         }
     }
-    // the cursor follows the layout when shift or symbols changed; it starts on the first letter row
+    // the cursor follows the layout when shift or symbols changed; it starts on the first letter row (k1: q w e r t y ...)
+    var placed by remember { mutableStateOf(false) }
     SideEffect {
         cursor.sync(lines)
-        if (cursor.row == null) cursor.focus("k1", lines[1].items.first())
+        if (!placed) {
+            placed = true
+            cursor.focus("k1", lines[1].items.first())
+        }
     }
     TvLayer(
         TvInput.KEYBOARD, modal = true,
-        onText = { typed -> setText(text + typed); true },
-        onBackspace = { if (text.isNotEmpty()) setText(text.dropLast(1)); true },
+        onText = { typed -> model.type(typed); changed(); true },
+        onBackspace = { model.backspace(); changed(); true },
     ) { press ->
         when (press.key) {
             TvKey.Up, TvKey.Down, TvKey.Left, TvKey.Right -> { cursor.move(press.key.move!!); true }
             TvKey.Ok -> { cursor.item?.let(::type); true }
-            TvKey.Back -> { onCancel(); true }
+            TvKey.Back -> { finish(false); true }
             else -> true
         }
     }
     Column(
-        modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)).background(Color(0xF21B1B1B)).padding(horizontal = TvGutter, vertical = 12.dp),
+        modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)).background(Color(0xF21B1B1B)).padding(horizontal = TvGutter, vertical = 12.dp).testTag("tv-keyboard"),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TvText(title, size = 18f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
-            TvText("Type here or on a keyboard", size = 11f, color = c.textTertiary, maxLines = 1, softWrap = false)
+            TvText(if (password) "Hidden while you type" else "Type here or on a keyboard", size = 11f, color = c.textTertiary, maxLines = 1, softWrap = false)
         }
-        val shown = if (password) "•".repeat(text.length) else text
+        val shown = model.display(password)
         Box(
             Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF262626)).border(2.dp, c.accent, RoundedCornerShape(8.dp)).padding(horizontal = 14.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
             if (shown.isEmpty() && hint != null) TvText(hint, size = 16f, color = c.textTertiary, maxLines = 1)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TvText(shown, size = 18f, weight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, modifier = Modifier.weight(1f, fill = false))
+                TvText(shown, size = 18f, weight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, modifier = Modifier.weight(1f, fill = false).testTag("tv-keyboard-text"))
                 Box(Modifier.width(2.dp).height(22.dp).background(c.accent))
             }
         }
@@ -592,25 +620,26 @@ internal fun TvKeyboardPanel(
                 for (id in line.items) {
                     val focused by remember(cursor, line.key, id) { derivedStateOf { cursor.isAt(line.key, id) } }
                     val isAction = line.key == "actions"
-                    val label = TvKeyboardLayout.label(id, shift, symbols, doneLabel)
-                    val lit = id == TvKeyboardLayout.SHIFT && (shift || symbols)
+                    val label = model.label(id, doneLabel)
+                    val lit = (id == TvKeyboardKeys.SHIFT && model.shift) || (id == TvKeyboardKeys.SYMBOLS && model.symbols)
                     val weight = when {
                         !isAction -> 1f
-                        id == TvKeyboardLayout.SPACE -> 2.4f
-                        id == TvKeyboardLayout.SHIFT || id == TvKeyboardLayout.BACKSPACE -> 1.3f
+                        id == TvKeyboardKeys.SPACE -> 2.2f
+                        id == TvKeyboardKeys.SHIFT || id == TvKeyboardKeys.SYMBOLS || id == TvKeyboardKeys.BACKSPACE -> 1.25f
                         else -> 1f
                     }
                     Box(
                         Modifier.weight(weight).height(38.dp)
                             .tvFocus(focused, RoundedCornerShape(7.dp), 1.08f)
                             .clip(RoundedCornerShape(7.dp))
-                            .background(if (focused) c.accent else if (id == TvKeyboardLayout.DONE && isAction) c.accent.copy(alpha = 0.5f) else if (lit) Color(0xFF3D3D3D) else if (isAction) Color(0xFF333333) else Color(0xFF2A2A2A))
-                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(line.key, id); type(id) },
+                            .background(if (focused) c.accent else if (id == TvKeyboardKeys.DONE && isAction) c.accent.copy(alpha = 0.5f) else if (lit) Color(0xFF3D3D3D) else if (isAction) Color(0xFF333333) else Color(0xFF2A2A2A))
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(line.key, id); type(id) }
+                            .testTag("tv-key-$id"),
                         contentAlignment = Alignment.Center,
                     ) {
                         TvText(
                             label, size = if (isAction) 12f else 16f,
-                            weight = if (focused || id == TvKeyboardLayout.DONE) FontWeight.Bold else FontWeight.Medium,
+                            weight = if (focused || id == TvKeyboardKeys.DONE) FontWeight.Bold else FontWeight.Medium,
                             color = if (focused) Color.White else Color(0xE6FFFFFF), maxLines = 1, softWrap = false, overflow = TextOverflow.Clip,
                         )
                     }

@@ -2,6 +2,8 @@
 
 package com.lagradost.desktop.ui.fluent
 
+import kotlinx.coroutines.launch
+
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.drawBehind
@@ -621,6 +623,12 @@ fun TextBox(
     val c = Fluent.colors
     var focused by remember { mutableStateOf(false) }
     val focusToken = remember { Any() }
+    // TV mode: the field's own focus target, to come back to after the on-screen keyboard (opened with OK) is done or cancelled
+    val tvFieldFocus = remember { FocusRequester() }
+    val tvScope = androidx.compose.runtime.rememberCoroutineScope()
+    fun tvRestoreFocus() {
+        tvScope.launch { androidx.compose.runtime.withFrameNanos { }; runCatching { tvFieldFocus.requestFocus() } }
+    }
     androidx.compose.runtime.DisposableEffect(focusToken) {
         onDispose { InputMode.setTextInputFocused(focusToken, false) }
     }
@@ -652,7 +660,8 @@ fun TextBox(
             com.lagradost.desktop.ui.tv.TvOverlays.keyboard(
                 title = placeholder.ifBlank { "Type here" }, initial = value, hint = placeholder.ifBlank { null },
                 password = visualTransformation != androidx.compose.ui.text.input.VisualTransformation.None,
-                onDone = { onValueChange(it) },
+                onDone = { text -> onValueChange(text); tvRestoreFocus() },
+                onCancel = { tvRestoreFocus() },
             )
             return true
         }
@@ -692,6 +701,7 @@ fun TextBox(
                     modifier = Modifier
                         .fillMaxWidth()
                         .let { if (focusRequester != null) it.focusRequester(focusRequester) else it }
+                        .focusRequester(tvFieldFocus)
                         .onFocusChanged {
                             focused = it.isFocused
                             InputMode.setTextInputFocused(focusToken, it.isFocused)
