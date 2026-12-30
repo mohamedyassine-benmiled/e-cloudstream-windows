@@ -23,6 +23,7 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         val IID_SOURCE_CHANGED = Com.iid("3c067f9f-5388-4772-8b48-79f7ef1ab37c")
         val IID_NAVIGATION_COMPLETED = Com.iid("d33a35bf-1c49-4f98-93ab-006e0533fe1c")
         val IID_SCRIPT_DIALOG = Com.iid("ef381bf9-afa8-4e37-91c4-8ac48524bdfb")
+        val IID_PERMISSION_REQUESTED = Com.iid("15e1c6a3-c72a-4df3-91d7-d097fbec6bfd")
         val IID_PROCESS_FAILED = Com.iid("79e0aea4-990b-42d9-aa1d-0fcc2e5bc7f1")
         val IID_NEW_WINDOW = Com.iid("d4c185fe-c81c-4989-97af-2d3fa7ab5651")
         val IID_TITLE_CHANGED = Com.iid("f5f2b923-953e-4042-9f95-f3a118e1afd4")
@@ -35,11 +36,15 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         val IID_CORE4 = Com.iid("20d02d59-6df2-42dc-bd06-f98a694b1302")
         val IID_CORE14 = Com.iid("6daa4f10-4a90-4753-8898-77c5df534165")
         val IID_SETTINGS2 = Com.iid("ee9a0f68-f46c-4e32-ac23-ef8cac224d2a")
+        val IID_CONTROLLER2 = Com.iid("c979903e-d4ca-4228-92eb-47ee3fa96eab")
 
         const val CONTEXT_ALL = 0
         const val CONTEXT_DOCUMENT = 1
         const val CONTEXT_IMAGE = 3
         const val ERROR_OPERATION_CANCELED = 14
+
+        internal fun formatResponseHeaders(headers: List<Pair<String, String>>): String =
+            headers.joinToString("\r\n") { "${it.first}: ${it.second}" }
     }
 
     protected val debug = System.getProperty("cloudstream.webdebug") == "true"
@@ -53,7 +58,8 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
     protected var core2: Pointer? = null
     @Volatile var state = State.NONE
         protected set
-    private val pending = ArrayList<(Pointer) -> Unit>()
+    private class PendingAction(val action: (Pointer) -> Unit, val onFailed: ((String) -> Unit)?)
+    private val pending = ArrayList<PendingAction>()
     @Volatile var lastActivity = System.currentTimeMillis()
 
     val isReady: Boolean get() = state == State.READY
@@ -71,16 +77,19 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
     /** One line for /webstate */
     open fun describe(now: Long): String = "${javaClass.simpleName} $state idle=${(now - lastActivity) / 1000}s by $origin"
 
-    /** Runs [action] with the page's ICoreWebView2 on the WebView2 thread (the page is made first when needed) */
-    fun withCore(action: (Pointer) -> Unit) {
+    /** Runs [action] with the page's ICoreWebView2 on the WebView2 thread (the page is made first when needed). Calls [onFailed] if initialization fails or the page closes/crashes before running. */
+    fun withCore(onFailed: ((String) -> Unit)? = null, action: (Pointer) -> Unit) {
         lastActivity = System.currentTimeMillis()
         rt.post {
             when (state) {
-                State.READY -> core?.let(action)
-                State.CLOSED -> {}
-                State.CREATING -> pending.add(action)
+                State.READY -> {
+                    val c = core
+                    if (c != null) action(c) else onFailed?.let { cb -> runCatching { cb("WebView2 core unavailable") }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+                }
+                State.CLOSED -> onFailed?.let { cb -> runCatching { cb("WebView2 page closed") }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+                State.CREATING -> pending.add(PendingAction(action, onFailed))
                 State.NONE -> {
-                    pending.add(action)
+                    pending.add(PendingAction(action, onFailed))
                     create()
                 }
             }
@@ -107,8 +116,12 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
                     failed("page not created: HRESULT 0x${Integer.toHexString(hr)}")
                     return@completed
                 }
-                if (state == State.CLOSED) {
+                if (state == State.CLOSED || host !== window) {
                     Com.call(c, 24)
+                    if (state != State.CLOSED) {
+                        state = State.NONE
+                        rt.release(this)
+                    }
                     return@completed
                 }
                 controller = Com.addRef(c)
@@ -116,10 +129,12 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
                 core = cw
                 core2 = cw?.let { Com.query(it, IID_CORE2) }
                 Com.putBool(c, 4, true)
+                pageBackground?.let { applyPageBackground(c, it) }
                 onHostResized()
                 rt.onCoreCreated(core2)
                 if (cw != null) {
                     try {
+                        registerProcessFailed(cw, env)
                         setup(cw)
                     } catch (t: Throwable) {
                         Log.e(TAG, "page setup failed: ${Log.getStackTraceString(t)}")
@@ -128,7 +143,11 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
                 state = State.READY
                 val actions = pending.toList()
                 pending.clear()
-                if (cw != null) actions.forEach { a -> runCatching { a(cw) }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+                if (cw != null) {
+                    actions.forEach { a -> runCatching { a.action(cw) }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+                } else {
+                    actions.forEach { a -> a.onFailed?.let { cb -> runCatching { cb("WebView2 core unavailable") }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } } }
+                }
                 onReady()
             }
             val hr = Com.call(env, 3, window.pointer, handler.pointer)
@@ -137,18 +156,62 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         }
     }
 
-    private fun failed(why: String) {
-        Log.e(TAG, why)
+    private fun drainPendingFailed(why: String) {
+        val failedActions = pending.toList()
         pending.clear()
+        failedActions.forEach { item ->
+            item.onFailed?.let { cb -> runCatching { cb(why) }.onFailure { Log.e(TAG, Log.getStackTraceString(it)) } }
+        }
+    }
+
+    internal fun failed(why: String) {
+        Log.e(TAG, why)
         releasePointers(close = false)
         if (state != State.CLOSED) state = State.NONE
+        drainPendingFailed(why)
     }
 
     /** Event handlers and settings of a new page */
     protected abstract fun setup(core: Pointer)
 
+    /** Called on the WebView2 thread when WebView2 reports a ProcessFailed event */
+    protected open fun onProcessFailed(kind: Int) {}
+
+    internal fun registerProcessFailed(core: Pointer, expectedEnv: Pointer) {
+        on(core, 25, IID_PROCESS_FAILED) { _, a ->
+            val kind = a?.let { Com.getInt(it, 3) } ?: -1
+            if (kind == 0) rt.post { rt.onBrowserProcessExited(expectedEnv) }
+            onProcessFailed(kind)
+        }
+    }
+
     /** After [setup] and the queued work */
     protected open fun onReady() {}
+
+    /**
+     * The colour the page shows where it draws nothing yet (WebView2's own default is white): an opaque ARGB colour, or null for that default.
+     * A page shown in the app gets the colour of the window around it, so a page that is still loading is not a white box.
+     */
+    @Volatile var pageBackground: Int? = null
+        private set
+
+    fun setPageBackground(argb: Int) {
+        if ((argb ushr 24) != 0xFF) return
+        pageBackground = argb
+        rt.post { controller?.let { applyPageBackground(it, argb) } }
+    }
+
+    /** ICoreWebView2Controller2.put_DefaultBackgroundColor (WebView2 thread); COREWEBVIEW2_COLOR {A, R, G, B} is passed by value as one 32-bit word */
+    private fun applyPageBackground(c: Pointer, argb: Int) {
+        val c2 = Com.query(c, IID_CONTROLLER2) ?: return
+        val a = (argb ushr 24) and 0xFF
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        val hr = Com.call(c2, 27, a or (r shl 8) or (g shl 16) or (b shl 24))
+        if (hr < 0) Log.w(TAG, "page background not set: HRESULT 0x${Integer.toHexString(hr)}")
+        Com.release(c2)
+    }
 
     /** WM_SIZE of the page's window: the page fills it */
     open fun onHostResized() {
@@ -179,9 +242,9 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         rt.post {
             if (state == State.CLOSED) return@post
             state = State.CLOSED
-            pending.clear()
             releasePointers(close = true)
             rt.unregister(this)
+            drainPendingFailed("WebView2 page closed")
         }
     }
 
@@ -195,16 +258,26 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
     /** The browser process is gone (WebView2 thread) */
     open fun dropAfterCrash() {
         if (state == State.CLOSED) return
-        pending.clear()
-        rt.onCoreRemoved(core2)
-        controller = null
-        core2 = null
-        core = null
-        host?.let { rt.destroyHost(it) }
-        host = null
-        rt.release(this)
+        releasePointers(close = false)
         state = State.NONE
+        drainPendingFailed("WebView2 process crashed")
     }
+
+    internal fun attachPointersForTest(
+        controller: Pointer?,
+        core: Pointer?,
+        core2: Pointer?,
+        state: State = State.READY,
+        acquireUser: Boolean = true,
+    ) {
+        this.controller = controller
+        this.core = core
+        this.core2 = core2
+        this.state = state
+        if (acquireUser) rt.acquire(this)
+    }
+
+    internal fun hasLivePointersForTest(): Boolean = controller != null || core != null || core2 != null
 
     /** WebView2 thread, once a minute */
     open fun parkIfForgotten(now: Long) {}
@@ -217,19 +290,29 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         handler.releaseOwn()
     }
 
-    protected fun navigate(c: Pointer, url: String, headers: Map<String, String>, postData: ByteArray?) {
+    protected fun navigate(
+        c: Pointer,
+        url: String,
+        headers: Map<String, String>,
+        postData: ByteArray?,
+        method: String = if (postData != null) "POST" else "GET",
+    ) {
         val env2 = rt.environment2
         val c2 = core2
-        if ((headers.isEmpty() && postData == null) || env2 == null || c2 == null) {
+        val effectiveMethod = method.trim().uppercase(java.util.Locale.ROOT).ifEmpty { if (postData != null) "POST" else "GET" }
+        if ((headers.isEmpty() && postData == null && effectiveMethod == "GET") || env2 == null || c2 == null) {
             val hr = Com.call(c, 5, WString(url))
             if (hr < 0 || debug) Log.i(TAG, "Navigate $url: 0x${Integer.toHexString(hr)}")
             return
         }
-        val stream = postData?.let { Com.memStream(it) }
+        val bodyBytes = postData ?: if (effectiveMethod == "POST") ByteArray(0) else null
+        val stream = bodyBytes?.let { Com.memStream(it) }
         val all = LinkedHashMap(headers)
-        if (postData != null && all.keys.none { it.equals("Content-Type", true) }) all["Content-Type"] = "application/x-www-form-urlencoded"
+        if ((postData != null || effectiveMethod == "POST") && all.keys.none { it.equals("Content-Type", true) }) {
+            all["Content-Type"] = "application/x-www-form-urlencoded"
+        }
         val headerText = all.entries.joinToString("\r\n") { "${it.key}: ${it.value}" }
-        val request = Com.getPtr(env2, 8, WString(url), WString(if (postData != null) "POST" else "GET"), stream, WString(headerText))
+        val request = Com.getPtr(env2, 8, WString(url), WString(effectiveMethod), stream, WString(headerText))
         Com.release(stream)
         if (request == null) {
             Com.call(c, 5, WString(url))
@@ -288,11 +371,22 @@ internal abstract class Wv2Browser(private val initialWidth: Int = 1280, private
         return out
     }
 
+    internal var respondForTest: ((args: Pointer, status: Int, reason: String, headers: List<Pair<String, String>>, body: ByteArray?) -> Unit)? = null
+
     /** Answers a WebResourceRequested event ([args] is ICoreWebView2WebResourceRequestedEventArgs) */
     protected fun respond(args: Pointer, status: Int, reason: String, headers: Map<String, String>, body: ByteArray?) {
+        respond(args, status, reason, headers.entries.map { it.key to it.value }, body)
+    }
+
+    /** Answers a WebResourceRequested event ([args] is ICoreWebView2WebResourceRequestedEventArgs) preserving duplicate header names. */
+    protected fun respond(args: Pointer, status: Int, reason: String, headers: List<Pair<String, String>>, body: ByteArray?) {
+        respondForTest?.let { hook ->
+            hook(args, status, reason, headers, body)
+            return
+        }
         val env = rt.environment ?: return
         val stream = body?.let { Com.memStream(it) }
-        val headerText = headers.entries.joinToString("\r\n") { "${it.key}: ${it.value}" }
+        val headerText = formatResponseHeaders(headers)
         val response = Com.getPtr(env, 4, stream, status, WString(reason), WString(headerText))
         Com.release(stream)
         if (response != null) {

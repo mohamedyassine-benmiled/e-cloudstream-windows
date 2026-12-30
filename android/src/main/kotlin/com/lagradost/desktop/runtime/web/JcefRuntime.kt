@@ -1,6 +1,7 @@
 package com.lagradost.desktop.runtime.web
 
 import android.util.Log
+import android.webkit.JsBridge
 import com.lagradost.desktop.runtime.AndroidRuntime
 import me.friwi.jcefmaven.CefAppBuilder
 import me.friwi.jcefmaven.EnumProgress
@@ -12,11 +13,15 @@ import org.cef.callback.CefCookieVisitor
 import org.cef.misc.BoolRef
 import org.cef.network.CefCookie
 import org.cef.network.CefCookieManager
+import org.json.JSONObject
 import java.awt.EventQueue
+import java.awt.GraphicsEnvironment
 import java.io.File
 import java.net.URI
 import java.util.Date
+import java.util.Locale
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -30,14 +35,175 @@ import java.util.concurrent.atomic.AtomicReference
 object JcefRuntime {
     private const val TAG = "JcefRuntime"
     private const val SENTINEL_URL = "https://cloudstream-cookie-sentinel.invalid/"
-    const val BRIDGE_ORIGIN = "https://cloudstream-bridge.invalid"
+    private const val GPU_MODE_PROPERTY = "cloudstream.jcef.gpu"
+    private const val GPU_INIT_MARKER_FILE = "jcef-gpu-init.marker"
+    const val BRIDGE_ORIGIN = JsBridge.ORIGIN
+
+    /** Policy mode for Chromium GPU acceleration (`-Dcloudstream.jcef.gpu=auto|on|off`). */
+    enum class GpuMode {
+        AUTO,
+        ON,
+        OFF,
+    }
+
+    /** Evaluated GPU policy decision for JCEF startup. */
+    data class GpuDecision(
+        val disableGpu: Boolean,
+        val reason: String,
+    )
+
+    /** Snapshot of host environment signals used to decide whether Chromium GPU acceleration is safe. */
+    internal data class GpuEnvironment(
+        val osName: String,
+        val gpuProperty: String?,
+        val gpuVideoAllowed: Boolean,
+        val skikoRenderApi: String?,
+        val awtHeadless: Boolean,
+        val display: String?,
+        val waylandDisplay: String?,
+        val hasReadableDriRenderNode: Boolean,
+        val priorCrashMarkerPresent: Boolean,
+    )
+
+    /**
+     * Supplied by the desktop app (`Graphics.gpuVideoAllowed`) so `--safe-graphics`, `--software`,
+     * and automatic renderer fallback disable Chromium hardware GPU acceleration as well.
+     */
+    @Volatile
+    var gpuAllowedProvider: () -> Boolean = { true }
+
+    internal fun parseGpuMode(raw: String?): GpuMode = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        "on", "true", "1", "hardware" -> GpuMode.ON
+        "off", "false", "0", "software" -> GpuMode.OFF
+        else -> GpuMode.AUTO
+    }
+
+    internal fun startupMarkerFile(dataDir: File): File = File(dataDir, GPU_INIT_MARKER_FILE)
+
+    internal fun recordStartupMarker(marker: File) {
+        runCatching {
+            marker.parentFile?.mkdirs()
+            marker.writeText("jcef-gpu-init=${System.currentTimeMillis()}\n")
+        }
+    }
+
+    internal fun clearStartupMarker(marker: File) {
+        runCatching {
+            if (marker.exists()) marker.delete()
+        }
+    }
+
+    internal fun hasReadableDriRenderNode(driDir: File = File("/dev/dri")): Boolean {
+        if (!driDir.isDirectory) return false
+        return runCatching {
+            driDir.listFiles()?.any { node ->
+                node.name.startsWith("renderD") && node.exists() && !node.isDirectory && node.canRead()
+            } == true
+        }.getOrDefault(false)
+    }
+
+    private fun isSoftwareSkikoApi(renderApi: String?): Boolean {
+        val normalized = renderApi?.trim()?.uppercase(Locale.ROOT) ?: return false
+        return normalized == "SOFTWARE" || normalized.startsWith("SOFTWARE_")
+    }
+
+    internal fun evaluateGpuPolicy(env: GpuEnvironment): GpuDecision {
+        val isLinux = env.osName.lowercase(Locale.ROOT).contains("linux")
+        return when (parseGpuMode(env.gpuProperty)) {
+            GpuMode.ON -> GpuDecision(disableGpu = false, reason = "explicit -D$GPU_MODE_PROPERTY=on")
+            GpuMode.OFF -> GpuDecision(disableGpu = true, reason = "explicit -D$GPU_MODE_PROPERTY=off")
+            GpuMode.AUTO -> when {
+                !env.gpuVideoAllowed || isSoftwareSkikoApi(env.skikoRenderApi) ->
+                    GpuDecision(disableGpu = true, reason = "safe graphics / software renderer")
+                !isLinux ->
+                    GpuDecision(disableGpu = false, reason = "hardware GPU allowed")
+                env.priorCrashMarkerPresent ->
+                    GpuDecision(disableGpu = true, reason = "prior JCEF GPU startup crash marker present")
+                env.awtHeadless ->
+                    GpuDecision(disableGpu = true, reason = "AWT headless environment")
+                env.display.isNullOrBlank() && env.waylandDisplay.isNullOrBlank() ->
+                    GpuDecision(disableGpu = true, reason = "DISPLAY and WAYLAND_DISPLAY are unset")
+                !env.hasReadableDriRenderNode ->
+                    GpuDecision(disableGpu = true, reason = "no readable DRI3 render node under /dev/dri")
+                else ->
+                    GpuDecision(disableGpu = false, reason = "DRI3 render node available")
+            }
+        }
+    }
+
+    internal fun gpuArgs(decision: GpuDecision): List<String> =
+        if (decision.disableGpu) listOf("--disable-gpu", "--disable-gpu-compositing") else emptyList()
+
+    internal fun buildJcefArgs(policy: BrowserRuntimePolicy, gpuDecision: GpuDecision): List<String> = buildList {
+        // Headless and background browsers must run at full speed (Cloudflare challenges rely on timers)
+        add("--disable-background-timer-throttling")
+        add("--disable-renderer-backgrounding")
+        add("--disable-backgrounding-occluded-windows")
+        // the on-device AI model service is a helper process that outlives its parent for hours; nothing here needs it
+        add("--disable-features=CalculateNativeWinOcclusion,HardwareMediaKeyHandling,MediaSessionService,OptimizationGuideModelExecution,OptimizationGuideOnDeviceModel,OnDeviceModelService")
+        add("--autoplay-policy=no-user-gesture-required")
+        add("--mute-audio")
+        // no page may ask for the camera, the microphone, the location or notifications
+        add("--deny-permission-prompts")
+        add("--use-fake-device-for-media-stream")
+        add("--disable-blink-features=AutomationControlled")
+        add("--no-first-run")
+        add("--no-default-browser-check")
+        // no Chrome components (Widevine, speech, AI models: 110 MB in the profile), fewer renderer processes
+        add("--disable-component-update")
+        add("--renderer-process-limit=${policy.rendererProcessLimit}")
+        addAll(gpuArgs(gpuDecision))
+    }
+
+    private fun currentGpuEnvironment(dataDir: File, policy: BrowserRuntimePolicy): GpuEnvironment = GpuEnvironment(
+        osName = System.getProperty("os.name").orEmpty(),
+        gpuProperty = System.getProperty(GPU_MODE_PROPERTY),
+        gpuVideoAllowed = policy.gpuAllowed && runCatching { gpuAllowedProvider() }.getOrDefault(true),
+        skikoRenderApi = System.getProperty("skiko.renderApi"),
+        awtHeadless = runCatching { GraphicsEnvironment.isHeadless() }.getOrDefault(true),
+        display = System.getenv("DISPLAY"),
+        waylandDisplay = System.getenv("WAYLAND_DISPLAY"),
+        hasReadableDriRenderNode = hasReadableDriRenderNode(),
+        priorCrashMarkerPresent = runCatching { startupMarkerFile(dataDir).isFile }.getOrDefault(false),
+    )
+
+    private val activePages = ConcurrentHashMap.newKeySet<Any>()
+
+    internal fun registerActivePage(page: Any) {
+        activePages.add(page)
+    }
+
+    internal fun unregisterActivePage(page: Any) {
+        activePages.remove(page)
+    }
+
+    internal val activePageCount: Int get() = activePages.size
+
+    internal fun hasActivePages(): Boolean = activePages.isNotEmpty()
+
+    internal fun clearActivePagesForTest() {
+        activePages.clear()
+    }
+
+    internal fun runPeriodicCookiePull(refresh: (() -> Unit) -> Unit = { then -> refreshCookiesThen(then = then) }): Boolean {
+        if (!hasActivePages()) return false
+        refresh {}
+        return true
+    }
 
     /** Chrome version shipped by the bundled CEF, used for the default user agent */
     const val CHROME_VERSION = "146.0.7680.179"
 
+    /** Builds CDP `Emulation.setUserAgentOverride` parameters including structured `userAgentMetadata` for Sec-CH-UA headers. */
+    internal fun userAgentOverrideParams(ua: String): JSONObject =
+        BrowserIdentity.userAgentOverrideParams(ua, CHROME_VERSION)
+
+    /** Derives the default Chromium user agent for a given host OS name. */
+    internal fun configuredUserAgentFor(osName: String, chromeVersion: String = CHROME_VERSION): String =
+        BrowserIdentity.defaultChromiumUserAgent(chromeVersion, osName)
+
     /** Desktop Chrome user agent used by all browsers (and reported by WebSettings) */
-    private val configuredUserAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_VERSION.substringBefore('.')}.0.0.0 Safari/537.36"
+    internal val configuredUserAgent: String = configuredUserAgentFor(System.getProperty("os.name").orEmpty())
 
     @Volatile private var observedUserAgent: String? = null
     val defaultUserAgent: String get() = observedUserAgent ?: configuredUserAgent
@@ -107,17 +273,20 @@ object JcefRuntime {
         return initFuture.get(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
-    fun whenReady(block: (CefApp) -> Unit) {
-        startAsync()
-        initFuture.thenAccept(block)
+    /** Returns true when [command] is a Chromium helper binary (`jcef_helper` or `jcef_helper.exe`) inside [dir]. */
+    internal fun isHelperExecutable(command: String, dir: File): Boolean {
+        val installDir = dir.toPath().toAbsolutePath().normalize()
+        val executable = runCatching { File(command.replace('\\', '/')).toPath().normalize() }.getOrNull() ?: return false
+        if (!executable.isAbsolute || executable == installDir || !executable.startsWith(installDir)) return false
+        val fileName = executable.fileName.toString()
+        return fileName == "jcef_helper" || fileName.equals("jcef_helper.exe", ignoreCase = true)
     }
 
-    /** Chromium's helper processes (jcef_helper.exe: gpu, renderer, network) that run from [dir] */
-    private fun helperProcesses(dir: File): List<ProcessHandle> {
-        val prefix = dir.absoluteFile.path.lowercase()
+    /** Chromium's helper processes (`jcef_helper` / `jcef_helper.exe`: gpu, renderer, network) that run from [dir] */
+    internal fun helperProcesses(dir: File): List<ProcessHandle> {
         return runCatching {
             ProcessHandle.allProcesses().filter { p ->
-                p.info().command().map { c -> c.lowercase().let { it.startsWith(prefix) && it.endsWith("jcef_helper.exe") } }.orElse(false)
+                p.info().command().map { c -> isHelperExecutable(c, dir) }.orElse(false)
             }.toList()
         }.getOrDefault(emptyList())
     }
@@ -165,21 +334,14 @@ object JcefRuntime {
         settings.user_agent = defaultUserAgent
         settings.log_severity = CefSettings.LogSeverity.LOGSEVERITY_DISABLE
         settings.locale = java.util.Locale.getDefault().toLanguageTag()
-        // Headless and background browsers must run at full speed (Cloudflare challenges rely on timers)
-        builder.addJcefArgs(
-            "--disable-background-timer-throttling",
-            "--disable-renderer-backgrounding",
-            "--disable-backgrounding-occluded-windows",
-            // the on-device AI model service is a helper process that outlives its parent for hours; nothing here needs it
-            "--disable-features=CalculateNativeWinOcclusion,HardwareMediaKeyHandling,MediaSessionService,OptimizationGuideModelExecution,OptimizationGuideOnDeviceModel,OnDeviceModelService",
-            "--autoplay-policy=no-user-gesture-required",
-            "--disable-blink-features=AutomationControlled",
-            "--no-first-run",
-            "--no-default-browser-check",
-            // no Chrome components (Widevine, speech, AI models: 110 MB in the profile), fewer renderer processes
-            "--disable-component-update",
-            "--renderer-process-limit=4",
-        )
+        val runtimePolicy = WebRuntime.policy
+        val gpuEnv = currentGpuEnvironment(AndroidRuntime.dataDir, runtimePolicy)
+        val isLinux = gpuEnv.osName.lowercase(Locale.ROOT).contains("linux")
+        val gpuDecision = evaluateGpuPolicy(gpuEnv)
+        if (isLinux || gpuDecision.disableGpu) {
+            Log.i(TAG, "JCEF GPU policy (${gpuEnv.osName}): disableGpu=${gpuDecision.disableGpu} (${gpuDecision.reason}), lowEnd=${runtimePolicy.lowEnd}")
+        }
+        builder.addJcefArgs(*buildJcefArgs(runtimePolicy, gpuDecision).toTypedArray())
         builder.setAppHandler(object : MavenCefAppHandlerAdapter() {
             override fun stateHasChanged(state: CefApp.CefAppState) {
                 if (state == CefApp.CefAppState.TERMINATED) {
@@ -188,7 +350,15 @@ object JcefRuntime {
                 }
             }
         })
+        val markerFile = startupMarkerFile(AndroidRuntime.dataDir)
+        val trackGpuCrashMarker = isLinux && !gpuDecision.disableGpu
+        if (trackGpuCrashMarker) {
+            recordStartupMarker(markerFile)
+        }
         val cefApp = builder.build()
+        if (trackGpuCrashMarker) {
+            clearStartupMarker(markerFile)
+        }
         app = cefApp
         Log.i(TAG, "JCEF ${cefApp.version} initialised")
         // Guarantees that cookie visitors are called at least once, see visitCookies
@@ -198,14 +368,18 @@ object JcefRuntime {
         // the app's jar (WebCookies) is the one that counts: Chromium gets it now, mirrors every change, and hands its jar back after page
         // loads and every two seconds (a Cloudflare check sets its cookie without a new page)
         runCatching {
-            deleteCookies(null, null)
-            WebCookies.all().forEach(::pushCookie)
+            val jarCookies = WebCookies.all()
+            val existingCookies = if (jarCookies.isEmpty()) null else runCatching { readCookies(1200).map(::toWebCookie) }.getOrNull()
+            syncInitialCookies(
+                jarCookies = jarCookies,
+                browserCookies = existingCookies,
+                deleteAll = { deleteCookies(null, null) },
+                deleteOne = ::deleteCookie,
+                pushOne = ::pushCookie,
+            )
             WebCookies.backend = object : WebCookies.BrowserBackend {
                 override fun push(cookie: WebCookie) = cookieReads.execute { pushCookie(cookie) }
-                override fun delete(cookie: WebCookie) = cookieReads.execute {
-                    deleteCookies("https://${cookie.domain.removePrefix(".")}${cookie.path}", cookie.name)
-                    deleteCookies("http://${cookie.domain.removePrefix(".")}${cookie.path}", cookie.name)
-                }
+                override fun delete(cookie: WebCookie) = cookieReads.execute { deleteCookie(cookie) }
                 override fun deleteAll() = cookieReads.execute { deleteCookies(null, null) }
                 override fun canWaitForCookies(): Boolean = canWaitForCookieRead
                 override fun readCookies(complete: (List<WebCookie>?) -> Unit) = cookieReads.execute {
@@ -213,9 +387,52 @@ object JcefRuntime {
                 }
             }.also { cookieBackend = it }
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "jcef-cookie-pull").also { it.isDaemon = true } }
-                .scheduleWithFixedDelay({ refreshCookiesThen {} }, 2, 2, TimeUnit.SECONDS)
+                .scheduleWithFixedDelay({ runPeriodicCookiePull() }, 2, 2, TimeUnit.SECONDS)
         }.onFailure { Log.w(TAG, "cookies not shared with Chromium: ${it.message}") }
         return cefApp
+    }
+
+    internal fun syncInitialCookies(
+        jarCookies: List<WebCookie>,
+        browserCookies: List<WebCookie>?,
+        deleteAll: () -> Unit,
+        deleteOne: (WebCookie) -> Unit,
+        pushOne: (WebCookie) -> Unit,
+    ) {
+        if (jarCookies.isEmpty()) {
+            deleteAll()
+            return
+        }
+        if (browserCookies == null) {
+            jarCookies.forEach(pushOne)
+            return
+        }
+        val jarByKey = jarCookies.associateBy { it.key }
+        val browserByKey = browserCookies.associateBy { it.key }
+        for ((key, existing) in browserByKey) {
+            if (key !in jarByKey) {
+                deleteOne(existing)
+            }
+        }
+        for ((key, desired) in jarByKey) {
+            val existing = browserByKey[key]
+            if (existing == null || !sameJcefCookie(existing, desired)) {
+                pushOne(desired)
+            }
+        }
+    }
+
+    private fun sameJcefCookie(a: WebCookie, b: WebCookie): Boolean {
+        if (a.value != b.value || a.secure != b.secure || a.httpOnly != b.httpOnly) return false
+        val ae = a.expires
+        val be = b.expires
+        if (ae == null || be == null) return ae == be
+        return kotlin.math.abs(ae - be) < 2_000L
+    }
+
+    private fun deleteCookie(cookie: WebCookie) {
+        deleteCookies("https://${cookie.domain.removePrefix(".")}${cookie.path}", cookie.name)
+        deleteCookies("http://${cookie.domain.removePrefix(".")}${cookie.path}", cookie.name)
     }
 
     private fun toWebCookie(c: CefCookie): WebCookie =
@@ -411,9 +628,5 @@ object JcefRuntime {
             )
         }
         return ok
-    }
-
-    fun flushCookies() {
-        cookieManager()?.flushStore(null)
     }
 }

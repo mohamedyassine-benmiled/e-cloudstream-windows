@@ -67,14 +67,32 @@ class UserPreferenceDelegate<T : Any>(
 ) {
     private val klass: KClass<out T> = default::class
     private val realKey get() = "${DataStoreHelper.currentAccount}/$key"
-    operator fun getValue(self: Any?, property: KProperty<*>) =
-        getKeyClass(realKey, klass.java) ?: default
+
+    // desktop: atomic snapshot cache keyed by (realKey, rawJsonString) so hot reads skip JSON deserialization
+    // while automatically reflecting profile switches and cross-process preference updates.
+    private class CacheEntry<T>(val key: String, val raw: String, val value: T)
+    @Volatile private var cached: CacheEntry<T>? = null
+
+    operator fun getValue(self: Any?, property: KProperty<*>): T {
+        val k = realKey
+        val raw = runCatching { context?.let { with(DataStore) { it.getSharedPrefs().getString(k, null) } } }.getOrNull()
+        if (raw == null) {
+            cached = null
+            return default
+        }
+        val prev = cached
+        if (prev != null && prev.key == k && prev.raw == raw) return prev.value
+        val parsed = getKeyClass(k, klass.java) ?: default
+        cached = CacheEntry(k, raw, parsed)
+        return parsed
+    }
 
     operator fun setValue(
         self: Any?,
         property: KProperty<*>,
         t: T?,
     ) {
+        cached = null
         if (t == null) {
             removeKey(realKey)
         } else {
@@ -186,14 +204,30 @@ object DataStoreHelper {
     /** What account instance we are on, this number changes whenever anything about local accounts changes */
     val selectedAccountNumberFlow : StateFlow<Int> = _selectedAccountNumberFlow
 
+    private class HomeCache(val key: String, val raw: String, val value: String?)
+    @Volatile private var cachedHome: HomeCache? = null
+
     /**
      * Get or set the current account homepage.
      * Setting this does not automatically reload the homepage.
      */
     var currentHomePage: String?
-        get() = getKey<String>("$currentAccount/$USER_SELECTED_HOMEPAGE_API")
+        get() {
+            val k = "$currentAccount/$USER_SELECTED_HOMEPAGE_API"
+            val raw = runCatching { context?.let { with(DataStore) { it.getSharedPrefs().getString(k, null) } } }.getOrNull()
+            if (raw == null) {
+                cachedHome = null
+                return null
+            }
+            val prev = cachedHome
+            if (prev != null && prev.key == k && prev.raw == raw) return prev.value
+            val parsed = getKey<String>(k)
+            cachedHome = HomeCache(k, raw, parsed)
+            return parsed
+        }
         set(value) {
             val key = "$currentAccount/$USER_SELECTED_HOMEPAGE_API"
+            cachedHome = null
             if (value == null) {
                 removeKey(key)
             } else {
@@ -218,17 +252,32 @@ object DataStoreHelper {
         _selectedAccountNumberFlow.value += 1
     }
 
+    /**
+     * The built-in Default profile (number 0) was deleted. It is a profile like any other then: it is not added to the list any more and another profile is the
+     * one the app falls back to. Only set while at least one other profile exists.
+     */
+    var defaultAccountRemoved by PreferenceDelegate("$TAG/default_account_removed", false)
+
+    /** The profile the app falls back to: the Default profile, or the first one that is left when the Default profile was deleted */
     fun getDefaultAccount(context: Context): Account {
         return accounts.let { currentAccounts ->
-            currentAccounts.getOrNull(currentAccounts.indexOfFirst { it.keyIndex == 0 }) ?: Account(
-                keyIndex = 0,
-                name = context.getString(R.string.default_account),
-                defaultImageIndex = 0,
-            )
+            currentAccounts.firstOrNull { it.keyIndex == 0 }
+                ?: (if (defaultAccountRemoved) currentAccounts.firstOrNull() else null)
+                ?: Account(
+                    keyIndex = 0,
+                    name = context.getString(R.string.default_account),
+                    defaultImageIndex = 0,
+                )
         }
     }
 
     fun getAccounts(context: Context): List<Account> {
+        if (defaultAccountRemoved) {
+            val saved = accounts.filter { it.keyIndex != 0 }
+            if (saved.isNotEmpty()) return saved
+            // nothing else is left (a restored backup, a damaged file): the built-in profile is back rather than an app without any
+            defaultAccountRemoved = false
+        }
         return accounts.toMutableList().apply {
             val item = getDefaultAccount(context)
             remove(item)
@@ -556,7 +605,14 @@ object DataStoreHelper {
     }
 
     fun migrateResumeWatching() {
-        // if (getKey<Boolean>(RESULT_RESUME_WATCHING_HAS_MIGRATED, false) != true) {
+        // desktop: short-circuit when no legacy keys exist so startup skips list allocation & redundant prefs write
+        val impl = context?.let { with(DataStore) { it.getSharedPrefs() } } as? com.lagradost.desktop.runtime.SharedPreferencesImpl
+        if (impl != null && impl.firstKeyStartingWith("$currentAccount/$RESULT_RESUME_WATCHING_OLD/") == null) {
+            if (getKey<Boolean>(RESULT_RESUME_WATCHING_HAS_MIGRATED, false) != true) {
+                setKey(RESULT_RESUME_WATCHING_HAS_MIGRATED, true)
+            }
+            return
+        }
         setKey(RESULT_RESUME_WATCHING_HAS_MIGRATED, true)
         getAllResumeStateIdsOld()?.forEach { id ->
             getLastWatchedOld(id)?.let {
@@ -571,7 +627,6 @@ object DataStoreHelper {
                 removeLastWatchedOld(it.parentId)
             }
         }
-        // }
     }
 
     fun setLastWatched(
@@ -634,17 +689,28 @@ object DataStoreHelper {
         return getKey<BookmarkedData>("$currentAccount/$RESULT_WATCH_STATE_DATA", id.toString())
     }
 
-    fun getAllBookmarkedData(): List<BookmarkedData> {
-        return getKeys("$currentAccount/$RESULT_WATCH_STATE_DATA")?.mapNotNull {
-            getKey<BookmarkedData>(it)
-        } ?: emptyList()
+    // desktop: single-lock batch deserialization avoids acquiring SharedPreferences read lock N+1 times
+    private inline fun <reified T : Any> getAllValuesForFolder(folder: String): List<T> {
+        val ctx = context ?: return emptyList()
+        val prefs = with(DataStore) { ctx.getSharedPrefs() }
+        val impl = prefs as? com.lagradost.desktop.runtime.SharedPreferencesImpl
+        if (impl != null) {
+            val rawValues = impl.stringValuesStartingWith("$folder/")
+            if (rawValues.isEmpty()) return emptyList()
+            val out = ArrayList<T>(rawValues.size)
+            for (raw in rawValues) {
+                runCatching { com.lagradost.cloudstream3.mapper.readValue(raw, T::class.java) }.getOrNull()?.let { out.add(it) }
+            }
+            return out
+        }
+        return getKeys(folder)?.mapNotNull { getKey<T>(it) } ?: emptyList()
     }
 
-    fun getAllSubscriptions(): List<SubscribedData> {
-        return getKeys("$currentAccount/$RESULT_SUBSCRIBED_STATE_DATA")?.mapNotNull {
-            getKey<SubscribedData>(it)
-        } ?: emptyList()
-    }
+    fun getAllBookmarkedData(): List<BookmarkedData> =
+        getAllValuesForFolder("$currentAccount/$RESULT_WATCH_STATE_DATA")
+
+    fun getAllSubscriptions(): List<SubscribedData> =
+        getAllValuesForFolder("$currentAccount/$RESULT_SUBSCRIBED_STATE_DATA")
 
     fun removeSubscribedData(id: Int?) {
         if (id == null) return
@@ -675,11 +741,8 @@ object DataStoreHelper {
         return getKey<SubscribedData>("$currentAccount/$RESULT_SUBSCRIBED_STATE_DATA", id.toString())
     }
 
-    fun getAllFavorites(): List<FavoritesData> {
-        return getKeys("$currentAccount/$RESULT_FAVORITES_STATE_DATA")?.mapNotNull {
-            getKey<FavoritesData>(it)
-        } ?: emptyList()
-    }
+    fun getAllFavorites(): List<FavoritesData> =
+        getAllValuesForFolder("$currentAccount/$RESULT_FAVORITES_STATE_DATA")
 
     fun removeFavoritesData(id: Int?) {
         if (id == null) return
@@ -704,11 +767,21 @@ object DataStoreHelper {
         setKey("$currentAccount/$VIDEO_POS_DUR", id.toString(), PosDur(pos, dur))
     }
 
+    /** To prevent some issues with set key, we just use a dirty cache to prevent duplicate calls */
+    @Volatile
+    var oldData = listOf<Any?>()
+
     /**
      * Sets the position, duration, and resume data of an episode/movie,
      * If nextEpisode is not specified it will not be able to set the next episode as resumable if progress > NEXT_WATCH_EPISODE_PERCENTAGE
      */
     fun setViewPosAndResume(id: Int?, position: Long, duration: Long, currentEpisode: Any?, nextEpisode: Any?) {
+        // desktop: include currentAccount so switching profiles never drops a save
+        val newData = listOf(currentAccount, id, position, duration, currentEpisode, nextEpisode)
+        if (newData == oldData) {
+            return
+        }
+        oldData = newData
         setViewPos(id, position, duration)
         if (id != null) {
             when (val meta = currentEpisode) {
@@ -767,7 +840,7 @@ object DataStoreHelper {
 
     // desktop: every saved position (what was watched of each episode and film); the Stats page adds them up for the time before it kept its own log
     fun getAllViewPositions(): List<PosDur> =
-        getKeys("$currentAccount/$VIDEO_POS_DUR")?.mapNotNull { getKey<PosDur>(it) } ?: emptyList()
+        getAllValuesForFolder("$currentAccount/$VIDEO_POS_DUR")
 
     fun getVideoWatchState(id: Int?): VideoWatchState? {
         if (id == null) return null
@@ -838,7 +911,21 @@ object DataStoreHelper {
         }
     }
 
+    @Volatile private var cachedPinnedRaw: String? = null
+    @Volatile private var cachedPinnedVal: Array<String>? = null
+
     var pinnedProviders: Array<String>
-        get() = getKey<Array<String>>(USER_PINNED_PROVIDERS) ?: emptyArray<String>()
-        set(value) = setKey(USER_PINNED_PROVIDERS, value)
+        get() {
+            val raw = runCatching { context?.let { with(DataStore) { it.getSharedPrefs().getString(USER_PINNED_PROVIDERS, null) } } }.getOrNull()
+            if (raw == null) return emptyArray()
+            val prev = cachedPinnedVal
+            if (prev != null && cachedPinnedRaw == raw) return prev
+            val parsed = getKey<Array<String>>(USER_PINNED_PROVIDERS) ?: emptyArray()
+            cachedPinnedRaw = raw; cachedPinnedVal = parsed
+            return parsed
+        }
+        set(value) {
+            cachedPinnedRaw = null; cachedPinnedVal = null
+            setKey(USER_PINNED_PROVIDERS, value)
+        }
 }

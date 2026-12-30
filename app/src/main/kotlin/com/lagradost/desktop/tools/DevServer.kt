@@ -1,6 +1,7 @@
 package com.lagradost.desktop.tools
 
 import com.lagradost.cloudstream3.newAnimeLoadResponse
+import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.lagradost.desktop.runtime.LogBuffer
 import kotlinx.coroutines.async
 import okhttp3.Request
@@ -36,6 +37,8 @@ import javax.swing.SwingUtilities
 /**
  * Development only (started with -Dcloudstream.devport=<port>, bound to 127.0.0.1): lets tooling
  * look at and drive the real window without bringing it to the front, to test the UI end to end.
+ * Requests must use a loopback Host/Origin and present the per-run secret from `devserver-<port>.token`
+ * in the user data directory via `Authorization: Bearer <token>` or `X-DevServer-Token: <token>`.
  * Coordinates are window content pixels (the screenshot's pixels).
  *
  * GET /screenshot                                   PNG of the window content (PrintWindow)
@@ -59,24 +62,153 @@ object DevServer {
     private val mouseCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val mouseLog = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
-    fun start(port: Int) {
-        val server = try {
-            HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
-        } catch (e: java.io.IOException) {
-            System.err.println("Dev server not started, port $port: $e")
-            return
+    private val lifecycleLock = Any()
+    private val shutdownHookRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var activeServer: HttpServer? = null
+    @Volatile private var activeExecutor: java.util.concurrent.ExecutorService? = null
+    @Volatile private var activeTokenFile: java.io.File? = null
+    @Volatile private var activePort: Int = -1
+
+    private fun dataDir(): java.io.File =
+        System.getProperty("cloudstream.data")?.let { java.io.File(it) }
+            ?: com.lagradost.desktop.runtime.AndroidRuntime.defaultDataDir()
+
+    internal fun tokenFile(port: Int): java.io.File =
+        java.io.File(dataDir(), "devserver-$port.token")
+
+    internal fun burstOutputDir(): java.io.File =
+        java.io.File(dataDir(), "devserver-burst")
+
+    /**
+     * Resolves a `/burst?save=` relative filename inside [baseDir], rejecting absolute paths,
+     * drive-qualified paths, NUL bytes, and any path traversal outside [baseDir].
+     */
+    internal fun resolveBurstSaveFile(rawPath: String, baseDir: java.io.File = burstOutputDir()): java.io.File? {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty() || '\u0000' in trimmed) return null
+        if (trimmed.startsWith("/") || trimmed.startsWith("\\")) return null
+        if (trimmed.length >= 2 && trimmed[0].isLetter() && trimmed[1] == ':') return null
+        val normalizedName = trimmed.replace('\\', '/')
+        val segments = normalizedName.split('/')
+        if (segments.any { it.isEmpty() || it == "." || it == ".." }) return null
+        val basePath = baseDir.toPath().toAbsolutePath().normalize()
+        val resolved = basePath.resolve(normalizedName).normalize()
+        if (resolved == basePath || !resolved.startsWith(basePath)) return null
+        val baseCanonical = runCatching { baseDir.canonicalFile.toPath() }.getOrElse { basePath }
+        val resolvedCanonical = runCatching { resolved.toFile().canonicalFile.toPath() }.getOrNull() ?: return null
+        if (resolvedCanonical == baseCanonical || !resolvedCanonical.startsWith(baseCanonical)) return null
+        return resolvedCanonical.toFile()
+    }
+
+    private fun newToken(port: Int): Pair<String, java.io.File> {
+        val bytes = ByteArray(24).also { java.security.SecureRandom().nextBytes(it) }
+        val token = bytes.joinToString("") { "%02x".format(it) }
+        val file = tokenFile(port)
+        runCatching {
+            file.parentFile?.mkdirs()
+            file.writeText(token, Charsets.UTF_8)
+            restrictTokenPermissions(file)
+            file.deleteOnExit()
+        }.onFailure {
+            System.err.println("Dev server could not write token file ${file.absolutePath}: $it")
         }
-        server.createContext("/") { ex ->
-            try {
-                handle(ex)
-            } catch (t: Throwable) {
-                respond(ex, 500, "text/plain", t.stackTraceToString().toByteArray())
+        return token to file
+    }
+
+    private fun restrictTokenPermissions(file: java.io.File) {
+        val posixApplied = runCatching {
+            val perms = java.util.EnumSet.of(
+                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+            )
+            java.nio.file.Files.setPosixFilePermissions(file.toPath(), perms)
+            true
+        }.getOrDefault(false)
+        if (!posixApplied) {
+            runCatching {
+                file.setReadable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(false, false)
+                file.setWritable(true, true)
             }
         }
-        server.executor = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "dev-server").also { it.isDaemon = true } }
-        server.start()
-        println("Dev server on http://127.0.0.1:$port")
     }
+
+    private fun sameToken(a: String, b: String): Boolean =
+        java.security.MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+
+    private fun isAuthorized(ex: HttpExchange, expectedToken: String): Boolean {
+        if (expectedToken.isBlank()) return false
+        val headerTokens = ex.requestHeaders["X-DevServer-Token"]
+        val authHeaders = ex.requestHeaders["Authorization"]
+        if (headerTokens != null && headerTokens.size != 1) return false
+        if (authHeaders != null && authHeaders.size != 1) return false
+        if (headerTokens == null && authHeaders == null) return false
+
+        if (headerTokens != null) {
+            val supplied = headerTokens[0].trim()
+            if (supplied.isEmpty() || !sameToken(supplied, expectedToken)) return false
+        }
+        if (authHeaders != null) {
+            val auth = authHeaders[0].trim()
+            if (auth.length <= 7 || !auth.regionMatches(0, "Bearer ", 0, 7, ignoreCase = true)) return false
+            val supplied = auth.substring(7).trim()
+            if (supplied.isEmpty() || !sameToken(supplied, expectedToken)) return false
+        }
+        return true
+    }
+
+    fun start(port: Int) {
+        synchronized(lifecycleLock) {
+            stop()
+            val server = try {
+                HttpServer.create(InetSocketAddress("127.0.0.1", port), 0)
+            } catch (e: java.io.IOException) {
+                System.err.println("Dev server not started, port $port: $e")
+                return
+            }
+            val boundPort = server.address.port
+            val (token, tokenPath) = newToken(boundPort)
+            server.createContext("/") { ex ->
+                if (!PrivateNetworkHttp.validateLoopbackRequest(ex)) return@createContext
+                if (!isAuthorized(ex, token)) {
+                    ex.responseHeaders.add("WWW-Authenticate", "Bearer realm=\"DevServer\"")
+                    respond(ex, 401, "text/plain; charset=utf-8", "unauthorized".toByteArray())
+                    return@createContext
+                }
+                try {
+                    handle(ex)
+                } catch (t: Throwable) {
+                    respond(ex, 500, "text/plain", t.stackTraceToString().toByteArray())
+                }
+            }
+            val executor = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "dev-server").also { it.isDaemon = true } }
+            server.executor = executor
+            server.start()
+            activeServer = server
+            activeExecutor = executor
+            activeTokenFile = tokenPath
+            activePort = boundPort
+            if (shutdownHookRegistered.compareAndSet(false, true)) {
+                runCatching { Runtime.getRuntime().addShutdownHook(Thread({ stop() }, "dev-server-shutdown")) }
+            }
+            println("Dev server on http://127.0.0.1:$boundPort")
+        }
+    }
+
+    fun stop() {
+        synchronized(lifecycleLock) {
+            runCatching { activeServer?.stop(0) }
+            activeServer = null
+            runCatching { activeExecutor?.shutdownNow() }
+            activeExecutor = null
+            runCatching { activeTokenFile?.delete() }
+            activeTokenFile = null
+            activePort = -1
+        }
+    }
+
+    internal fun boundPort(): Int = activePort
 
     private fun findWebView(view: android.view.View): android.webkit.WebView? {
         if (view is android.webkit.WebView) return view
@@ -105,6 +237,8 @@ object DevServer {
         return (host as? androidx.navigation.fragment.NavHostFragment)?.navController
     }
 
+    @Volatile private var boundsLog = StringBuffer()
+
     private fun ok(ex: HttpExchange, text: String = "ok") = respond(ex, 200, "text/plain; charset=utf-8", text.toByteArray())
 
     private fun window(): Frame = DesktopUiHost.window ?: error("no window")
@@ -115,12 +249,12 @@ object DevServer {
     private fun scale(): Double = window().graphicsConfiguration.defaultTransform.scaleX
 
     private fun onEdt(block: () -> Unit) = EventQueue.invokeAndWait(block)
+    private fun <T> onEdtResult(block: () -> T): T { var r: Result<T>? = null; EventQueue.invokeAndWait { r = runCatching(block) }; return r!!.getOrThrow() }
 
     // ---------------------------------------------------------------------------------------------
     // Capture: PrintWindow renders the window even when other windows cover it
 
-    private fun capture(): BufferedImage {
-        val frame = window()
+    private fun capture(frame: java.awt.Window = window()): BufferedImage {
         val hwnd = WinDef.HWND(Native.getComponentPointer(frame))
         val rect = WinDef.RECT()
         User32.INSTANCE.GetWindowRect(hwnd, rect)
@@ -202,7 +336,11 @@ object DevServer {
         }
         val layer = find(target) ?: return null
         val bitmap = layer.screenshot() ?: return null
-        val png = org.jetbrains.skia.Image.makeFromBitmap(bitmap).encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.bytes ?: return null
+        val png = bitmap.use { bmp ->
+            org.jetbrains.skia.Image.makeFromBitmap(bmp).use { img ->
+                img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+            }
+        } ?: return null
         val src = ImageIO.read(java.io.ByteArrayInputStream(png))
         val out = BufferedImage(src.width, src.height, BufferedImage.TYPE_INT_RGB)
         val g = out.createGraphics()
@@ -241,7 +379,11 @@ object DevServer {
         }
     }
 
+    /** win=overlay on /key and /type: the keys go to the native player's controls window (its menu's text boxes) */
+    @Volatile private var keysToOverlay = false
+
     private fun keyTarget(): Component {
+        if (keysToOverlay) captureOverlayWindow()?.let { w -> return w.focusOwner ?: javax.swing.SwingUtilities.getDeepestComponentAt(w, w.width / 2, w.height / 2) ?: w }
         val w = window()
         return w.mostRecentFocusOwner ?: target(content().width / 2, content().height / 2).first
     }
@@ -300,6 +442,11 @@ object DevServer {
     private fun handle(ex: HttpExchange) {
         val q = query(ex)
         when (ex.requestURI.path) {
+            "/focusevent" -> {
+                // dev: what the app does when its window loses or gains the focus, without taking the focus from the owner's windows: /focusevent?gained=0|1
+                onEdt { com.lagradost.desktop.DesktopLifecycle.windowFocus(q["gained"] != "0") }
+                ok(ex, "windowActive=${com.lagradost.desktop.DesktopLifecycle.windowActive}")
+            }
             "/winstate" -> {
                 // dev: what Windows thinks of the windows: /winstate ; /winstate?act=minimize|restore|front|back to change them first
                 val u = com.sun.jna.platform.win32.User32.INSTANCE
@@ -312,6 +459,8 @@ object DevServer {
                     "open" -> userDbg.OpenIcon(hwnd.pointer)
                     "showna" -> u.ShowWindow(hwnd, 9)
                     "back" -> u.SetWindowPos(hwnd, WinDef.HWND(com.sun.jna.Pointer.createConstant(1)), 0, 0, 0, 0, 0x0013)
+                    // restored (so it draws) but never activated and under every other window: tests while the owner works
+                    "behind" -> { u.ShowWindow(hwnd, 4); u.SetWindowPos(hwnd, WinDef.HWND(com.sun.jna.Pointer.createConstant(1)), 0, 0, 0, 0, 0x0013) }
                 }
                 Thread.sleep(700)
                 val overlay = java.awt.Window.getWindows().firstOrNull { it is java.awt.Dialog && it.isShowing && it.isUndecorated }?.let { WinDef.HWND(Native.getComponentPointer(it)) }
@@ -350,7 +499,7 @@ object DevServer {
                         },
                     )
                 } else {
-                    val account = runCatching { com.lagradost.cloudstream3.utils.DataStoreHelper.getAccounts(com.lagradost.desktop.DesktopBootstrap.activity).firstOrNull() }.getOrNull()
+                    val account = runCatching { com.lagradost.cloudstream3.utils.DataStoreHelper.getAccounts(com.lagradost.desktop.DesktopBootstrap.activity).let { all -> all.firstOrNull { it.keyIndex == q["key"]?.toIntOrNull() } ?: all.firstOrNull() } }.getOrNull()
                         ?: com.lagradost.cloudstream3.utils.DataStoreHelper.Account(keyIndex = 0, name = "Test", defaultImageIndex = 0)
                     com.lagradost.desktop.ui.shell.showProfileEditor(account)
                 }
@@ -387,7 +536,10 @@ object DevServer {
                 ok(ex, out.toString())
             }
             "/burst" -> {
-                // dev: frames of the window right after Play, as numbers: /burst?play=<url>&n=40&gap=30 (mean brightness of the area under the title bar, 0 = black, 255 = white); &save=1 keeps the brightest frame
+                // dev: frames of the window right after Play, as numbers: /burst?play=<url>&n=40&gap=30 (mean brightness of the area under the title bar, 0 = black, 255 = white); &save=<relative-file> keeps the brightest frame under <data>/devserver-burst/
+                val saveFile = q["save"]?.let { raw ->
+                    resolveBurstSaveFile(raw) ?: return respond(ex, 400, "text/plain; charset=utf-8", "invalid save path".toByteArray())
+                }
                 val n = q["n"]?.toInt() ?: 30
                 val gap = q["gap"]?.toLong() ?: 30L
                 q["play"]?.let { url ->
@@ -412,7 +564,12 @@ object DevServer {
                     }
                     Thread.sleep(gap)
                 }
-                if (q["save"] != null) bestImg?.let { ImageIO.write(it, "png", java.io.File(q["save"]!!)) }
+                if (saveFile != null) {
+                    bestImg?.let {
+                        saveFile.parentFile?.mkdirs()
+                        ImageIO.write(it, "png", saveFile)
+                    }
+                }
                 ok(ex, out.toString())
             }
             "/seekthumb" -> {
@@ -420,8 +577,10 @@ object DevServer {
                 val t = com.lagradost.desktop.ui.screens.player.PlayerSession.active?.seekThumbs
                 val bmp = t?.frameAt(q["f"]?.toFloatOrNull() ?: 0.5f)
                 if (bmp == null) ok(ex, "none (frames: ${t?.ready})") else {
-                    val data = org.jetbrains.skia.Image.makeFromBitmap(bmp.asSkiaBitmap()).encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!
-                    respond(ex, 200, "image/png", data.bytes)
+                    val bytes = org.jetbrains.skia.Image.makeFromBitmap(bmp.asSkiaBitmap()).use { img ->
+                        img.encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)?.use { it.bytes }
+                    } ?: ByteArray(0)
+                    respond(ex, 200, "image/png", bytes)
                 }
             }
             "/overlayshot" -> {
@@ -434,7 +593,11 @@ object DevServer {
             "/screenshot" -> {
                 val out = ByteArrayOutputStream()
                 // ?sk=1: what Skia drew (the window's Skia layer), for when PrintWindow returns a blank window (screen locked, window covered)
-                if (q["sk"] != null) {
+                // ?dialog=1: the newest window of the app that is shown other than the main one (a check window)
+                if (q["dialog"] != null) {
+                    val d = java.awt.Window.getWindows().lastOrNull { it.isShowing && it !== window() && it.width > 200 } ?: return ok(ex, "no dialog")
+                    ImageIO.write(capture(d), "png", out)
+                } else                 if (q["sk"] != null) {
                     val img = skiaShot(window()) ?: return ok(ex, "no skia layer")
                     ImageIO.write(img, "png", out)
                 } else ImageIO.write(capture(), "png", out)
@@ -474,7 +637,8 @@ object DevServer {
             "/details" -> {
                 // dev: opens a title page: /details?url=<address>&api=<provider name>&name=<title> (a library item of AniList has api=AniList)
                 val nav = com.lagradost.desktop.core.Navigator
-                nav.go(com.lagradost.desktop.core.Route.Details(q["url"]!!, q["api"] ?: "", q["name"] ?: "", null, 0, null))
+                q["tab"]?.let { com.lagradost.desktop.ui.screens.details.DetailsDev.tab = it }
+                nav.go(com.lagradost.desktop.core.Route.Details(q["url"]!!, q["api"] ?: "", q["name"] ?: "", null, q["action"]?.toIntOrNull() ?: 0, null))
                 ok(ex)
             }
             "/click" -> {
@@ -491,11 +655,17 @@ object DevServer {
             "/scroll" -> {
                 onEdt {
                     val (comp, p) = target(q["x"]!!.toInt(), q["y"]!!.toInt())
+                    // &precise=0.3: a touchpad-like fractional step
+                    val precise = q["precise"]?.toDoubleOrNull()
+                    if (precise != null) comp.dispatchEvent(MouseWheelEvent(comp, MouseEvent.MOUSE_WHEEL, System.currentTimeMillis(), 0, p.x, p.y, p.x, p.y, 0, false,
+                        MouseWheelEvent.WHEEL_UNIT_SCROLL, 3, 0, precise))
+                    else {
                     val amount = q["amount"]?.toInt() ?: 3
                     comp.dispatchEvent(
                         MouseWheelEvent(comp, MouseEvent.MOUSE_WHEEL, System.currentTimeMillis(), 0, p.x, p.y, 0, false,
                             MouseWheelEvent.WHEEL_UNIT_SCROLL, 3, amount)
                     )
+                    }
                 }
                 ok(ex)
             }
@@ -535,6 +705,7 @@ object DevServer {
                 ok(ex)
             }
             "/key" -> {
+                keysToOverlay = q["win"] == "overlay"
                 val code = KeyEvent::class.java.getField("VK_" + q["name"]!!.uppercase()).getInt(null)
                 var modifiers = 0
                 if (q["ctrl"] == "1") modifiers = modifiers or InputEvent.CTRL_DOWN_MASK
@@ -572,6 +743,7 @@ object DevServer {
                 ok(ex, "during the hold: $during; after: ${com.lagradost.desktop.ui.screens.player.PlayerSession.active?.let { "boosting=${it.boosting} paused=${!it.showsPause}" }}")
             }
             "/type" -> {
+                keysToOverlay = q["win"] == "overlay"
                 for (c in q["text"] ?: "") key(KeyEvent.getExtendedKeyCodeForChar(c.code), 0, c)
                 ok(ex)
             }
@@ -706,6 +878,8 @@ object DevServer {
                     sb.append("native=").append(com.lagradost.desktop.core.Navigator.stack.joinToString(" > ") { it.route.toString().take(80) }).append('\n')
                     sb.append("fluentDialogs=").append(com.lagradost.desktop.ui.fluent.Overlays.dialogs.size).append('\n')
                     sb.append("activities=").append(com.lagradost.desktop.ActivityStack.activities.joinToString { it.javaClass.simpleName }).append('\n')
+                    val wc = com.lagradost.desktop.platform.WinChrome
+                    sb.append("chrome: enabled=${wc.enabled} maximized=${wc.maximized} keepBar=${wc.keepBar} autoHides=${wc.autoHides} windowedBar=${wc.windowedBar} revealed=${wc.revealed} overlayActive=${com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive} overlayPainted=${com.lagradost.desktop.ui.screens.player.NativeVideo.overlayPainted}\n")
                     for (e in mainNavController()?.backStackSnapshot().orEmpty()) {
                         val id = e.destination.id
                         sb.append(runCatching { ctx.resources.getResourceEntryName(id) }.getOrDefault(id.toString())).append('\n')
@@ -873,6 +1047,12 @@ object DevServer {
                     ok(ex, "font=${style.font} file=${style.typefaceFilePath} saved=${getCurrentSavedStyle().font}")
                 }
             }
+            "/subsync" -> {
+                // dev: automatic subtitle timing: /subsync?start=1 starts it on the playing video, /subsync shows where it is
+                val s = com.lagradost.desktop.ui.screens.player.PlayerSession.active ?: return ok(ex, "no player page")
+                if (q["start"] == "1") com.lagradost.desktop.ui.screens.player.SubtitleSync.start(s)
+                ok(ex, "${com.lagradost.desktop.ui.screens.player.SubtitleSync.state} delay=${s.subtitleDelayMs}")
+            }
             "/addsub" -> {
                 // dev: add an external subtitle file to the playing video and select it
                 val p = com.lagradost.desktop.player.MpvPlayer.active ?: return ok(ex, "no player")
@@ -931,6 +1111,11 @@ object DevServer {
                 // dev: composition cost per composable: /composetrace?start=1 ... do something ... /composetrace?stop=1&top=40
                 if (q["start"] != null) { com.lagradost.desktop.tools.ComposeTrace.start(); ok(ex, "tracing") }
                 else ok(ex, com.lagradost.desktop.tools.ComposeTrace.stop(q["top"]?.toIntOrNull() ?: 40))
+            }
+            "/textaudit" -> {
+                // dev: texts that did not fit (cut by an ellipsis) since the last clear; needs -Dcloudstream.textaudit=1. /textaudit?clear=1 empties the list first
+                if (q["clear"] != null) com.lagradost.desktop.ui.fluent.TextAudit.clear()
+                ok(ex, com.lagradost.desktop.ui.fluent.TextAudit.report())
             }
             "/framestats" -> ok(ex, com.lagradost.desktop.tools.FrameStats.report(q["s"]?.toInt() ?: 10) + (q["worst"]?.toIntOrNull()?.let { "\n" + com.lagradost.desktop.tools.FrameStats.worst(q["s"]?.toInt() ?: 10, it) } ?: ""))
             "/videostats" -> {
@@ -1016,7 +1201,8 @@ object DevServer {
                 // dev: the subtitles the player page offers (name, language, origin, link) and the one that shows
                 val s = com.lagradost.desktop.ui.screens.player.PlayerSession.active ?: return ok(ex, "no player page")
                 val cur = s.currentSubtitle()
-                ok(ex, s.subtitles().joinToString("\n") { "${if (it == cur) "*" else " "} ${it.name.trim()} | lang=${it.languageCode} | ${it.origin} | ${it.url.take(110)}" })
+                val fit = runCatching { s.subtitleFitNotes() }.getOrDefault(emptyMap())
+                ok(ex, s.subtitles().joinToString("\n") { "${if (it == cur) "*" else " "} ${it.name.trim()} | lang=${it.languageCode} | ${it.origin} | ${fit[it.getId()] ?: "-"} | ${it.url.take(110)}" })
             }
             "/open" -> {
                 // dev: the title page of an item by address: /open?api=Cinemeta&url=stremio://item/movie/tt1254207&name=Big Buck Bunny
@@ -1039,6 +1225,10 @@ object DevServer {
                         }
                         out.append("collected=$ok links=${links.size} subs=${subs.size} ${subs.groupingBy { it }.eachCount()}\n")
                         links.take(12).forEach { out.append(" ${it.type} q=${it.quality} ${it.name.take(110)}\n") }
+                        // &play=1: those links in the player, in the order the player sorts them (torrents by seeders, then quality)
+                        if (q["play"] == "1" && links.isNotEmpty()) onEdt {
+                            com.lagradost.desktop.core.Navigator.go(com.lagradost.desktop.core.Route.Player(com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator(links.toList(), emptyList()), 0, null))
+                        }
                     }
                     com.lagradost.desktop.stremio.StremioAddons.addons.forEach { a -> out.append("${if (a.enabled) "on " else "off"} ${a.name} ${a.manifest?.version} catalogs=${a.manifest?.catalogs?.size} stream=${a.manifest?.providesStreams} subs=${a.manifest?.providesSubtitles} ${a.manifestUrl.take(70)}\n") }
                 }
@@ -1068,6 +1258,113 @@ object DevServer {
                     }
                 }
                 ok(ex, "result=$result after ${System.currentTimeMillis() - started} ms")
+            }
+            "/offline" -> {
+                // dev: pretend the internet is gone (/offline?on=1: every web request of the app goes to a port nobody answers) or back (on=0)
+                val on = q["on"] == "1"
+                for (p in listOf("http", "https")) {
+                    if (on) { System.setProperty("$p.proxyHost", "127.0.0.1"); System.setProperty("$p.proxyPort", "9") }
+                    else { System.clearProperty("$p.proxyHost"); System.clearProperty("$p.proxyPort") }
+                }
+                System.setProperty("http.nonProxyHosts", "localhost|127.0.0.1")
+                ok(ex, "offline=$on")
+            }
+            "/torrenton" -> {
+                // dev: what "Turn on and download" in the torrent notice does (the notice is in the player's window, out of /click's reach)
+                com.lagradost.desktop.torrent.TorrentEngine.chooseEnabled(true)
+                com.lagradost.desktop.torrent.TorrentEngine.install { ok -> android.util.Log.i("DevServer", "torrent engine install: $ok") }
+                ok(ex, "installing")
+            }
+            "/support" -> {
+                // dev: the star / donation / news window shown every two days, now
+                onEdt { com.lagradost.desktop.ui.shell.SupportPrompt.show() }
+                ok(ex)
+            }
+            "/download" -> {
+                // dev: downloads as the buttons do. On a title page: /download?start=1 (the film, or the &ep=<n>th episode shown, default the first).
+                // /download = what the downloader says of every download; /download?act=Pause|Resume|Stop&id=<id> ; /download?delete=<id>
+                val dm = com.lagradost.cloudstream3.utils.downloader.VideoDownloadManager
+                val ctx = com.lagradost.desktop.DesktopBootstrap.activity
+                if (q["start"] != null) {
+                    val vm = com.lagradost.desktop.core.Navigator.current.vms.get<com.lagradost.cloudstream3.ui.result.ResultViewModel2>()
+                    val film = (vm.movie.value as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value?.second
+                    val ep = film ?: (vm.episodes.value as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value?.getOrNull(q["ep"]?.toIntOrNull() ?: 0) ?: return ok(ex, "nothing to download on this page")
+                    onEdt { vm.handleAction(com.lagradost.cloudstream3.ui.result.EpisodeClickEvent(com.lagradost.cloudstream3.ui.result.ACTION_DOWNLOAD_EPISODE, ep)) }
+                    return ok(ex, "started id=${ep.id} ${ep.name} (${ep.headerName})")
+                }
+                // /download?url=<address>&name=<n>: a download of that address as a film of its own (the test server's failures: dropped, refused, too big)
+                q["url"]?.let { u ->
+                    val name = q["name"] ?: "Dev download"
+                    val id = (u + name).hashCode() and 0x3fffffff
+                    val ep = com.lagradost.cloudstream3.ui.result.buildResultEpisode(
+                        headerName = name, name = name, episode = 1, data = u, apiName = "Dev", id = id, index = 0,
+                        tvType = com.lagradost.cloudstream3.TvType.Movie, parentId = id + 1,
+                    )
+                    val link = kotlinx.coroutines.runBlocking {
+                        com.lagradost.cloudstream3.utils.newExtractorLink("Dev", name, u, com.lagradost.cloudstream3.utils.ExtractorLinkType.VIDEO)
+                    }
+                    com.lagradost.cloudstream3.utils.downloader.DownloadQueueManager.addToQueue(
+                        com.lagradost.cloudstream3.utils.downloader.DownloadObjects.DownloadQueueItem(
+                            ep, true, name, com.lagradost.cloudstream3.TvType.Movie, null, "Dev", id + 1, u, listOf(link), emptyList(),
+                        ).toWrapper(),
+                    )
+                    return ok(ex, "queued id=$id")
+                }
+                q["why"]?.let { id -> return ok(ex, "${dm.downloadStatus[id.toInt()]} | ${dm.failureReasons[id.toInt()]}") }
+                q["act"]?.let { a -> dm.downloadEvent.invoke(q["id"]!!.toInt() to com.lagradost.cloudstream3.utils.downloader.VideoDownloadManager.DownloadActionType.valueOf(a)); return ok(ex, "$a sent") }
+                q["delete"]?.let { id ->
+                    com.lagradost.cloudstream3.utils.downloader.DownloadQueueManager.cancelDownload(id.toInt())
+                    dm.deleteFilesAndUpdateSettings(ctx, setOf(id.toInt()), kotlinx.coroutines.MainScope())
+                    return ok(ex, "delete asked")
+                }
+                // /download?play=<id>: the saved file is played as a click on its row does
+                q["play"]?.let { id ->
+                    val saved = with(com.lagradost.cloudstream3.utils.DataStore) {
+                        ctx.getKeys(com.lagradost.cloudstream3.utils.DOWNLOAD_EPISODE_CACHE).mapNotNull { k -> ctx.getKey<com.lagradost.cloudstream3.utils.downloader.DownloadObjects.DownloadEpisodeCached>(k) }.firstOrNull { it.id == id.toInt() }
+                    } ?: return ok(ex, "no saved episode $id")
+                    onEdt { com.lagradost.cloudstream3.ui.download.DownloadButtonSetup.handleDownloadClick(com.lagradost.cloudstream3.ui.download.DownloadClickEvent(com.lagradost.cloudstream3.ui.download.DOWNLOAD_ACTION_PLAY_FILE, saved)) }
+                    return ok(ex, "playing ${saved.name} E${saved.episode}")
+                }
+                val sb = StringBuilder()
+                // where a download started now would be saved
+                with(com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement) { sb.append("folder: ${runCatching { ctx.getBasePath().let { it.first?.filePath() + " (setting: " + it.second + ")" } }.getOrElse { it.toString() }}\n") }
+                for ((id, type) in dm.downloadStatus.toMap()) {
+                    val info = runCatching { dm.getDownloadFileInfo(ctx, id) }.getOrNull()
+                    sb.append("$id $type file=${info?.fileLength} of ${info?.totalBytes} ${info?.path}\n")
+                }
+                ok(ex, sb.toString().ifEmpty { "no downloads this run" })
+            }
+            "/boundslog" -> {
+                // dev: every change of place, size or visibility of the app's windows and of the video's own window, sampled every 2 ms for &ms= (default 3000):
+                // /boundslog?ms=4000 starts it (answers at once), then e.g. /playurl?url=..., then /boundslog?get=1 ; what moves when a video starts
+                if (q["get"] != null) return ok(ex, boundsLog.toString())
+                val ms = q["ms"]?.toLongOrNull() ?: 3000L
+                val out = StringBuffer().also { boundsLog = it }
+                val last = HashMap<String, String>()
+                val started = System.nanoTime()
+                Thread {
+                while ((System.nanoTime() - started) / 1_000_000 < ms) {
+                    val now = LinkedHashMap<String, String>()
+                    for (w in java.awt.Window.getWindows()) if (w.isDisplayable) now["${w.javaClass.simpleName}@${Integer.toHexString(System.identityHashCode(w))}"] = "${w.x},${w.y} ${w.width}x${w.height} ${if (w.isVisible) "shown" else "hidden"}"
+                    com.lagradost.desktop.ui.screens.player.NativeVideo.canvas?.let { c -> now["video"] = "${c.x},${c.y} ${c.width}x${c.height} ${if (c.isVisible) "shown" else "hidden"} parent=${c.parent?.let { p -> "${p.x},${p.y} ${p.width}x${p.height} ${if (p.isVisible) "shown" else "hidden"}" }}" }
+                    for ((k, v) in now) if (last[k] != v) { out.append((System.nanoTime() - started) / 1_000_000).append(" ms  ").append(k).append("  ").append(v).append('\n'); last[k] = v }
+                    for (k in last.keys.toList()) if (k !in now) { out.append((System.nanoTime() - started) / 1_000_000).append(" ms  ").append(k).append("  gone\n"); last.remove(k) }
+                    Thread.sleep(2)
+                }
+                }.start()
+                ok(ex, "sampling for $ms ms")
+            }
+            "/clonesite" -> {
+                // dev: Settings > General > Clone site without the dialog: /clonesite?api=Kickassanime&name=Kick2&url=https://example.org (then /apisearch?name=Kick2&q=...)
+                val api = com.lagradost.cloudstream3.APIHolder.allProviders.firstOrNull { it.name.equals(q["api"], true) } ?: return ok(ex, "no provider")
+                val parent = (api as? com.lagradost.desktop.isolate.RemoteMainAPI)?.className ?: api::class.simpleName ?: return ok(ex, "no class name")
+                val site = com.lagradost.cloudstream3.ui.settings.SettingsGeneral.CustomSite(parent, q["name"]!!, q["url"] ?: api.mainUrl, api.lang)
+                val key = com.lagradost.cloudstream3.utils.USER_PROVIDER_API
+                val now = com.lagradost.cloudstream3.CloudStreamApp.getKey<Array<com.lagradost.cloudstream3.ui.settings.SettingsGeneral.CustomSite>>(key)?.toMutableList() ?: mutableListOf()
+                now.add(site)
+                com.lagradost.cloudstream3.CloudStreamApp.setKey(key, now.toTypedArray())
+                com.lagradost.cloudstream3.MainActivity.afterPluginsLoadedEvent.invoke(false)
+                ok(ex, "saved a copy of $parent (${if (api is com.lagradost.desktop.isolate.RemoteMainAPI) "in the sandbox" else "in the app"}) as ${site.name} ${site.url}")
             }
             "/apisearch" -> {
                 // dev: one provider's search by name, with the error if it throws: /apisearch?name=Zinkmovies%20Monster&q=leo
@@ -1132,6 +1429,29 @@ object DevServer {
                 val outcome = com.lagradost.desktop.player.ExternalPlayers.openInMpv(link, "CloudStream test", emptyList(), q["at"]?.toDouble(), exe, q["x"]?.split('|').orEmpty())
                 ok(ex, "ok=${outcome.ok} ${outcome.message ?: ""} mpv=$exe")
             }
+            "/keymap" -> {
+                // dev: the player's shortcuts and speed: /keymap (list), /keymap?add=<action id>&combo=<C S A:keyCode> (says why it was refused), /keymap?remove=..&combo=.., /keymap?reset=all|<action id>
+                val km = com.lagradost.desktop.ui.screens.player.PlayerKeymap
+                val byId = { id: String -> com.lagradost.desktop.ui.screens.player.PlayerAction.entries.first { it.id == id } }
+                val combo = q["combo"]?.let { com.lagradost.desktop.ui.screens.player.KeyCombo.decode(it) }
+                val result = when {
+                    q["add"] != null -> "add: " + (onEdtResult { km.add(byId(q["add"]!!), combo!!) } ?: "added")
+                    q["remove"] != null -> { onEdtResult { km.remove(byId(q["remove"]!!), combo!!) }; "removed" }
+                    q["reset"] == "all" -> { onEdtResult { km.resetAll() }; "reset all" }
+                    q["reset"] != null -> { onEdtResult { km.reset(byId(q["reset"]!!)) }; "reset" }
+                    else -> ""
+                }
+                val list = com.lagradost.desktop.ui.screens.player.PlayerAction.entries.joinToString("\n") { a -> "${a.id} [${a.group.title}]: " + km.keysOf(a).joinToString(", ") { it.label + " (" + it.encode() + ")" } + if (km.isDefault(a)) "" else "  *changed" }
+                val speed = com.lagradost.desktop.ui.screens.player.PlayerSession.active?.let { "speed=${it.speed} boosting=${it.boosting}" } ?: "no player"
+                ok(ex, "$result\n$speed\n$list")
+            }
+            "/energytest" -> {
+                // dev: hand a link to Energy Media Player the way its action does: /energytest?url=https://...mp4&ref=https://site/ (ref: goes through the header server)
+                val ref = q["ref"]
+                val link = kotlinx.coroutines.runBlocking { com.lagradost.cloudstream3.utils.newExtractorLink("test", "test", q["url"]!!) { if (ref != null) this.referer = ref } }
+                val outcome = com.lagradost.desktop.player.ExternalPlayers.openInEnergy(link, q["title"] ?: "CloudStream test")
+                ok(ex, "ok=${outcome.ok} ${outcome.message ?: ""} installed=${com.lagradost.desktop.player.ExternalPlayers.energyInstalled()} needsHeaders=${com.lagradost.desktop.player.ExternalPlayers.needsHeaders(link)}")
+            }
             "/vlctest" -> {
                 // dev: hand a link to VLC the way the VLC action does: /vlctest?url=https://...mp4 (VLC opens; it quits itself after 4 s)
                 val link = kotlinx.coroutines.runBlocking { com.lagradost.cloudstream3.utils.newExtractorLink("test", "test", q["url"]!!) {} }
@@ -1166,6 +1486,8 @@ object DevServer {
             "/cfgate" -> {
                 // dev: what the Cloudflare gate thinks of an extension: /cfgate?api=AnimePahe
                 val gate = com.lagradost.desktop.runtime.web.CloudflareGate
+                // /cfgate?fake=<host>: a pretend solve of 25 s, to look at the corner chip
+                q["fake"]?.let { h -> val solve = gate.beginSolve(h) {}; Thread { Thread.sleep(25_000); gate.endSolve(solve) }.apply { isDaemon = true }.start(); return ok(ex, "pretend solve of $h") }
                 val api = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(q["api"]!!)
                 val host = api?.let { runCatching { java.net.URI(it.mainUrl).host }.getOrNull() }
                 ok(ex, "active=${gate.activeApis()} host=$host apisOfHost=${host?.let { gate.apisOfHost(it) }} apisOfLoader=${api?.let { gate.apisOfLoader(it.javaClass.classLoader) }} inUseHost=${host?.let { gate.inUseHost(it) }} inUseOwner=${api?.let { gate.inUseOwner(it.javaClass) }} allowsSolving=${host?.let { gate.allowsSolving(it) }}")
@@ -1188,6 +1510,58 @@ object DevServer {
                     com.lagradost.desktop.core.Navigator.go(com.lagradost.desktop.core.Route.Player(com.lagradost.cloudstream3.ui.player.ExtractorLinkGenerator(listOf(link), emptyList()), 0, null))
                 }
                 ok(ex)
+            }
+            "/drop" -> {
+                // dev: what a drop of files does (the drag itself can not be made here): /drop?file=C:/a.mp4|C:/b.srt ; /drop?text=<link>
+                val files = q["file"]?.split('|')?.map { java.io.File(it) }
+                var done = false
+                onEdt { done = if (files != null) com.lagradost.desktop.ui.DropOpen.openFiles(files) else com.lagradost.desktop.ui.DropOpen.openText(q["text"] ?: "") }
+                ok(ex, done.toString())
+            }
+            "/torrentdl" -> {
+                // dev: what a torrent download reads: /torrentdl?magnet=<magnet>&mb=4 asks the engine for the address (TorrentEngine.downloadLink),
+                // reads the first &mb= MB of it as the downloader would, then lets go of the torrent
+                val out = kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                    val started = System.currentTimeMillis()
+                    runCatching {
+                        val src = com.lagradost.cloudstream3.utils.newExtractorLink("dev", "dev", q["magnet"]!!, com.lagradost.cloudstream3.utils.ExtractorLinkType.MAGNET)
+                        val local = com.lagradost.desktop.torrent.TorrentEngine.downloadLink(src)
+                        try {
+                            val want = (q["mb"]?.toLongOrNull() ?: 4L) * 1024 * 1024
+                            val c = java.net.URL(local.url).openConnection() as java.net.HttpURLConnection
+                            c.setRequestProperty("Range", "bytes=0-${want - 1}")
+                            val total = c.getHeaderField("Content-Range") ?: c.getHeaderField("Content-Length")
+                            var read = 0L
+                            c.inputStream.use { s -> val b = ByteArray(65536); while (read < want) { val n = s.read(b); if (n < 0) break; read += n } }
+                            "address ${local.url}\nHTTP ${c.responseCode} size $total\nread ${read / 1024} KB in ${System.currentTimeMillis() - started} ms"
+                        } finally { com.lagradost.desktop.torrent.TorrentEngine.downloadDone(local) }
+                    }.getOrElse { "failed: $it" }
+                }
+                ok(ex, out)
+            }
+            "/torrents" -> {
+                // dev: the torrent picker of a title: /torrents?q=Overgeared&ep=6
+                onEdt { com.lagradost.desktop.ui.screens.details.TorrentPicker.show(q["q"] ?: "Overgeared", q["ep"]?.toIntOrNull(), q["poster"], null, season = q["season"]?.toIntOrNull()) }
+                ok(ex)
+            }
+            "/sandboxstats" -> {
+                // dev: how much memory the extension sandbox's program uses
+                ok(ex, kotlinx.coroutines.runBlocking { com.lagradost.desktop.isolate.IsolatedHost.call("stats", com.lagradost.cloudstream3.mapper.createObjectNode(), 20_000) }.toString())
+            }
+            "/sandboxtrace" -> {
+                // dev (run with -Dcloudstream.workerprobe=1): what a site sees of the app's own requests and of the sandbox's: /sandboxtrace?url=https://www.cloudflare.com/cdn-cgi/trace
+                val url = q["url"] ?: "https://www.cloudflare.com/cdn-cgi/trace"
+                val mine = kotlinx.coroutines.runBlocking { runCatching { com.lagradost.cloudstream3.app.get(url).text }.getOrElse { it.toString() } }
+                val theirs = kotlinx.coroutines.runBlocking { com.lagradost.desktop.isolate.IsolatedHost.call("probe", com.lagradost.cloudstream3.mapper.createObjectNode().put("trace", url), 60_000) }
+                ok(ex, "APP:\n$mine\nSANDBOX:\n${theirs.get("trace")?.asText()}")
+            }
+            "/sandboxweb" -> {
+                // dev (run with -Dcloudstream.workerprobe=1): a browser view built in the extension sandbox, as an extension builds one, optionally shown in a dialog:
+                // /sandboxweb?url=http://localhost:8899/page&seconds=20 answers with what the extension in the sandbox saw
+                com.lagradost.desktop.isolate.RemoteBrowserHost.owns = { true }
+                val body = com.lagradost.cloudstream3.mapper.createObjectNode().put("webUrl", q["url"]).put("webAs", "dev-probe").put("webDialogSeconds", q["seconds"]?.toIntOrNull() ?: 0)
+                Thread({ val answer = runCatching { kotlinx.coroutines.runBlocking { com.lagradost.desktop.isolate.IsolatedHost.call("probe", body, 150_000) }.toString() }.getOrElse { it.toString() }; android.util.Log.i("sandboxweb", "result: $answer") }, "sandboxweb").apply { isDaemon = true }.start()
+                ok(ex, "started: the answer is in the log (sandboxweb)")
             }
             "/playurls" -> {
                 // dev: several plain links as the sources of one video, best first: /playurls?urls=http://a.mp4%7Chttp://b.mp4&names=One%7CTwo
@@ -1296,6 +1670,26 @@ object DevServer {
                 onEdt { showing = shown?.isShowing() == true; if (showing) shown?.dismiss() }
                 ok(ex, "shown=$showing cancelled=$cancelled")
             }
+            "/addrepo" -> {
+                // dev: save a repository without the dialog and read it once: /addrepo?url=...&name=...
+                val url = q["url"]!!
+                val out = kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                    com.lagradost.cloudstream3.plugins.RepositoryManager.addRepository(com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData(null, q["name"] ?: url, url))
+                    val list = com.lagradost.cloudstream3.plugins.RepositoryManager.getRepoPlugins(com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData(null, q["name"] ?: url, url))
+                    "plugins=${list?.size} problem=${com.lagradost.cloudstream3.plugins.RepositoryManager.problems[url]}"
+                }
+                ok(ex, out)
+            }
+            "/picture" -> {
+                // dev: one picture through the app's picture loader: /picture?url=... ; prints the result, the reason of a failure and the time
+                val started = System.currentTimeMillis()
+                val out = kotlinx.coroutines.runBlocking {
+                    val loader = coil3.SingletonImageLoader.get(coil3.PlatformContext.INSTANCE)
+                    val r = loader.execute(coil3.request.ImageRequest.Builder(coil3.PlatformContext.INSTANCE).data(q["url"]!!).memoryCachePolicy(coil3.request.CachePolicy.DISABLED).build())
+                    if (r is coil3.request.ErrorResult) "error ${r.throwable.javaClass.simpleName}: ${r.throwable.message}" else "ok ${r.image?.width}x${r.image?.height}"
+                }
+                ok(ex, "$out in ${System.currentTimeMillis() - started} ms")
+            }
             "/cfkiller" -> {
                 // dev: one request through the app's built-in Cloudflare handler (the one many extensions use as `interceptor = CloudflareKiller()`: a
                 // hidden browser, no dialog, no click): /cfkiller?url=https://animepahe.pw/api?m=search&q=naruto ; prints the status, the time and the start of the body
@@ -1347,6 +1741,18 @@ object DevServer {
                 com.lagradost.desktop.platform.WinChrome.toggleMaximized(q["on"] != "0")
                 ok(ex)
             }
+            "/quality" -> {
+                // dev: the player's qualities as the menu lists them (current marked), /quality?pick=<id> picks one like the menu
+                val s = com.lagradost.desktop.ui.screens.player.PlayerSession.active ?: return ok(ex, "no player")
+                q["pick"]?.let { id -> onEdt { s.videoTracks().firstOrNull { it.id == id }?.let { s.selectVideo(it) } } }
+                val cur = s.currentVideo()?.id
+                ok(ex, s.videoTracks().joinToString("\n") { (if (it.id == cur) "* " else "  ") + "${it.id} ${it.label} ${it.height}" })
+            }
+            "/pretendmax" -> {
+                // dev: the window acts maximized without being maximized (title bar hidden, revealed at the top edge): /pretendmax?on=1
+                onEdt { com.lagradost.desktop.platform.WinChrome.devPretendMaximized(q["on"] == "1") }
+                ok(ex)
+            }
             "/pointer" -> {
                 // dev: pretend the pointer is at window pixel (x, y) for the auto-hiding window bar: /pointer?x=900&y=2 ; /pointer?off=1 goes back to the real one
                 com.lagradost.desktop.platform.WinChrome.debugPointer = if (q["off"] != null) null else intArrayOf(q["x"]!!.toInt(), q["y"]!!.toInt())
@@ -1379,6 +1785,28 @@ object DevServer {
                 Thread.sleep(1500)
                 ok(ex, com.lagradost.desktop.runtime.web.WebCookies.all().joinToString("\n") { it.domain + "|" + it.name + "|" + it.path + "|" + it.value.take(12) })
             }
+            "/okget" -> {
+                // dev: a request from the app's own HTTP client with the browser's cookies and User-Agent (is a Cloudflare pass usable outside the browser?):
+                // /okget?url=https://animepahe.pw/&tls=jdk|app&h2=0
+                val url = q["url"]!!
+                val base = com.lagradost.cloudstream3.app.baseClient
+                val client = base.newBuilder().apply {
+                    if (q["tls"] == "jdk") {
+                        val ctx = javax.net.ssl.SSLContext.getInstance("TLS", "SunJSSE").apply { init(null, null, null) }
+                        val tm = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm()).apply { init(null as java.security.KeyStore?) }.trustManagers[0] as javax.net.ssl.X509TrustManager
+                        sslSocketFactory(ctx.socketFactory, tm)
+                    }
+                    if (q["h2"] == "0") protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+                    q["ip"]?.let { v -> dns(object : okhttp3.Dns { override fun lookup(hostname: String) = okhttp3.Dns.SYSTEM.lookup(hostname).filter { if (v == "4") it is java.net.Inet4Address else it is java.net.Inet6Address } }) }
+                }.build()
+                val ua = q["ua"] ?: com.lagradost.desktop.runtime.web.WebRuntime.defaultUserAgent
+                val cookie = com.lagradost.desktop.runtime.web.WebCookies.header(url)?.let { c -> if (q["only"] == "cf") c.split("; ").filter { it.startsWith("cf_clearance=") }.joinToString("; ") else c }
+                val req = okhttp3.Request.Builder().url(url).header("User-Agent", ua).apply { if (q["ext"] != null) { header("accept-language", "en-US,en;q=0.9"); if ("r" in q["ext"]!!) header("referer", "https://animepahe.pw/"); if ("c" in q["ext"]!!) header("Cache-Control", "max-age=0") } }.apply { if (q["ch"] == "1") { header("sec-ch-ua", "\"Chromium\";v=\"158\", \"Microsoft Edge\";v=\"158\", \"Not/A)Brand\";v=\"99\""); header("sec-ch-ua-mobile", "?0"); header("sec-ch-ua-platform", "\"Windows\""); header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"); header("Accept-Language", "en-US,en;q=0.9"); header("Sec-Fetch-Dest", "document"); header("Sec-Fetch-Mode", "navigate"); header("Sec-Fetch-Site", "none"); header("Upgrade-Insecure-Requests", "1") } }.apply { cookie?.let { header("Cookie", it) } }.build()
+                val out = runCatching {
+                    client.newCall(req).execute().use { r -> "code=${r.code} protocol=${r.protocol} tls=${r.handshake?.tlsVersion} cipher=${r.handshake?.cipherSuite} mitigated=${r.header("cf-mitigated")} title=${Regex("<title>([^<]*)").find(r.body.string())?.groupValues?.get(1)}" }
+                }.getOrElse { "error $it" }
+                ok(ex, "$out\nua=$ua\nclearance=${cookie?.contains("cf_clearance=") == true} provider=${javax.net.ssl.SSLContext.getDefault().provider.name}")
+            }
             "/cookietest" -> {
                 // dev: what a plugin login sees: a WebView page sets a cookie, onPageFinished reads it with CookieManager.getCookie (UI thread)
                 val url = q["url"] ?: "https://httpbin.org/cookies/set?ui=test${System.currentTimeMillis() % 100000}"
@@ -1388,6 +1816,12 @@ object DevServer {
                     wv.getSettings().setJavaScriptEnabled(true)
                     wv.setWebViewClient(object : android.webkit.WebViewClient() {
                         override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
+                            // &js=<script>: runs it, waits 3 s, answers with the page title (a permission test sets it: getUserMedia -> "denied:NotAllowedError")
+                            q["js"]?.let { js ->
+                                view?.evaluateJavascript(js, null)
+                                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ view?.evaluateJavascript("document.title") { t -> result.complete("title=$t"); view.destroy() } }, 3000)
+                                return
+                            }
                             val c = android.webkit.CookieManager.getInstance().getCookie(url)
                             val jar = com.lagradost.desktop.runtime.web.WebCookies.all().joinToString { it.domain + "|" + it.name + "|" + it.path }
                             result.complete("page=$url cookie=$c jar=[$jar] webview2=${com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2}")
@@ -1415,12 +1849,14 @@ object DevServer {
                     q["anime4k"]?.let { v -> a.upscaler = if (v == "true") com.lagradost.desktop.ui.fluent.Upscaler.Anime4kA else com.lagradost.desktop.ui.fluent.Upscaler.Off }
                     q["upscaler"]?.let { v -> a.upscaler = com.lagradost.desktop.ui.fluent.Upscaler.entries.firstOrNull { it.name.equals(v, true) } ?: com.lagradost.desktop.ui.fluent.Upscaler.Off }
                     q["blend"]?.let { v -> com.lagradost.desktop.ui.screens.player.blendDebug = v }
-                    // &theme=midnight (a theme id), &glow=false, &mode=Light|Dark|System
+                    // &theme=midnight (a theme id), &glow=false, &mode=Light|Dark|System, &rawtitles=true|false, &autoplaytrailers=true|false
                     q["theme"]?.let { v -> a.theme = v }
                     q["glow"]?.let { v -> a.themeGlow = v == "true" }
+                    q["rawtitles"]?.let { v -> a.showRawTitles = v == "true" }
+                    q["autoplaytrailers"]?.let { v -> a.autoPlayTrailers = v == "true" }
                     q["mode"]?.let { v -> com.lagradost.desktop.ui.fluent.FluentSettings.themeMode = com.lagradost.desktop.ui.fluent.ThemeMode.valueOf(v) }
                 }
-                ok(ex, "nav=${a.navPosition} style=${a.navStyle} radius=${a.cornerRadius} backdrop=${a.backdrop} player=${a.playerStyle} scale=${a.uiScale}")
+                ok(ex, "nav=${a.navPosition} style=${a.navStyle} radius=${a.cornerRadius} backdrop=${a.backdrop} player=${a.playerStyle} scale=${a.uiScale} rawTitles=${a.showRawTitles} autoPlayTrailers=${a.autoPlayTrailers}")
             }
             "/upscaler" -> {
                 // dev: the player's Upscaling menu: /upscaler?mode=Fsr (Off, Sharp, Quality, Fsr, Anime4kA, Anime4kB, Anime4kC, Anime4kAHq); the same as a click there
@@ -1438,12 +1874,16 @@ object DevServer {
                 val wanted = q["link"]!!
                 val api = com.lagradost.cloudstream3.APIHolder.apis.firstOrNull { it.name.lowercase().contains(providerName) } ?: return ok(ex, "no provider")
                 val found = kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
-                    for (page in api.mainPage.take(3)) {
-                        val home = runCatching { api.getMainPage(1, com.lagradost.cloudstream3.MainPageRequest(page.name, page.data, page.horizontalImages)) }.getOrNull() ?: continue
-                        for (item in home.items.flatMap { it.list }.take(20)) {
+                    // &q=<text>: the first search results instead of the main page (series too: their first episode)
+                    val searched = q["q"]?.let { text -> runCatching { api.search(text, 1)?.items?.take(5) }.getOrNull() }
+                    for (page in if (searched != null) listOf(null) else api.mainPage.take(3)) {
+                        val items = searched ?: page?.let { p -> runCatching { api.getMainPage(1, com.lagradost.cloudstream3.MainPageRequest(p.name, p.data, p.horizontalImages)) }.getOrNull()?.items?.flatMap { it.list }?.take(20) } ?: continue
+                        for (item in items) {
                             val data = when (val r = runCatching { api.load(item.url) }.getOrNull()) {
                                 is com.lagradost.cloudstream3.LiveStreamLoadResponse -> r.dataUrl
                                 is com.lagradost.cloudstream3.MovieLoadResponse -> r.dataUrl
+                                is com.lagradost.cloudstream3.TvSeriesLoadResponse -> r.episodes.firstOrNull()?.data
+                                is com.lagradost.cloudstream3.AnimeLoadResponse -> r.episodes.values.flatten().firstOrNull()?.data
                                 else -> null
                             } ?: continue
                             val links = java.util.Collections.synchronizedList(ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>())
@@ -1611,13 +2051,13 @@ object DevServer {
                 q["inplace"]?.let { v -> com.lagradost.desktop.ui.screens.player.PlayerSession.active?.let { s -> onEdt { s.setSecondaryInPlace(v == "1") } } }
                 // dev: /player?seekto=<ms> seeks the playing video as a click on the seek bar would (a live channel: inside its window)
                 q["seekto"]?.toLongOrNull()?.let { ms -> val session = com.lagradost.desktop.ui.screens.player.PlayerSession.active; onEdt { session?.seekTo(ms) } }
-                q["hold"]?.let { v -> com.lagradost.desktop.ui.screens.player.PlayerDev.hold = v == "1" }
-                q["menu"]?.let { v -> com.lagradost.desktop.ui.screens.player.PlayerDev.menu = v }
-                q["seekhover"]?.let { v -> com.lagradost.desktop.ui.screens.player.PlayerDev.seekHover = v.toFloatOrNull()?.takeIf { it >= 0f } }
+                q["hold"]?.let { v -> onEdt { com.lagradost.desktop.ui.screens.player.PlayerDev.hold = v == "1" } }
+                q["menu"]?.let { v -> onEdt { com.lagradost.desktop.ui.screens.player.PlayerDev.menu = v } }
+                q["seekhover"]?.let { v -> onEdt { com.lagradost.desktop.ui.screens.player.PlayerDev.seekHover = v.toFloatOrNull()?.takeIf { it >= 0f } } }
                 // dev: artwork and story for the pause screen of a plain link (it has no title page): /player?logo=<url>&plot=<text>
                 q["logo"]?.let { com.lagradost.desktop.ui.screens.player.PlayerDev.pauseLogo = it.takeIf { v -> v.isNotBlank() } }
                 q["plot"]?.let { com.lagradost.desktop.ui.screens.player.PlayerDev.pausePlot = it.takeIf { v -> v.isNotBlank() } }
-                q["pausenow"]?.let { com.lagradost.desktop.ui.screens.player.PlayerDev.pauseNow = it == "1" }
+                q["pausenow"]?.let { v -> onEdt { com.lagradost.desktop.ui.screens.player.PlayerDev.pauseNow = v == "1" } }
                 // dev: /player?perf=0..3 sets the step of the performance governor by hand; the answer line has its last note
                 q["perf"]?.toIntOrNull()?.let { com.lagradost.desktop.player.PlaybackGovernor.force(it) }
                 q["stamp"]?.let { type -> com.lagradost.desktop.ui.screens.player.PlayerSession.active?.debugStamp(com.lagradost.cloudstream3.utils.videoskip.SkipType.valueOf(type), q["from"]?.toLong() ?: 0L, q["to"]?.toLong() ?: 60_000L) }
@@ -1626,7 +2066,8 @@ object DevServer {
                 val dev = com.lagradost.desktop.ui.screens.player.PlayerDev
                 ok(ex, (com.lagradost.desktop.ui.screens.player.PlayerSession.active?.debugLine() ?: "no player page") +
                     " controls=${dev.controlsShown} pokes=${dev.pokes} overControls=${dev.overControls} pip=${com.lagradost.desktop.platform.WinChrome.pip}" +
-                    " governor=${com.lagradost.desktop.player.PlaybackGovernor.level}/${com.lagradost.desktop.ui.screens.player.PlayerSession.active?.governor?.lastNote}")
+                    " governor=${com.lagradost.desktop.player.PlaybackGovernor.level}/${com.lagradost.desktop.ui.screens.player.PlayerSession.active?.governor?.lastNote}" +
+                    " guard=[${com.lagradost.desktop.ui.screens.player.ControlsGuard.summary()}] nativeBroken=${com.lagradost.desktop.ui.screens.player.NativeVideo.broken} pinned=${dev.pinned}")
             }
             "/tlsinfo" -> {
                 // dev: which TLS stack and HTTP version the app's client and a plain OkHttp client get

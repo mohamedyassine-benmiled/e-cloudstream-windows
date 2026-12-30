@@ -6,8 +6,8 @@ import androidx.annotation.AnyThread
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.debugWarning
 import com.lagradost.cloudstream3.mvvm.safe
-import com.lagradost.nicehttp.Requests.Companion.await
 import com.lagradost.nicehttp.cookies
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import okhttp3.Headers
 import okhttp3.Interceptor
@@ -23,22 +23,16 @@ class CloudflareKiller : Interceptor {
         private val ERROR_CODES = listOf(403, 503)
         private val CLOUDFLARE_SERVERS = listOf("cloudflare-nginx", "cloudflare")
         fun parseCookieMap(cookie: String): Map<String, String> {
-            return cookie.split(";").associate {
-                val split = it.split("=")
-                (split.getOrNull(0)?.trim() ?: "") to (split.getOrNull(1)?.trim() ?: "")
+            return cookie.split(";").associate { entry ->
+                val eq = entry.indexOf('=')
+                val name = if (eq >= 0) entry.substring(0, eq).trim() else ""
+                val value = if (eq >= 0) entry.substring(eq + 1).trim() else ""
+                name to value
             }.filter { it.key.isNotBlank() && it.value.isNotBlank() }
         }
     }
 
-    init {
-        // Needs to clear cookies between sessions to generate new cookies.
-        safe {
-            // This can throw an exception on unsupported devices :(
-            CookieManager.getInstance().removeAllCookies(null)
-        }
-    }
-
-    val savedCookies: MutableMap<String, Map<String, String>> = mutableMapOf()
+    val savedCookies: MutableMap<String, Map<String, String>> = java.util.concurrent.ConcurrentHashMap()
 
     /**
      * Gets the headers with cookies, webview user agent included!
@@ -71,7 +65,28 @@ class CloudflareKiller : Interceptor {
                 }
             }
             else -> {
-                return@runBlocking proceed(request, cookies)
+                val response = proceed(request, cookies)
+                if (!(response.header("Server") in CLOUDFLARE_SERVERS && response.code in ERROR_CODES)) {
+                    return@runBlocking response
+                }
+                savedCookies.remove(request.url.host, cookies)
+                cookies["cf_clearance"]?.let { staleClearance ->
+                    safe {
+                        com.lagradost.desktop.runtime.web.WebCookies.dropCloudflareCookies(
+                            request.url.host,
+                            onlyClearance = true,
+                            onlyValue = staleClearance,
+                        )
+                    }
+                }
+                if (!com.lagradost.desktop.runtime.web.CloudflareGate.allowsSolving(request.url.host)) {
+                    return@runBlocking response
+                }
+                response.close()
+                bypassCloudflare(request)?.let {
+                    Log.d(TAG, "Succeeded bypassing cloudflare: ${request.url}")
+                    return@runBlocking it
+                }
             }
         }
 
@@ -105,16 +120,21 @@ class CloudflareKiller : Interceptor {
 
         val headers =
             getHeaders(request.headers.toMap() + userAgentMap, cookies + request.cookies)
+        // Not await(): that queues the call on the dispatcher this request already has a place
+        // on, and with requests to the host waiting here none of the queued calls can ever start.
         return app.baseClient.newCall(
             request.newBuilder()
                 .headers(headers)
                 .build()
-        ).await()
+        ).execute()
     }
+
+    internal var resolveChallengeForTest: (suspend (WebViewResolver, String) -> Unit)? = null
 
     private suspend fun bypassCloudflare(request: Request): Response? {
         val url = request.url.toString()
 
+        var solve: com.lagradost.desktop.runtime.web.CloudflareGate.Solve? = null
         // If no cookies then try to get them
         // Remove this if statement if cookies expire
         if (!trySolveWithSavedCookies(request)) {
@@ -127,22 +147,71 @@ class CloudflareKiller : Interceptor {
                 // Cannot use okhttp (i think intercepting cookies fails which causes the issues)
                 useOkhttp = false,
                 // Match every url for the requestCallBack
-                additionalUrls = listOf(Regex("."))
+                additionalUrls = listOf(Regex(".")),
+                // desktop: a check nobody sees ends at CloudflareGate.UNATTENDED_MS, one shown to the user in a window may take minutes (CheckWindow ends it)
+                timeout = com.lagradost.desktop.net.CheckWindow.ATTENDED_MS + 60_000,
             )
             // the bar with a Cancel button shows while the page works (see CloudflareGate)
-            val solve = com.lagradost.desktop.runtime.web.CloudflareGate.beginSolve(request.url.host) { resolver.cancel() }
+            val activeSolve = com.lagradost.desktop.runtime.web.CloudflareGate.beginSolve(request.url.host) { resolver.cancel() }
+            solve = activeSolve
+            // desktop: the page's own requests are seen on the browser's thread, where the browser's cookies can not be waited for, so the check
+            // there never saw the pass: a passed check was waited on for the whole time limit and the site then counted as failed (measured: a
+            // check passed after 6 s, given up at 25 s). The cookies are looked at from here instead, and a pass is tried on the request itself
+            // before it is believed (a check page hands out a cookie before it is through: such a one is not taken, the page works on).
+            var passed: Response? = null
+            val watcher = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                var tried: String? = null
+                while (true) {
+                    kotlinx.coroutines.delay(400)
+                    if (!trySolveWithSavedCookies(request)) continue
+                    val cookies = savedCookies[request.url.host] ?: continue
+                    val clearance = cookies["cf_clearance"]
+                    if (clearance == tried) { savedCookies.remove(request.url.host); continue }
+                    tried = clearance
+                    val answer = runCatching { proceed(request, cookies) }.getOrNull()
+                    if (answer != null && !(answer.header("Server") in CLOUDFLARE_SERVERS && answer.code in ERROR_CODES)) {
+                        passed = answer
+                        resolver.cancel()
+                        return@launch
+                    }
+                    answer?.close()
+                    savedCookies.remove(request.url.host)
+                }
+            }
+            // desktop: a check that does not pass by itself is shown to the user (a box to tick), and ended when nobody can see it. In the sandbox the
+            // page is the app's, and so is this (IsolatedHost.webview)
+            val window = if (WebViewResolver.remote != null) null else kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                com.lagradost.desktop.net.CheckWindow.supervise(url, request.url.host, null, stop = { resolver.cancel() })
+            }
             try {
-                resolver.resolveUsingWebView(
-                    url
-                ) {
-                    trySolveWithSavedCookies(request)
+                val testResolver = resolveChallengeForTest
+                if (testResolver != null) {
+                    testResolver(resolver, url)
+                } else {
+                    resolver.resolveUsingWebView(
+                        url
+                    ) {
+                        false
+                    }
                 }
             } finally {
-                com.lagradost.desktop.runtime.web.CloudflareGate.endSolve(solve)
+                watcher.cancel()
+                window?.cancel()
+                com.lagradost.desktop.runtime.web.CloudflareGate.endSolve(activeSolve)
             }
+            watcher.join()
+            passed?.let { return it }
+            // the last look, with the page gone
+            if (savedCookies[request.url.host] == null) trySolveWithSavedCookies(request)
         }
 
-        val cookies = savedCookies[request.url.host] ?: return null
+        val cookies = savedCookies[request.url.host] ?: run {
+            if (WebViewResolver.remote == null) {
+                solve?.let { com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(it) }
+                    ?: com.lagradost.desktop.runtime.web.CloudflareGate.markFailed(request.url.host)
+            }
+            return null
+        }
         return proceed(request, cookies)
     }
 }

@@ -357,6 +357,7 @@ open class View : Drawable.Callback {
     private var mMeasuredWidth = 0
     private var mMeasuredHeight = 0
     private var mAttached = false
+    private var mWindowToken: android.os.IBinder? = null
 
     /** The Compose node rendering this view (renderer), told about frame changes */
     @JvmField
@@ -384,6 +385,7 @@ open class View : Drawable.Callback {
     private var mViewTreeObserver: ViewTreeObserver? = null
     private var mAnimator: ViewPropertyAnimator? = null
     private var mAnimation: android.view.animation.Animation? = null
+    private var mStateListAnimator: android.animation.StateListAnimator? = null
 
     // ---------------------------------------------------------------- basic properties
     fun getContext(): Context = mContext
@@ -1304,8 +1306,8 @@ open class View : Drawable.Callback {
     open fun isHardwareAccelerated(): Boolean = true
     open fun isAttachedToWindow(): Boolean = mAttached
     open fun isLaidOut(): Boolean = mIsLaidOut
-    open fun getWindowToken(): android.os.IBinder? = null
-    open fun getApplicationWindowToken(): android.os.IBinder? = null
+    open fun getWindowToken(): android.os.IBinder? = if (mAttached) getRootView().mWindowToken else null
+    open fun getApplicationWindowToken(): android.os.IBinder? = getWindowToken()
     open fun getDisplay(): Display? = null
     open fun getWindowVisibility(): Int = if (mAttached) VISIBLE else GONE
     open fun hasWindowFocus(): Boolean = mAttached
@@ -1338,6 +1340,12 @@ open class View : Drawable.Callback {
 
     open fun animate(): ViewPropertyAnimator = mAnimator ?: ViewPropertyAnimator(this).also { mAnimator = it }
 
+    open fun getStateListAnimator(): android.animation.StateListAnimator? = mStateListAnimator
+
+    open fun setStateListAnimator(stateListAnimator: android.animation.StateListAnimator?) {
+        mStateListAnimator = stateListAnimator
+    }
+
     open fun bringToFront() {
         (mParent as? ViewGroup)?.bringChildToFront(this)
     }
@@ -1357,6 +1365,7 @@ open class View : Drawable.Callback {
     open fun dispatchAttachedToWindow() {
         if (mAttached) return
         mAttached = true
+        if (mParent == null && mWindowToken == null) mWindowToken = android.os.Binder()
         // merge a floating tree observer into the window's one
         val floating = mViewTreeObserver
         if (floating != null && mParent != null) {
@@ -1368,18 +1377,22 @@ open class View : Drawable.Callback {
             for ((action, delay) in queue) if (delay > 0) postDelayed(action, delay) else post(action)
         }
         onAttachedToWindow()
+        onWindowVisibilityChanged(VISIBLE)
         for (l in mAttachStateListeners.toList()) l.onViewAttachedToWindow(this)
     }
 
     open fun dispatchDetachedFromWindow() {
         if (!mAttached) return
+        onWindowVisibilityChanged(GONE)
         onDetachedFromWindow()
         for (l in mAttachStateListeners.toList()) l.onViewDetachedFromWindow(this)
         mAttached = false
+        if (mParent == null) mWindowToken = null
     }
 
     protected open fun onAttachedToWindow() {}
     protected open fun onDetachedFromWindow() {}
+    protected open fun onWindowVisibilityChanged(visibility: Int) {}
     protected open fun onFinishInflate() {}
 
     /** Called by LayoutInflater after children were added */

@@ -2,16 +2,10 @@ package com.lagradost.cloudstream3.ui.home
 
 import android.os.Build
 import androidx.lifecycle.LiveData
-import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.MediatorLiveData
-import com.lagradost.desktop.resume.NativeContinueWatching
-import com.lagradost.desktop.resume.NativeResumeNotice
-import com.lagradost.desktop.resume.NativeResumeShelf
-import com.lagradost.desktop.resume.belongsToHomeProvider
-import com.lagradost.cloudstream3.resume.ResumeListState
+import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.lagradost.cloudstream3.APIHolder.apis
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.context
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
@@ -22,8 +16,6 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.SearchResponse
-import com.lagradost.cloudstream3.amap
-import com.lagradost.cloudstream3.isMovieType
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.debugAssert
 import com.lagradost.cloudstream3.mvvm.debugWarning
@@ -58,10 +50,18 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper.getLastWatched
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getResultWatchState
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getViewPos
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
+import com.lagradost.desktop.resume.NativeContinueWatching
+import com.lagradost.desktop.resume.NativeResumeExtras
+import com.lagradost.desktop.resume.NativeResumeShelf
+import com.lagradost.desktop.resume.belongsToHomeProvider
+import com.lagradost.desktop.resume.hasHomeRow
+import com.lagradost.desktop.ui.fluent.Appearance
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.util.EnumSet
 import java.util.concurrent.CopyOnWriteArrayList
@@ -71,22 +71,14 @@ class HomeViewModel : ViewModel() {
         /** desktop: how many titles the banner of Home rotates through (the Android app has three) */
         const val BANNER_TITLES = 8
 
-        /** the banner is posted after this long with what is loaded, if at least [BANNER_MIN] titles are; never later than [BANNER_HARD_MS] */
-        private const val BANNER_SOFT_MS = 5_000L
-        private const val BANNER_HARD_MS = 15_000L
-        private const val BANNER_MIN = 3
-
-        /** how long the first slides' TMDB artwork is waited for before the banner is posted */
-        private const val BANNER_ART_MS = 1_500L
-
-        suspend fun getResumeWatching(): List<DataStoreHelper.ResumeWatchingResult>? {
-            val resumeWatching = withContext(Dispatchers.IO) {
-                getAllResumeStateIds()?.mapNotNull { id ->
+        suspend fun getResumeWatching(): List<DataStoreHelper.ResumeWatchingResult>? =
+            withContext(Dispatchers.IO) {
+                val resumeWatching = getAllResumeStateIds()?.mapNotNull { id ->
+                    ensureActive()
                     getLastWatched(id)
-                }?.sortedBy { -it.updateTime }
-            }
-            val resumeWatchingResult = withContext(Dispatchers.IO) {
+                }?.sortedByDescending { it.updateTime }
                 resumeWatching?.mapNotNull { resume ->
+                    ensureActive()
                     val headerCache = getKey<DownloadObjects.DownloadHeaderCached>(
                         DOWNLOAD_HEADER_CACHE,
                         resume.parentId.toString()
@@ -125,8 +117,6 @@ class HomeViewModel : ViewModel() {
                     )
                 }
             }
-            return resumeWatchingResult
-        }
     }
 
     fun deleteResumeWatching() {
@@ -139,7 +129,7 @@ class HomeViewModel : ViewModel() {
         loadStoredData()
     }
 
-    var repo: APIRepository? = null
+    @Volatile var repo: APIRepository? = null
 
     private val _apiName = MutableLiveData<String>()
     val apiName: LiveData<String> = _apiName
@@ -150,12 +140,6 @@ class HomeViewModel : ViewModel() {
     private val _randomItems = MutableLiveData<List<SearchResponse>?>(null)
     val randomItems: LiveData<List<SearchResponse>?> = _randomItems
 
-    private var currentShuffledList: List<SearchResponse> = listOf()
-
-    private fun autoloadRepo(): APIRepository {
-        return APIRepository(apis.withLock { apis.first { it.hasMainPage } })
-    }
-
     private val _availableWatchStatusTypes =
         MutableLiveData<Pair<Set<WatchType>, Set<WatchType>>>()
     val availableWatchStatusTypes: LiveData<Pair<Set<WatchType>, Set<WatchType>>> =
@@ -165,22 +149,33 @@ class HomeViewModel : ViewModel() {
 
     private val _resumeWatching = MutableLiveData<List<SearchResponse>>()
     private val _preview = MutableLiveData<Resource<Pair<Boolean, List<LoadResponse>>>>()
-    private val previewResponses = CopyOnWriteArrayList<LoadResponse>()
-    private val previewResponsesAdded = mutableSetOf<String>()
+    private val _pendingHero = MutableLiveData<SearchResponse?>(null)
+    val pendingHero: LiveData<SearchResponse?> = _pendingHero
+    private var deferredBanner: List<SearchResponse>? = null
+    private var remainingSlides: Iterator<SearchResponse> = emptyList<SearchResponse>().iterator()
+    private var slides: List<LoadResponse> = emptyList()
 
     val resumeWatching: LiveData<List<SearchResponse>> = _resumeWatching
     val preview: LiveData<Resource<Pair<Boolean, List<LoadResponse>>>> = _preview
 
-    private fun loadResumeWatching() = viewModelScope.launchSafe {
-        val resumeWatchingResult = getResumeWatching()
-        if (isLayout(TV) && resumeWatchingResult != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ioSafe {
-                // this WILL crash on non tvs, so keep this inside a try catch
-                activity?.addProgramsToContinueWatching(resumeWatchingResult)
+    private var resumeJob: Job? = null
+
+    @Synchronized
+    internal fun loadResumeWatching() {
+        resumeJob?.cancel()
+        val account = DataStoreHelper.currentAccount
+        resumeJob = viewModelScope.launchSafe {
+            val resumeWatchingResult = getResumeWatching()
+            if (!isActive || account != DataStoreHelper.currentAccount) return@launchSafe
+            if (isLayout(TV) && resumeWatchingResult != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ioSafe {
+                    // this WILL crash on non tvs, so keep this inside a try catch
+                    activity?.addProgramsToContinueWatching(resumeWatchingResult)
+                }
             }
-        }
-        resumeWatchingResult?.let {
-            _resumeWatching.postValue(it)
+            resumeWatchingResult?.let {
+                _resumeWatching.postValue(it)
+            }
         }
     }
 
@@ -230,12 +225,33 @@ class HomeViewModel : ViewModel() {
     }
 
     private var onGoingLoad: Job? = null
-    private var isCurrentlyLoadingName: String? = null
-    private fun loadAndCancel(api: MainAPI) {
-        //println("loaded ${api.name}")
+
+    @Synchronized
+    private fun startHome(name: String, api: MainAPI?, forceReload: Boolean) {
+        // A plugin refresh can briefly remove the active provider from the registry.
+        // Keep the ongoing page by name until a forced reload or a genuine switch.
+        // The worker may already be done while LiveData is still queued on a busy
+        // window thread. Check the rows committed under this lock, not page.value.
+        if (!forceReload && repo?.name == name && (onGoingLoad?.isActive == true || expandable.isNotEmpty())) return
         onGoingLoad?.cancel()
-        isCurrentlyLoadingName = api.name
-        onGoingLoad = load(api)
+        addJob?.cancel()
+        val source = api?.let { APIRepository(it) }
+        repo = source
+        deferredBanner = null
+        expandable.clear()
+        _pendingHero.postValue(null)
+        remainingSlides = emptyList<SearchResponse>().iterator()
+        slides = emptyList()
+        _apiName.postValue(source?.name ?: name)
+        _randomItems.postValue(emptyList())
+        if (source != null && !source.hasMainPage) {
+            _page.postValue(Resource.Success(emptyMap()))
+            _preview.postValue(Resource.Failure(false, "No homepage"))
+            return
+        }
+        _page.postValue(Resource.Loading())
+        _preview.postValue(Resource.Loading())
+        onGoingLoad = source?.let { load(it) }
     }
 
     data class ExpandableHomepageList(
@@ -250,65 +266,75 @@ class HomeViewModel : ViewModel() {
     private val nativeShelves = MutableLiveData(NativeContinueWatching.shelves.value).also { output ->
         viewModelScope.launchSafe { NativeContinueWatching.shelves.collect { output.postValue(it) } }
     }
-    private val nativeNewEpisodes = MutableLiveData(com.lagradost.desktop.resume.NativeResumeExtras.shelves.value).also { output ->
-        viewModelScope.launchSafe { com.lagradost.desktop.resume.NativeResumeExtras.shelves.collect { output.postValue(it) } }
+    private val nativeNewEpisodes = MutableLiveData(NativeResumeExtras.shelves.value).also { output ->
+        viewModelScope.launchSafe { NativeResumeExtras.shelves.collect { output.postValue(it) } }
     }
+
+    /** The extension's own rows, with the account rows it offers (only while signed in) in front of them. */
     val page: LiveData<Resource<Map<String, ExpandableHomepageList>>> =
-        MediatorLiveData<Resource<Map<String, ExpandableHomepageList>>>().apply {
-            fun publish() {
-                val base = _page.value ?: Resource.Loading()
-                val remote = visibleNativeShelves().mapNotNull(::nativeHomeList).associateBy { it.list.name }
-                value = if (remote.isEmpty() || base !is Resource.Success) base
-                    else Resource.Success(remote + base.value)
+        object : MediatorLiveData<Resource<Map<String, ExpandableHomepageList>>>() {
+            init {
+                addSource(_page) { value = pageWithAccountRows() }
+                addSource(nativeShelves) { value = pageWithAccountRows() }
+                addSource(nativeNewEpisodes) { value = pageWithAccountRows() }
+                addSource(_apiName) { value = pageWithAccountRows() }
             }
-            addSource(_page) { publish() }
-            addSource(nativeShelves) { publish() }
-            addSource(nativeNewEpisodes) { publish() }
-            addSource(_apiName) { publish() }
+
+            // a mediator follows its sources only while it is observed: read with Home off the screen (a start, a load that fails) it was empty or old
+            override fun getValue() = pageWithAccountRows()
         }
 
+    private fun pageWithAccountRows(): Resource<Map<String, ExpandableHomepageList>> {
+        val base = _page.value ?: Resource.Loading()
+        val remote = visibleNativeShelves().map(::nativeHomeList).associateBy { it.list.name }
+        return if (remote.isEmpty() || base !is Resource.Success) base else Resource.Success(remote + base.value)
+    }
+
+    /** Account rows belong to the extension that offers them: never shown while another source is selected. */
     private fun visibleNativeShelves(): List<NativeResumeShelf> {
         val provider = getApiFromNameNull(_apiName.value) ?: return emptyList()
         return (nativeShelves.value.orEmpty() + nativeNewEpisodes.value.orEmpty())
-            .filter { it.owner.belongsToHomeProvider(provider.name, provider.sourcePlugin) }
+            .filter { it.owner.belongsToHomeProvider(provider.name, provider.sourcePlugin) && it.hasHomeRow() }
     }
 
     private fun nativeShelfName(shelf: NativeResumeShelf): String =
         if (shelf.newEpisodes) "Watching – New Episodes — ${shelf.owner.providerId}" else "Continue watching — ${shelf.owner.providerId}"
 
-    private fun nativeHomeList(shelf: NativeResumeShelf): ExpandableHomepageList? {
-        val signIn = shelf.state != ResumeListState.READY
-        val notice = when {
-            signIn -> "Sign in using this extension's settings to load Continue Watching."
-            shelf.error != null -> "Could not refresh this account list. Select to retry."
-            else -> null
-        }
-        val cards: List<SearchResponse> = shelf.cards + listOfNotNull(notice?.let { NativeResumeNotice(shelf.owner, signIn, it) })
-        if (cards.isEmpty() && shelf.nextCursor == null) return null
-        return ExpandableHomepageList(HomePageList(nativeShelfName(shelf), cards), 1, shelf.nextCursor != null)
-    }
+    private fun nativeHomeList(shelf: NativeResumeShelf) =
+        ExpandableHomepageList(HomePageList(nativeShelfName(shelf), shelf.cards), 1, shelf.nextCursor != null)
 
-    val lock: MutableSet<String> = mutableSetOf()
+    val lock: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
+
+    /**
+     * desktop: what the page is given is a copy of the rows. The live map itself was posted, so the value after a row got its next page
+     * equalled the one before (the same map) and Compose's state ignored it: a row on Home never showed the titles of its next pages.
+     */
+    private fun pageSnapshot(): Map<String, ExpandableHomepageList> =
+        expandable.mapValues { (_, v) -> v.copy(list = v.list.copy()) }
 
     suspend fun expandAndReturn(name: String): ExpandableHomepageList? {
         visibleNativeShelves().firstOrNull { nativeShelfName(it) == name }?.let { shelf ->
-            if (shelf.newEpisodes) com.lagradost.desktop.resume.NativeResumeExtras.loadMore(shelf.owner)
-            else NativeContinueWatching.loadMore(shelf.owner)
+            if (shelf.newEpisodes) NativeResumeExtras.loadMore(shelf.owner) else NativeContinueWatching.loadMore(shelf.owner)
             return visibleNativeShelves().firstOrNull { it.owner == shelf.owner && it.newEpisodes == shelf.newEpisodes }?.let(::nativeHomeList)
         }
-        if (lock.contains(name)) return null
-        lock += name
-
-        repo?.apply {
-            waitForHomeDelay()
-
-            expandable[name]?.let { current ->
-                debugAssert({ !current.hasNext }) {
-                    "Expand called when not needed"
-                }
-
-                val nextPage = current.currentPage + 1
-                val next = getMainPage(nextPage, mainPage.indexOfFirst { it.name == name })
+        if (!lock.add(name)) return null
+        // desktop: the lock is let go however this ends; a "See all" page left while its next page loaded (the request cancelled) kept the
+        // row locked, and it never loaded another page
+        try {
+            val r = repo ?: return null
+            r.waitForHomeDelay()
+            val current = synchronized(this) {
+                if (repo !== r) return null
+                expandable[name] ?: return null
+            }
+            debugAssert({ !current.hasNext }) { "Expand called when not needed" }
+            val nextPage = current.currentPage + 1
+            val next = r.getMainPage(nextPage, r.mainPage.indexOfFirst { it.name == name })
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            synchronized(this) {
+                // A new source may have an identically named row. Check and publish
+                // under the same lock used by source switches.
+                if (repo !== r || expandable[name] !== current) return null
                 if (next is Resource.Success) {
                     next.value.filterNotNull().forEach { main ->
                         main.items.forEach { newList ->
@@ -321,8 +347,9 @@ class HomeViewModel : ViewModel() {
                                     "Expanded contained an item that was previously already in the list\n${list.name} = ${this.list.list}\n${newList.name} = ${newList.list}"
                                 }
 
-                                this.list.list += newList.list
-                                this.list.list.distinctBy { it.url } // just to be sure we are not adding the same shit for some reason
+                                // desktop: the distinct list is kept (its result was thrown away, and a page that repeated titles of the one
+                                // before put them in the row twice; the row asks for more by its length, so it also stopped paging too early)
+                                this.list.list = (this.list.list + newList.list).distinctBy { it.url }
                             } ?: debugWarning {
                                 "Expanded an item not in main load named $key, current list is ${expandable.keys}"
                             }
@@ -331,203 +358,198 @@ class HomeViewModel : ViewModel() {
                 } else {
                     current.hasNext = false
                 }
+                _page.postValue(Resource.Success(pageSnapshot()))
+                return current
             }
-            _page.postValue(Resource.Success(expandable))
+        } finally {
+            lock -= name
         }
-
-        lock -= name
-
-        return expandable[name]
     }
 
-    // this is soo over engineered, but idk how I can make it clean without making the main api harder to use :pensive:
     fun expand(name: String) = viewModelScope.launchSafe {
         expandAndReturn(name)
     }
 
-    // returns the amount of items added and modifies current
-    private suspend fun updatePreviewResponses(
-        current: MutableList<LoadResponse>,
-        alreadyAdded: MutableSet<String>,
-        shuffledList: List<SearchResponse>,
-        size: Int
-    ): Int {
-        var count = 0
+    private var addJob: Job? = null
 
-        val addItems = arrayListOf<SearchResponse>()
-        for (searchResponse in shuffledList) {
-            if (!alreadyAdded.contains(searchResponse.url)) {
-                addItems.add(searchResponse)
-                previewResponsesAdded.add(searchResponse.url)
-                if (++count >= size) {
-                    break
-                }
+    @Synchronized
+    fun loadMoreHomeScrollResponses() {
+        val source = repo ?: return
+        if (addJob?.isActive == true || !remainingSlides.hasNext()) return
+        val next = remainingSlides.next()
+        addJob = ioSafe {
+            val response = (source.load(next.url) as? Resource.Success)?.value
+            synchronized(this@HomeViewModel) {
+                if (repo !== source || !isActive) return@ioSafe
+                if (response != null) slides = slides + response
+                _preview.postValue(Resource.Success(remainingSlides.hasNext() to slides))
             }
         }
-
-        val add = addItems.amap { searchResponse ->
-            repo?.load(searchResponse.url)
-        }.mapNotNull { if (it != null && it is Resource.Success) it.value else null }
-        current.addAll(add)
-        return add.size
     }
 
-    private var addJob: Job? = null
-    fun loadMoreHomeScrollResponses() {
-        addJob = ioSafe {
-            updatePreviewResponses(previewResponses, previewResponsesAdded, currentShuffledList, 1)
-            _preview.postValue(Resource.Success((previewResponsesAdded.size < currentShuffledList.size) to ArrayList(previewResponses)))
+    /** Use the current shelves once if the user switches the banner back on. */
+    @Synchronized
+    internal fun resumeDeferredBanner() {
+        val source = repo ?: return
+        val candidates = deferredBanner ?: return
+        deferredBanner = null
+        onGoingLoad = ioSafe { loadBanner(source, candidates) }
+    }
+
+    private suspend fun loadBanner(
+        source: APIRepository,
+        candidates: List<SearchResponse>,
+        firstRequest: Deferred<LoadResponse?>? = null,
+        budget: Int = BANNER_TITLES,
+    ) {
+        val started = System.nanoTime()
+        val pick = candidates.take(budget)
+        val shown = synchronized(this) {
+            if (repo !== source) return
+            if (firstRequest != null) slides.firstOrNull() else null
+        }
+        collectBanner(pick.size, alreadyShown = shown, load = { i ->
+            if (i == 0 && firstRequest != null) firstRequest.await()
+            else (source.load(pick[i].url) as? Resource.Success)?.value
+        }) { ready, complete ->
+            synchronized(this) {
+                if (repo !== source) return@collectBanner
+                if (complete) remainingSlides = candidates.listIterator(pick.size)
+                slides = ready
+                if (ready.isEmpty()) {
+                    _preview.postValue(Resource.Failure(false, "No homepage responses"))
+                } else {
+                    _preview.postValue(Resource.Success(remainingSlides.hasNext() to ready))
+                }
+                _pendingHero.postValue(null)
+                android.util.Log.i("HomeVM", "banner: ${ready.size} of ${pick.size} after ${(System.nanoTime() - started) / 1_000_000} ms")
+            }
         }
     }
 
-    /**
-     * desktop: the banner of Home is given all its titles ([BANNER_TITLES]) in one go and is shown once. It used to come up with the
-     * Android app's three and grow a moment later, which made the strip of thumbnails jump. The titles load in parallel; a title that
-     * is slow is left out rather than waited for: after [BANNER_SOFT_MS] the banner is posted with what is there (at least
-     * [BANNER_MIN] titles), and never later than [BANNER_HARD_MS].
-     */
-    private suspend fun loadBanner(shuffled: List<SearchResponse>) {
-        val t0 = System.currentTimeMillis()
-        val pick = shuffled.asSequence().filter { it.url !in previewResponsesAdded }.take(BANNER_TITLES).toList()
-        pick.forEach { previewResponsesAdded.add(it.url) }
-        val slots = java.util.concurrent.atomic.AtomicReferenceArray<LoadResponse?>(pick.size)
-        val finished = java.util.concurrent.atomic.AtomicInteger(0)
-        kotlinx.coroutines.coroutineScope {
-            val jobs = pick.mapIndexed { i, searchResponse ->
-                launch(Dispatchers.IO) {
-                    try {
-                        slots.set(i, (repo?.load(searchResponse.url) as? Resource.Success)?.value)
-                    } finally {
-                        finished.incrementAndGet()
+    private fun load(source: APIRepository): Job = ioSafe {
+        val api = source.api
+        if (repo !== source) return@ioSafe
+        // desktop: a failure right at the start (a connection the network resets, a busy host) usually does not repeat; asking
+        // again twice spares the user the error page and "Try again"
+        val early = java.util.concurrent.atomic.AtomicReference<SearchResponse?>()
+        var firstRequest: Deferred<LoadResponse?>? = null
+        var fetchingRows = true
+        suspend fun fetchHome() = source.getMainPage(1, null) { row ->
+            if (early.get() != null || !Appearance.homeBanner) return@getMainPage
+            val cards = row.items.flatMap { it.list }
+            val allowed = context?.filterSearchResultByFilmQuality(cards) ?: cards
+            val poster = allowed.filter { !it.posterUrl.isNullOrBlank() }.randomOrNull() ?: return@getMainPage
+            synchronized(this@HomeViewModel) {
+                if (repo !== source || !early.compareAndSet(null, poster)) return@getMainPage
+                _pendingHero.postValue(poster)
+                // Use one of the eight existing slots while other shelves finish.
+                // Sequential extensions must finish their row requests first.
+                if (!api.sequentialMainPage && source.mainPage.size > 1) {
+                    firstRequest = async(Dispatchers.IO) {
+                        val title = (source.load(poster.url) as? Resource.Success)?.value
+                        ensureActive()
+                        synchronized(this@HomeViewModel) {
+                            if (title != null && fetchingRows && repo === source && Appearance.homeBanner) {
+                                slides = listOf(title)
+                                _preview.postValue(Resource.Success(false to slides))
+                                _pendingHero.postValue(null)
+                            }
+                        }
+                        title
                     }
                 }
             }
-            val start = System.currentTimeMillis()
-            while (finished.get() < pick.size) {
-                val waited = System.currentTimeMillis() - start
-                val got = (0 until pick.size).count { slots.get(it) != null }
-                if (waited >= BANNER_HARD_MS || (waited >= BANNER_SOFT_MS && got >= BANNER_MIN)) break
-                kotlinx.coroutines.delay(40)
-            }
-            jobs.forEach { it.cancel() }
         }
-        previewResponses.addAll((0 until pick.size).mapNotNull { slots.get(it) })
-        // the artwork TMDB has for the first two slides (logo, backdrop the extension did not send) is fetched before the banner is shown, so its
-        // first picture is complete (the banner asks for the same answers, from the cache); a slow TMDB is not waited for
-        runCatching {
-            kotlinx.coroutines.withTimeoutOrNull(BANNER_ART_MS) {
-                kotlinx.coroutines.coroutineScope {
-                    previewResponses.take(2).filter { it.backgroundPosterUrl == null || it.logoUrl == null }.map { r ->
-                        launch(Dispatchers.IO) {
-                            runCatching { com.lagradost.desktop.tmdb.Tmdb.info(r.name, r.year, r.type?.isMovieType() == true, r.syncData.values) }
-                        }
-                    }.forEach { it.join() }
-                }
-            }
-        }
-        android.util.Log.i("HomeVM", "banner: ${previewResponses.size} of ${pick.size} titles, posted once after ${System.currentTimeMillis() - t0} ms")
-        if (previewResponses.isEmpty()) {
-            _preview.postValue(Resource.Failure(false, "No homepage responses"))
-        } else {
-            _preview.postValue(Resource.Success((previewResponsesAdded.size < shuffled.size) to ArrayList(previewResponses)))
-        }
-    }
-
-    private fun load(api: MainAPI): Job = ioSafe {
-        repo = //if (api != null) {
-            APIRepository(api)
-        //} else {
-        //    autoloadRepo()
-        //}
-
-        _apiName.postValue(repo?.name)
-        _randomItems.postValue(listOf())
-
-        if (repo?.hasMainPage != true) {
-            _page.postValue(Resource.Success(emptyMap()))
-            _preview.postValue(Resource.Failure(false, "No homepage"))
-            return@ioSafe
-        }
-
-
-        _page.postValue(Resource.Loading())
-        _preview.postValue(Resource.Loading())
-        // cancel the current preview expand as that is no longer relevant
-        addJob?.cancel()
-
-        // desktop: a failure right at the start (a connection the network resets, a busy host) usually does not repeat; asking
-        // again twice spares the user the error page and "Try again"
-        var first = repo?.getMainPage(1, null)
+        var first = fetchHome()
         var attempt = 0
-        while (first is Resource.Failure && attempt < 2 && repo?.name == api.name) {
+        while (first is Resource.Failure && attempt < 2 && repo === source && isActive) {
             attempt++
             android.util.Log.w("HomeVM", "${api.name}: ${first.errorString.take(160)}, retrying")
             kotlinx.coroutines.delay(800L * attempt)
-            first = repo?.getMainPage(1, null)
+            first = fetchHome()
         }
+        // desktop: another source was chosen while this one loaded. Its request was cancelled, but the extension's answer (or the "error" a
+        // cancelled request turns into) still came back here and replaced the page of the source now chosen
+        if (!isActive || repo !== source) return@ioSafe
+        synchronized(this@HomeViewModel) { fetchingRows = false }
         when (val data = first) {
             is Resource.Success -> {
                 try {
-                    expandable.clear()
-                    data.value.forEach { home ->
-                        home?.items?.forEach { list ->
-                            val filteredList =
-                                context?.filterHomePageListByFilmQuality(list) ?: list
-                            expandable[list.name] =
-                                ExpandableHomepageList(
-                                    filteredList.copy(
-                                        list = CopyOnWriteArrayList(
-                                            filteredList.list
-                                        )
-                                    ), 1, home.hasNext
-                                )
+                    val rows = linkedMapOf<String, ExpandableHomepageList>()
+                    data.value.filterNotNull().forEach { home ->
+                        home.items.forEach { list ->
+                            val filtered = context?.filterHomePageListByFilmQuality(list) ?: list
+                            rows[list.name] = ExpandableHomepageList(
+                                filtered.copy(list = CopyOnWriteArrayList(filtered.list)), 1, home.hasNext,
+                            )
                         }
                     }
-
-                    val items = data.value.mapNotNull { it?.items }.flatten()
-
-
-                    previewResponses.clear()
-                    previewResponsesAdded.clear()
-
-                    var bannerCandidates: List<SearchResponse> = emptyList()
-                    //val home = data.value
-                    if (items.isNotEmpty()) {
-                        val currentList =
-                            items.shuffled().filter { it.list.isNotEmpty() }
-                                .flatMap { it.list }
-                                .distinctBy { it.url }.toList()
-
-                        if (currentList.isNotEmpty()) {
-                            val randomItems =
-                                context?.filterSearchResultByFilmQuality(currentList.shuffled())
-                                    ?: currentList.shuffled()
-
-                            _randomItems.postValue(randomItems)
-                            currentShuffledList = randomItems
-                            bannerCandidates = randomItems
+                    val candidates = rows.values.flatMap { it.list.list }.distinctBy { it.url }.toMutableList()
+                    candidates.shuffle()
+                    // Include the visible poster in the first batch without an extra detail request.
+                    early.get()?.let { poster ->
+                        val index = candidates.indexOfFirst { it.url == poster.url }
+                        if (index > 0) java.util.Collections.swap(candidates, 0, index)
+                    }
+                    ensureActive()
+                    val showBanner = synchronized(this@HomeViewModel) {
+                        if (repo !== source) return@ioSafe
+                        // Publish the shelves and any deferred work together. Reuse the
+                        // existing candidates so a hidden banner costs no detail requests.
+                        val enabled = Appearance.homeBanner
+                        if (!enabled) {
+                            deferredBanner = candidates
+                            _pendingHero.postValue(null)
+                        }
+                        expandable.putAll(rows)
+                        _randomItems.postValue(candidates)
+                        _page.postValue(Resource.Success(pageSnapshot()))
+                        enabled
+                    }
+                    try {
+                        PluginManager.rememberHomePlugin(api)
+                    } catch (e: Exception) {
+                        logError(e)
+                    }
+                    if (showBanner) {
+                        // A provider can replace a row with another of the same name.
+                        // Drop the superseded title and still respect the request budget.
+                        val replaced = firstRequest != null && candidates.firstOrNull()?.url != early.get()?.url
+                        if (replaced) {
+                            firstRequest?.cancel()
+                            loadBanner(source, candidates, budget = BANNER_TITLES - 1)
+                        } else {
+                            loadBanner(source, candidates, firstRequest)
                         }
                     }
-                    // desktop: the rows are shown at once (the banner is a skeleton of its own size meanwhile); the banner follows
-                    // with all its titles together instead of the rows waiting for the titles
-                    _page.postValue(Resource.Success(expandable))
-                    loadBanner(bannerCandidates)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    _randomItems.postValue(emptyList())
+                    synchronized(this@HomeViewModel) {
+                        if (repo !== source || !isActive) return@ioSafe
+                        _pendingHero.postValue(null)
+                        val failure = Resource.Failure(false, "No homepage responses")
+                        if (page.value is Resource.Loading) _page.postValue(failure)
+                        _preview.postValue(failure)
+                    }
                     logError(e)
+                } finally {
+                    // A banner timeout also ends any in-flight early request.
+                    firstRequest?.cancel()
                 }
             }
 
-            is Resource.Failure -> {
-                @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
-                _page.postValue(data!!)
-                @Suppress("UNNECESSARY_NOT_NULL_ASSERTION")
-                _preview.postValue(data!!)
+            is Resource.Failure -> synchronized(this@HomeViewModel) {
+                firstRequest?.cancel()
+                if (repo !== source) return@ioSafe
+                _pendingHero.postValue(null)
+                _page.postValue(data)
+                _preview.postValue(data)
             }
 
             else -> Unit
         }
-        isCurrentlyLoadingName = null
     }
 
     fun click(callback: SearchClickCallback) {
@@ -576,7 +598,12 @@ class HomeViewModel : ViewModel() {
         MainActivity.reloadAccountEvent += ::reloadAccount
     }
 
+    @Synchronized
     override fun onCleared() {
+        repo = null
+        deferredBanner = null
+        onGoingLoad?.cancel()
+        addJob?.cancel()
         MainActivity.bookmarksUpdatedEvent -= ::bookmarksUpdated
         MainActivity.afterPluginsLoadedEvent -= ::afterPluginsLoaded
         MainActivity.mainPluginsLoadedEvent -= ::afterMainPluginsLoaded
@@ -604,7 +631,7 @@ class HomeViewModel : ViewModel() {
     }
 
     fun reloadStored() {
-        com.lagradost.desktop.resume.NativeContinueWatching.refresh()
+        NativeContinueWatching.refresh()
         loadResumeWatching()
         loadStoredData()
     }
@@ -620,48 +647,24 @@ class HomeViewModel : ViewModel() {
         fromUI: Boolean = false
     ) =
         ioSafe {
-            //println("trying to load $preferredApiName")
-            // Since plugins are loaded in stages this function can get called multiple times.
-            // The issue with this is that the homepage may be fetched multiple times while the first request is loading
-            // api?.let { expandable[it.name]?.list?.list?.isNotEmpty() } == true
-            val currentPage = page.value
-
-            // if we don't need to reload and we have a valid homepage or currently loading the same thing then return
-            val currentLoading = isCurrentlyLoadingName
-            if (!forceReload && (currentPage is Resource.Success && currentPage.value.isNotEmpty() || (currentLoading != null && currentLoading == preferredApiName))) {
-                return@ioSafe
-            }
-
-            val api = getApiFromNameNull(preferredApiName)
-            if (preferredApiName == noneApi.name) {
-                // just set to random
-                if (fromUI) DataStoreHelper.currentHomePage = noneApi.name
-                loadAndCancel(noneApi)
-            } else if (preferredApiName == randomApi.name) {
-                // randomize the api, if none exist like if not loaded or not installed
-                // then use nothing
-                val validAPIs = context?.filterProviderByPreferredMedia()
-                if (validAPIs.isNullOrEmpty()) {
-                    loadAndCancel(noneApi)
-                } else {
-                    val apiRandom = validAPIs.random()
-                    loadAndCancel(apiRandom)
-                    if (fromUI) DataStoreHelper.currentHomePage = apiRandom.name
-                }
-            } else if (api == null) {
-                // API is not found aka not loaded or removed, post the loading
-                // progress if waiting for plugins, otherwise nothing
-                if (PluginManager.loadedOnlinePlugins || PluginManager.isSafeMode()) {
-                    loadAndCancel(noneApi)
-                } else {
-                    _page.postValue(Resource.Loading())
-                    if (preferredApiName != null)
-                        _apiName.postValue(preferredApiName)
-                }
-            } else {
-                // if the api is found, then set it to it and save key
+            val name = preferredApiName?.takeIf { it.isNotBlank() } ?: noneApi.name
+            val api = when (name) {
+                noneApi.name -> noneApi
+                randomApi.name -> context?.filterProviderByPreferredMedia()?.randomOrNull() ?: noneApi
+                else -> getApiFromNameNull(name)
+            }?.takeIf { it === noneApi || com.lagradost.desktop.core.Kids.allows(it) }
+            if (api != null) {
                 if (fromUI) DataStoreHelper.currentHomePage = api.name
-                loadAndCancel(api)
+                startHome(api.name, api, forceReload)
+            } else {
+                // A missing provider may still be loading. If the user explicitly picked it while extensions are still loading,
+                // save the choice and prioritize loading its plugin immediately.
+                val finished = PluginManager.loadedOnlinePlugins || PluginManager.isSafeMode()
+                if (fromUI && !finished && name != noneApi.name && name != randomApi.name) {
+                    DataStoreHelper.currentHomePage = name
+                    context?.let { ctx -> ioSafe { PluginManager.prioritizePluginByName(ctx, name) } }
+                }
+                startHome(name, if (finished) noneApi else null, forceReload)
             }
             reloadAccount()
         }

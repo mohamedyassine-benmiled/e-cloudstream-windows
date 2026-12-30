@@ -4,13 +4,15 @@ package com.lagradost.desktop.ui.fluent
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import com.lagradost.cloudstream4.theme.LocalSharedInfiniteTransition
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
@@ -18,7 +20,7 @@ import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -30,7 +32,6 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -72,7 +73,11 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.KeyEventType
@@ -82,8 +87,13 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.graphics.drawscope.inset
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
@@ -104,6 +114,19 @@ object InputMode {
 
     /** The touch layout: the title bar of a maximised window stays (there is no pointer to bring it back) */
     val touchUi: Boolean get() = Appearance.touchSwipes == TouchSwipes.On || (Appearance.touchSwipes == TouchSwipes.Auto && touchscreen)
+
+    /** When the user last pressed, turned the wheel or typed (work nobody asked for waits until they stop) */
+    @Volatile
+    var lastInputAt = 0L
+
+    private val focusedTextBoxes = java.util.Collections.synchronizedSet(mutableSetOf<Any>())
+
+    /** True while a TextBox holds keyboard focus (arrow keys move the caret rather than switching to keyboard-focus navigation). */
+    val textInputFocused: Boolean get() = focusedTextBoxes.isNotEmpty()
+
+    internal fun setTextInputFocused(token: Any, focused: Boolean) {
+        if (focused) focusedTextBoxes.add(token) else focusedTextBoxes.remove(token)
+    }
 }
 
 @Composable
@@ -116,20 +139,65 @@ fun FText(
     overflow: TextOverflow = TextOverflow.Ellipsis,
     textAlign: TextAlign? = null,
     softWrap: Boolean = true,
+    minLines: Int = 1,
+    /** Set false for dynamic untranslated data (movie titles, synopses, actor names) so non-English locales skip Tr.t() LRU/regex lookup while keeping RTL alignment. */
+    translate: Boolean = true,
 ) {
     // a line follows the direction of its own first letter (an English title inside an Arabic page keeps its "!" at its end); in a right-to-left
     // page a line without an alignment of its own is flush right, so English and Arabic lines stand on the same edge
     val rtlPage = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
-    BasicText(
-        // the screens are written in English; this is the one place where their words become the language of the app
-        com.lagradost.desktop.i18n.Tr.t(text),
-        modifier,
-        style = style.copy(
+    // the screens are written in English; this is the one place where their words become the language of the app
+    val shown = if (translate) com.lagradost.desktop.i18n.Tr.t(text) else text
+    val resolvedStyle = remember(style, color, textAlign, rtlPage) {
+        style.copy(
             color = color,
             textAlign = textAlign ?: if (rtlPage && style.textAlign == TextAlign.Unspecified) TextAlign.Right else TextAlign.Unspecified,
             textDirection = if (style.textDirection == androidx.compose.ui.text.style.TextDirection.Unspecified) androidx.compose.ui.text.style.TextDirection.Content else style.textDirection,
-        ),
+        )
+    }
+    BasicText(
+        shown,
+        modifier,
+        style = resolvedStyle,
+        // A non-null callback forces the annotated layout path even for a plain label.
+        onTextLayout = TextAudit.watcher(shown, maxLines),
         maxLines = maxLines,
+        minLines = minLines,
+        overflow = overflow,
+        softWrap = softWrap,
+    )
+}
+
+/** Draw-phase animated text color variant: avoids recomposition on every frame of hover/selection color fades. */
+@Composable
+fun FText(
+    text: String,
+    colorProvider: () -> Color,
+    modifier: Modifier = Modifier,
+    style: TextStyle = Fluent.type.body,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Ellipsis,
+    textAlign: TextAlign? = null,
+    softWrap: Boolean = true,
+    minLines: Int = 1,
+    translate: Boolean = true,
+) {
+    val rtlPage = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    val shown = if (translate) com.lagradost.desktop.i18n.Tr.t(text) else text
+    val resolvedStyle = remember(style, textAlign, rtlPage) {
+        style.copy(
+            textAlign = textAlign ?: if (rtlPage && style.textAlign == TextAlign.Unspecified) TextAlign.Right else TextAlign.Unspecified,
+            textDirection = if (style.textDirection == androidx.compose.ui.text.style.TextDirection.Unspecified) androidx.compose.ui.text.style.TextDirection.Content else style.textDirection,
+        )
+    }
+    BasicText(
+        shown,
+        modifier,
+        style = resolvedStyle,
+        color = colorProvider,
+        onTextLayout = TextAudit.watcher(shown, maxLines),
+        maxLines = maxLines,
+        minLines = minLines,
         overflow = overflow,
         softWrap = softWrap,
     )
@@ -144,7 +212,8 @@ fun FText(
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Ellipsis,
 ) {
-    BasicText(text, modifier, style = style.copy(color = color), maxLines = maxLines, overflow = overflow)
+    val resolvedStyle = remember(style, color) { style.copy(color = color) }
+    BasicText(text, modifier, style = resolvedStyle, maxLines = maxLines, overflow = overflow)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -155,19 +224,22 @@ fun FText(
 @Composable
 fun rememberInteraction(): MutableInteractionSource = remember { MutableInteractionSource() }
 
-/** The Fluent focus visual: a 2 dp ring that is only drawn when the keyboard moved the focus */
+/** The Fluent focus visual: a 2 dp ring that is only drawn when the keyboard moved the focus (read in draw phase to avoid app-wide recomposition on mouse/keyboard switch). */
 @Composable
 fun Modifier.focusRing(source: MutableInteractionSource, shape: Shape = RoundedCornerShape(FluentShapes.control)): Modifier {
-    val focused by source.collectIsFocusedAsState()
+    val focusedState = if (source is PosterInteractions) source.focused else source.collectIsFocusedAsState()
     val ringColor = Fluent.colors.text
     val inner = Fluent.colors.bg
-    val show = focused && InputMode.keyboard
     return this.drawWithContent {
         drawContent()
-        if (show) {
-            val outline = shape.createOutline(size, layoutDirection, this)
-            drawOutline(outline, ringColor, style = Stroke(2.dp.toPx()))
-            drawOutline(outline, inner, style = Stroke(1.dp.toPx()))
+        if (focusedState.value && InputMode.keyboard) {
+            // Keep both edges inside the clip, including on round buttons over bright video.
+            val margin = 2.dp.toPx().coerceAtMost(size.minDimension / 4f)
+            inset(margin) {
+                val outline = shape.createOutline(size, layoutDirection, this)
+                drawOutline(outline, inner, style = Stroke(margin * 2f))
+                drawOutline(outline, ringColor, style = Stroke(margin))
+            }
         }
     }
 }
@@ -224,8 +296,6 @@ fun Modifier.onDoubleClick(onDoubleClick: () -> Unit): Modifier {
     }
 }
 
-fun Modifier.handCursor(): Modifier = pointerHoverIcon(PointerIcon.Hand)
-
 // ---------------------------------------------------------------------------------------------
 // Buttons
 // ---------------------------------------------------------------------------------------------
@@ -245,6 +315,12 @@ fun FluentColors.accentBrush(hovered: Boolean = false, pressed: Boolean = false)
 private fun useDefaultWhitePrimary(): Boolean =
     FluentSettings.buttonColorOverride == null && Appearance.buttonStyle == ButtonStyle.White
 
+/**
+ * The default primary button is the text colour (white on the dark page, near black on the light one). Over a picture (a billboard, a hero) the picture
+ * is dark in both modes, so there it stays white; any other button style keeps its own colours.
+ */
+fun FluentColors.whiteOverArt(): Boolean = !dark && useDefaultWhitePrimary()
+
 /** Primary fill brush for main action buttons (Watch now, Play), selected chips and active pills */
 fun FluentColors.primaryFill(hovered: Boolean = false, pressed: Boolean = false): Brush = when {
     useDefaultWhitePrimary() -> SolidColor(text.copy(alpha = if (pressed) 0.82f else if (hovered) 0.92f else 1f))
@@ -263,14 +339,6 @@ fun FluentColors.primaryBorder(hovered: Boolean = false): Color = when {
     Appearance.buttonStyle == ButtonStyle.Glass -> button.copy(alpha = if (hovered) 0.85f else 0.65f)
     else -> Color.Transparent
 }
-
-/** Kept for the callers that asked for a glow under the main button */
-@Composable
-fun Modifier.accentGlow(shape: Shape, strength: Float = 1f): Modifier = this
-
-/** A frosted button on artwork, tinted with the button colour */
-fun FluentColors.tintedGlass(hovered: Boolean): Color =
-    androidx.compose.ui.graphics.lerp(Color.White, button, 0.45f).copy(alpha = if (hovered) 0.34f else 0.22f)
 
 @Composable
 fun Button(
@@ -323,13 +391,18 @@ fun ButtonBase(
             else -> Color.Transparent
         }
     }
-    val flatNow by animateColorAsState(flat ?: Color.Transparent, FluentMotion.tweenStd(110), label = "buttonFill")
+    val animate = Appearance.motion != Motion.Off
+    var everHovered by remember { mutableStateOf(false) }
+    var everPressed by remember { mutableStateOf(false) }
+    if ((hovered || pressed) && !everHovered) everHovered = true
+    if (pressed && !everPressed) everPressed = true
+    val flatNowState = if (animate && flat != null && everHovered) animateColorAsState(flat, FluentMotion.tweenStd(110), label = "buttonFill") else null
     // the main action is the same flat white pill as Play and Watch now everywhere (primaryFill follows the Settings > Look > Play button choice)
-    val fill: Brush = if (flat != null) SolidColor(flatNow) else if (!enabled) SolidColor(c.controlDisabled) else c.primaryFill(hovered, pressed)
-    val give by androidx.compose.animation.core.animateFloatAsState(
+    val accentFill: Brush? = if (flat != null) null else if (!enabled) SolidColor(c.controlDisabled) else c.primaryFill(hovered, pressed)
+    val giveState = if (animate && everPressed) androidx.compose.animation.core.animateFloatAsState(
         if (pressed && enabled) 0.965f else 1f,
         FluentMotion.springPress(), label = "buttonGive",
-    )
+    ) else null
     val content0 = when {
         !enabled -> c.textDisabled
         kind == ButtonKind.Accent -> c.primaryContent()
@@ -343,16 +416,39 @@ fun ButtonBase(
     }
     Row(
         modifier
-            .graphicsLayer { scaleX = give; scaleY = give }
+            .then(if (giveState == null) Modifier else Modifier.graphicsLayer { val s = giveState.value; scaleX = s; scaleY = s })
             .heightIn(min = height)
             .height(height)
-            .background(fill, shape)
-            .hairBorder(stroke, shape)
+            .clip(shape)
+            .let { m -> when {
+                accentFill != null -> m.background(accentFill)
+                flatNowState != null -> m.drawBehind { drawRect(flatNowState.value) }
+                flat != null && flat.alpha > 0f -> m.background(flat)
+                else -> m
+            } }
+            .then(if (stroke.alpha > 0f) Modifier.hairBorder(stroke, shape) else Modifier)
             .fluentClickable(source, enabled, shape, Role.Button, onClick)
             .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) { content(content0) }
+}
+
+/**
+ * Back looks the same everywhere: one arrow size, a [bar] button on the bars over the pages (the window's title bar, the top bar, the floating bar)
+ * and a [player] round button in the player, the size of its other controls. They were 30, 32, 40 and 42 dp with 14 to 19 dp arrows.
+ */
+object BackMetrics {
+    val bar = 32.dp
+    val player = 40.dp
+    val icon = 16.dp
+}
+
+/** Expose an icon's translated tooltip to keyboard and screen reader users. */
+internal fun Modifier.iconLabel(label: String?): Modifier {
+    if (label.isNullOrBlank()) return this
+    val translated = com.lagradost.desktop.i18n.Tr.t(label)
+    return semantics { contentDescription = translated }
 }
 
 /** Square icon-only button (subtle by default) */
@@ -369,7 +465,7 @@ fun IconButton(
     tint: Color? = null,
 ) {
     val btn = @Composable {
-        ButtonBase(onClick, modifier.width(size), kind, enabled, size, PaddingValues(0.dp)) { color ->
+        ButtonBase(onClick, modifier.width(size).iconLabel(tooltip), kind, enabled, size, PaddingValues(0.dp)) { color ->
             Icon(glyph, size = iconSize, tint = tint ?: color)
         }
     }
@@ -377,7 +473,7 @@ fun IconButton(
 }
 
 @Composable
-fun Tooltip(text: String, side: Boolean = false, content: @Composable () -> Unit) {
+fun Tooltip(text: String, side: Boolean = false, translate: Boolean = true, content: @Composable () -> Unit) {
     val c = Fluent.colors
     TooltipArea(
         tooltip = {
@@ -386,11 +482,11 @@ fun Tooltip(text: String, side: Boolean = false, content: @Composable () -> Unit
                     .background(c.flyout, RoundedCornerShape(FluentShapes.control))
                     .hairBorder(c.strokeStrong.copy(alpha = 0.4f), RoundedCornerShape(FluentShapes.control))
                     .padding(horizontal = 8.dp, vertical = 4.dp),
-            ) { FText(text, style = Fluent.type.caption, color = c.text, maxLines = 4) }
+            ) { FText(text, style = Fluent.type.caption, color = c.text, maxLines = 4, translate = translate) }
         },
         delayMillis = 500,
         // side: beside the control, centred on it (the dock's icons: the tip under the pointer covered the next icon)
-        tooltipPlacement = if (side) TooltipPlacement.ComponentRect(anchor = Alignment.CenterEnd, alignment = Alignment.CenterEnd, offset = DpOffset(10.dp, 0.dp)) else TooltipPlacement.CursorPoint(offset = DpOffset(0.dp, 24.dp)),
+        tooltipPlacement = if (side) TooltipPlacement.ComponentRect(anchor = Alignment.CenterEnd, alignment = Alignment.CenterEnd, offset = DpOffset(10.dp, 0.dp)) else CursorFlip,
         content = content,
     )
 }
@@ -398,6 +494,8 @@ fun Tooltip(text: String, side: Boolean = false, content: @Composable () -> Unit
 // ---------------------------------------------------------------------------------------------
 // Toggle, check box
 // ---------------------------------------------------------------------------------------------
+
+private val ToggleSwitchShape = RoundedCornerShape(10.dp)
 
 @Composable
 fun ToggleSwitch(
@@ -410,36 +508,61 @@ fun ToggleSwitch(
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val pressed by source.collectIsPressedAsState()
-    val knob by animateDpAsState(
-        when {
-            pressed -> 17.dp
-            hovered -> 14.dp
-            else -> 12.dp
-        }, FluentMotion.tweenStd(FluentMotion.FAST),
-    )
-    val x by animateDpAsState(if (checked) 40.dp - 4.dp - knob else 4.dp, FluentMotion.tweenStd(FluentMotion.BASE))
-    val fill by animateColorAsState(
-        when {
-            !enabled -> if (checked) c.controlDisabled else Color.Transparent
-            checked -> if (pressed) c.accentPressed else if (hovered) c.accentHover else c.accent
-            else -> if (hovered) c.controlHover else c.control
-        }, FluentMotion.tweenStd(FluentMotion.FAST),
-    )
-    val shape = RoundedCornerShape(10.dp)
+    val initialChecked = remember { checked }
+    var everAnimated by remember { mutableStateOf(false) }
+    if ((hovered || pressed || checked != initialChecked) && !everAnimated) everAnimated = true
+    val knobTarget = when {
+        pressed -> 17.dp
+        hovered -> 14.dp
+        else -> 12.dp
+    }
+    val xTarget = if (checked) 40.dp - 4.dp - knobTarget else 4.dp
+    val fillTarget = when {
+        !enabled -> if (checked) c.controlDisabled else Color.Transparent
+        checked -> if (pressed) c.accentPressed else if (hovered) c.accentHover else c.accent
+        else -> if (hovered) c.controlHover else c.control
+    }
+    val knobState = if (everAnimated) animateDpAsState(knobTarget, FluentMotion.tweenStd(FluentMotion.FAST), label = "switchKnob") else null
+    val xState = if (everAnimated) animateDpAsState(xTarget, FluentMotion.tweenStd(FluentMotion.BASE), label = "switchX") else null
+    val fillState = if (everAnimated) animateColorAsState(fillTarget, FluentMotion.tweenStd(FluentMotion.FAST), label = "switchFill") else null
+    val borderColor = if (checked) Color.Transparent else if (enabled) c.textSecondary else c.textDisabled
+    val knobColor = if (checked) c.onAccent else if (enabled) c.textSecondary else c.textDisabled
     Box(
         modifier
             .size(40.dp, 20.dp)
-            .background(fill, shape)
-            .hairBorder(if (checked) Color.Transparent else if (enabled) c.textSecondary else c.textDisabled, shape)
-            .fluentClickable(source, enabled, shape, Role.Switch) { onCheckedChange(!checked) },
-    ) {
-        Box(
-            Modifier
-                .offset(x, (20.dp - 2.dp - knob) / 2)
-                .size(knob)
-                .background(if (checked) c.onAccent else if (enabled) c.textSecondary else c.textDisabled, CircleShape),
-        )
-    }
+            .drawBehind {
+                val fill = fillState?.value ?: fillTarget
+                val r = size.height / 2f
+                if (fill.alpha > 0f) {
+                    drawRoundRect(color = fill, cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r))
+                }
+                if (borderColor.alpha > 0f) {
+                    val sw = 1.dp.toPx()
+                    drawRoundRect(
+                        color = borderColor,
+                        topLeft = androidx.compose.ui.geometry.Offset(sw / 2f, sw / 2f),
+                        size = androidx.compose.ui.geometry.Size(size.width - sw, size.height - sw),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(sw),
+                    )
+                }
+                val knobPx = (knobState?.value ?: knobTarget).toPx()
+                val xPx = (xState?.value ?: xTarget).toPx()
+                val radius = knobPx / 2f
+                val cx = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) {
+                    size.width - xPx - radius
+                } else {
+                    xPx + radius
+                }
+                drawCircle(
+                    color = knobColor,
+                    radius = radius,
+                    center = androidx.compose.ui.geometry.Offset(cx, size.height / 2f),
+                )
+            }
+            .semantics { toggleableState = ToggleableState(checked) }
+            .fluentClickable(source, enabled, ToggleSwitchShape, Role.Switch) { onCheckedChange(!checked) },
+    )
 }
 
 @Composable
@@ -455,7 +578,7 @@ fun CheckBox(
     val hovered by source.collectIsHoveredAsState()
     val shape = RoundedCornerShape(FluentShapes.check)
     Row(
-        modifier.fluentClickable(source, enabled, shape, Role.Checkbox) { onCheckedChange(!checked) },
+        modifier.semantics { toggleableState = ToggleableState(checked) }.fluentClickable(source, enabled, shape, Role.Checkbox) { onCheckedChange(!checked) },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -497,6 +620,10 @@ fun TextBox(
 ) {
     val c = Fluent.colors
     var focused by remember { mutableStateOf(false) }
+    val focusToken = remember { Any() }
+    androidx.compose.runtime.DisposableEffect(focusToken) {
+        onDispose { InputMode.setTextInputFocused(focusToken, false) }
+    }
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     // every text box is a pill (a taller multi-line one a rounded rectangle) with a neutral ring when it has the focus: the same ring the keyboard focus uses
@@ -525,9 +652,13 @@ fun TextBox(
                 if (value.isEmpty() && placeholder.isNotEmpty()) {
                     FText(placeholder, color = c.textTertiary, maxLines = 1)
                 }
+                // a box that opens with text in it (the search box when you come back to Home) has its caret after the text, as in any app: the plain String overload
+                // starts every box with the caret before the first letter, so what you typed next went in front of the old text
+                var edit by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(value, androidx.compose.ui.text.TextRange(value.length))) }
+                val shown = if (edit.text == value) edit else androidx.compose.ui.text.input.TextFieldValue(value, androidx.compose.ui.text.TextRange(value.length))
                 BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
+                    value = shown,
+                    onValueChange = { next -> edit = next; if (next.text != value) onValueChange(next.text) },
                     enabled = enabled,
                     singleLine = singleLine,
                     textStyle = Fluent.type.body.copy(color = c.text),
@@ -540,18 +671,19 @@ fun TextBox(
                         .let { if (focusRequester != null) it.focusRequester(focusRequester) else it }
                         .onFocusChanged {
                             focused = it.isFocused
+                            InputMode.setTextInputFocused(focusToken, it.isFocused)
                             onFocusChange?.invoke(it.isFocused)
                         }
                         .onPreviewKeyEvent { event ->
                             if (onKey != null && onKey(event)) return@onPreviewKeyEvent true
-                            if (event.type == KeyEventType.KeyDown && event.key == Key.Enter && onSubmit != null) {
+                            if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter) && onSubmit != null) {
                                 onSubmit(); true
                             } else false
                         },
                 )
             }
-            if (clearable && value.isNotEmpty() && focused) {
-                IconButton(Icons.Close, { onValueChange("") }, size = 24.dp, iconSize = 10.dp)
+            if (clearable && value.isNotEmpty() && enabled) {
+                IconButton(Icons.Close, { onValueChange("") }, tooltip = "Clear", size = 24.dp, iconSize = 10.dp, tint = if (focused || hovered) c.textSecondary else c.textTertiary)
             }
         }
     }
@@ -561,19 +693,36 @@ fun TextBox(
 // Progress
 // ---------------------------------------------------------------------------------------------
 
+/** Sample changing progress during drawing so ticks require no measurement or composition. */
+@Composable
+internal fun ProgressBar(progress: () -> Float, modifier: Modifier = Modifier, height: Dp = 3.dp, color: Color = Fluent.colors.accent) {
+    val track = Fluent.colors.strokeStrong.copy(alpha = 0.25f)
+    Box(modifier.fillMaxWidth().height(height).drawBehind {
+        val radius = androidx.compose.ui.geometry.CornerRadius(size.height / 2)
+        drawRoundRect(track, cornerRadius = radius)
+        val width = size.width * progress().coerceIn(0f, 1f)
+        val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Rtl) size.width - width else 0f
+        if (width > 0f) drawRoundRect(color, Offset(x, 0f), Size(width, size.height), radius)
+    })
+}
+
 @Composable
 fun ProgressBar(progress: Float?, modifier: Modifier = Modifier, height: Dp = 3.dp, color: Color = Fluent.colors.accent) {
-    val c = Fluent.colors
-    val shape = RoundedCornerShape(height)
     if (progress != null) {
-        Box(modifier.fillMaxWidth().height(height).clip(shape).background(c.strokeStrong.copy(alpha = 0.25f))) {
-            Box(Modifier.fillMaxHeight().fillMaxWidth(progress.coerceIn(0f, 1f)).background(color, shape))
-        }
+        ProgressBar({ progress }, modifier, height, color)
     } else {
-        val transition = rememberInfiniteTransition()
-        val t by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart))
+        val c = Fluent.colors
+        val shape = RoundedCornerShape(height)
+        val tState = rememberPolicyInfiniteFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart),
+            staticValue = 0.4f,
+            label = "ProgressBarIndeterminate",
+        )
         Box(
             modifier.fillMaxWidth().height(height).clip(shape).background(c.strokeStrong.copy(alpha = 0.25f)).drawWithContent {
+                val t = tState.value
                 val w = size.width
                 val start = (t * 1.6f - 0.3f) * w
                 drawRoundRect(
@@ -588,17 +737,25 @@ fun ProgressBar(progress: Float?, modifier: Modifier = Modifier, height: Dp = 3.
 
 @Composable
 fun ProgressRing(modifier: Modifier = Modifier, size: Dp = 32.dp, strokeWidth: Dp = 3.dp, color: Color = Fluent.colors.accent) {
-    val transition = rememberInfiniteTransition()
-    val rotation by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(1100, easing = LinearEasing)))
-    val sweep by transition.animateFloat(
-        20f, 250f,
-        infiniteRepeatable(tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing), RepeatMode.Reverse),
+    val rotationState = rememberPolicyInfiniteFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
+        staticValue = -90f,
+        label = "ProgressRingRotation",
+    )
+    val sweepState = rememberPolicyInfiniteFloat(
+        initialValue = 20f,
+        targetValue = 250f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing), RepeatMode.Reverse),
+        staticValue = 180f,
+        label = "ProgressRingSweep",
     )
     Box(
         modifier.size(size).drawWithContent {
             val sw = strokeWidth.toPx()
             drawArc(
-                color, rotation, sweep, false,
+                color, rotationState.value, sweepState.value, false,
                 topLeft = Offset(sw / 2, sw / 2), size = Size(this.size.width - sw, this.size.height - sw),
                 style = Stroke(sw, cap = StrokeCap.Round),
             )
@@ -623,60 +780,109 @@ fun Slider(
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    var width by remember { mutableStateOf(1f) }
-    var dragging by remember { mutableStateOf(false) }
     val span = valueRange.endInclusive - valueRange.start
-    val fraction = ((value - valueRange.start) / span).coerceIn(0f, 1f)
+    val adjustable = enabled && span > 0f
+    var dragging by remember(adjustable, valueRange) { mutableStateOf(false) }
+    val fraction = if (span > 0f) ((value - valueRange.start) / span).coerceIn(0f, 1f) else 0f
     // a white knob that grows a little under the pointer: the same as the player's seek bar (one look for every bar)
     val thumb by animateDpAsState(if (dragging || hovered) 16.dp else 14.dp, FluentMotion.tweenStd(FluentMotion.FAST))
     // in a right-to-left language the bar fills from the right: the pointer's x is counted from there
     val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
-    fun setFromX(x: Float) {
-        var v = valueRange.start + ((if (rtl) width - x else x) / width).coerceIn(0f, 1f) * span
-        if (steps != null && steps > 0f) v = (v / steps).roundToInt() * steps
-        onValueChange(v.coerceIn(valueRange.start, valueRange.endInclusive))
+    // the pointer handlers live as long as the range: they read the newest callbacks (a slider reused for another setting in a list wrote to the old one)
+    val onChange by androidx.compose.runtime.rememberUpdatedState(onValueChange)
+    val onFinish by androidx.compose.runtime.rememberUpdatedState(onValueChangeFinished)
+    val stepNow by androidx.compose.runtime.rememberUpdatedState(steps)
+    val rtlNow by androidx.compose.runtime.rememberUpdatedState(rtl)
+    val valueNow by androidx.compose.runtime.rememberUpdatedState(value)
+    fun stepSize(): Float {
+        val st = stepNow
+        return if (st != null && st > 0f) st else (span / 20f).coerceAtLeast(0f)
+    }
+    fun pageStepSize(): Float {
+        val st = stepNow
+        return if (st != null && st > 0f) {
+            maxOf(st, ((span / 10f) / st).roundToInt().coerceAtLeast(1) * st)
+        } else {
+            (span / 10f).coerceAtLeast(0f)
+        }
+    }
+    fun setValue(target: Float) {
+        var next = target.coerceIn(valueRange.start, valueRange.endInclusive)
+        val st = stepNow
+        if (st != null && st > 0f && next != valueRange.start && next != valueRange.endInclusive) {
+            next = (valueRange.start + ((next - valueRange.start) / st).roundToInt() * st)
+                .coerceIn(valueRange.start, valueRange.endInclusive)
+        }
+        onChange(next)
     }
     Box(
         modifier
             .height(32.dp)
             .hoverable(source)
             .focusRing(source)
-            .onSizeChanged { width = it.width.toFloat().coerceAtLeast(1f) }
-            .pointerInput(enabled, valueRange) {
-                if (!enabled) return@pointerInput
-                detectDragGestures(
-                    onDragStart = { dragging = true; setFromX(it.x) },
-                    onDragEnd = { dragging = false; onValueChangeFinished?.invoke() },
-                    onDragCancel = { dragging = false; onValueChangeFinished?.invoke() },
-                ) { change, _ -> change.consume(); setFromX(change.position.x) }
+            .onKeyEvent { event ->
+                if (!enabled || event.type != KeyEventType.KeyDown || span <= 0f) return@onKeyEvent false
+                if (event.isAltPressed || event.isCtrlPressed || event.isMetaPressed) return@onKeyEvent false
+                val target = when (event.key) {
+                    Key.DirectionLeft -> valueNow + (if (rtlNow) stepSize() else -stepSize())
+                    Key.DirectionRight -> valueNow + (if (rtlNow) -stepSize() else stepSize())
+                    Key.DirectionUp -> valueNow + stepSize()
+                    Key.DirectionDown -> valueNow - stepSize()
+                    Key.PageUp -> valueNow + pageStepSize()
+                    Key.PageDown -> valueNow - pageStepSize()
+                    Key.MoveHome -> valueRange.start
+                    Key.MoveEnd -> valueRange.endInclusive
+                    else -> return@onKeyEvent false
+                }
+                setValue(target)
+                onFinish?.invoke()
+                true
             }
-            .pointerInput(enabled, valueRange) {
-                if (!enabled) return@pointerInput
+            .focusable(adjustable, interactionSource = source)
+            .pointerInput(adjustable, valueRange) {
+                if (!adjustable) return@pointerInput
+                // One gesture owns the whole edit, including taps. Only its release commits it.
                 awaitPointerEventScope {
                     while (true) {
                         val e = awaitPointerEvent()
-                        if (e.type == PointerEventType.Press && e.primaryContactPressed && !dragging) {
-                            setFromX(e.changes.first().position.x)
+                        if (e.type == PointerEventType.Press && e.primaryContactPressed) dragging = true
+                        if (!dragging) continue
+                        if (!e.primaryContactPressed) {
+                            dragging = false
+                            onFinish?.invoke()
+                        } else if (e.type == PointerEventType.Press || e.type == PointerEventType.Move) {
+                            val change = e.changes.firstOrNull { it.pressed } ?: continue
+                            val half = 8.dp.toPx()
+                            val travel = (size.width - 2f * half).coerceAtLeast(1f)
+                            val x = if (rtlNow) size.width - change.position.x else change.position.x
+                            val f = ((x - half) / travel).coerceIn(0f, 1f)
+                            setValue(valueRange.start + f * span)
+                            change.consume()
                         }
-                        if (e.type == PointerEventType.Release && !dragging) onValueChangeFinished?.invoke()
                     }
                 }
             },
         contentAlignment = Alignment.CenterStart,
     ) {
-        Box(Modifier.fillMaxWidth().height(4.dp).background(c.strokeStrong.copy(alpha = 0.4f), RoundedCornerShape(2.dp)))
-        Box(Modifier.fillMaxWidth(fraction).height(4.dp).background(if (enabled) c.accent else c.textDisabled, RoundedCornerShape(2.dp)))
-        Box(
-            Modifier.fillMaxWidth().height(20.dp),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Box(
-                Modifier
-                    .offset { androidx.compose.ui.unit.IntOffset((fraction * (width - 20.dp.toPx())).roundToInt(), 0) }
-                    .size(20.dp),
-                contentAlignment = Alignment.Center,
-            ) { Box(Modifier.size(thumb).background(if (enabled) Color.White else c.textDisabled, CircleShape).hairBorder(if (c.dark) Color(0x33000000) else c.strokeStrong, CircleShape)) }
-        }
+        val trackInactive = c.strokeStrong.copy(alpha = 0.4f)
+        val trackActive = if (enabled) c.accent else c.textDisabled
+        val thumbColor = if (enabled) Color.White else c.textDisabled
+        val outline = if (c.dark) Color(0x33000000) else c.strokeStrong
+        Box(Modifier.fillMaxWidth().height(16.dp).drawBehind {
+            // Track and knob share one centre, even on the first frame after a resize.
+            val half = minOf(8.dp.toPx(), size.width / 2f)
+            val travel = size.width - 2f * half
+            val x = half + (if (rtl) 1f - fraction else fraction) * travel
+            val start = if (rtl) size.width - half else half
+            val center = Offset(x, size.height / 2f)
+            val stroke = 4.dp.toPx()
+            drawLine(trackInactive, Offset(half, center.y), Offset(size.width - half, center.y), stroke, StrokeCap.Round)
+            if (fraction > 0f) drawLine(trackActive, Offset(start, center.y), center, stroke, StrokeCap.Round)
+            val radius = thumb.toPx() / 2f
+            val edge = 1.dp.toPx().coerceAtLeast(1f)
+            drawCircle(thumbColor, radius, center)
+            drawCircle(outline, radius - edge / 2f, center, style = Stroke(edge))
+        })
     }
 }
 
@@ -702,32 +908,30 @@ fun Badge(text: String, modifier: Modifier = Modifier, accent: Boolean = false) 
     ) { FText(text, style = Fluent.type.caption, color = if (accent) c.onButton else c.textSecondary, maxLines = 1) }
 }
 
+private val StremioLogoGradient = Brush.linearGradient(listOf(Color(0xFFA055F5), Color(0xFF6B26A6)))
+
 /** Stremio logo icon: purple rounded disc with white forward-pointing play triangle */
 @Composable
 fun StremioLogo(size: Dp = 14.dp, modifier: Modifier = Modifier) {
-    val shape = RoundedCornerShape(size * 0.28f)
     Box(
         modifier = modifier
             .size(size)
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFFA055F5), Color(0xFF6B26A6))
-                )
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(modifier = Modifier.size(size * 0.55f)) {
-            val w = this.size.width
-            val h = this.size.height
-            val path = Path().apply {
-                moveTo(w * 0.2f, h * 0.1f)
-                lineTo(w * 0.9f, h * 0.5f)
-                lineTo(w * 0.2f, h * 0.9f)
-                close()
-            }
-            drawPath(path, color = Color.White)
-        }
-    }
+            .background(StremioLogoGradient)
+            .drawWithCache {
+                val inset = this.size.width * 0.225f
+                val w = this.size.width - inset * 2f
+                val h = this.size.height - inset * 2f
+                val path = Path().apply {
+                    moveTo(inset + w * 0.2f, inset + h * 0.1f)
+                    lineTo(inset + w * 0.9f, inset + h * 0.5f)
+                    lineTo(inset + w * 0.2f, inset + h * 0.9f)
+                    close()
+                }
+                onDrawBehind {
+                    drawPath(path, color = Color.White)
+                }
+            },
+    )
 }
 
 /** Purple Stremio badge with logo for Stremio add-on providers */
@@ -760,8 +964,10 @@ fun Chip(text: String, selected: Boolean, onClick: () -> Unit, modifier: Modifie
     Row(
         modifier
             .height(32.dp)
-            .background(if (selected) c.primaryFill(hovered, pressed) else SolidColor(if (hovered) c.controlHover else Color.Transparent), shape)
-            .hairBorder(if (selected) c.primaryBorder(hovered) else if (hovered) c.strokeStrong else c.stroke, shape)
+            // a grey pill with nothing round it; the chosen one is the white one
+            .background(if (selected) c.primaryFill(hovered, pressed) else SolidColor(if (hovered) c.controlHover else c.control), shape)
+            .hairBorder(if (selected) c.primaryBorder(hovered) else Color.Transparent, shape)
+            .semantics { this.selected = selected }
             .fluentClickable(source, true, shape, Role.Tab, onClick)
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -775,10 +981,34 @@ fun Chip(text: String, selected: Boolean, onClick: () -> Unit, modifier: Modifie
     }
 }
 
-/** Scrim-gradient helper used on media surfaces */
-fun verticalScrim(from: Color, to: Color): Brush = Brush.verticalGradient(listOf(from, to))
-
 @Composable
 fun BoxScope.Fill(color: Color) {
     Box(Modifier.matchParentSize().background(color))
+}
+
+/**
+ * Under the pointer (as Compose places it: 24 dp below, to the right), or above it when there is no room below. Compose only pushed a tip that
+ * did not fit back inside the window: at the player's bottom bar it then lay over the buttons beside the one pointed at.
+ */
+private object CursorFlip : TooltipPlacement {
+    @Composable
+    override fun positionProvider(cursorPosition: Offset): androidx.compose.ui.window.PopupPositionProvider {
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val below = with(density) { 24.dp.roundToPx() }
+        val above = with(density) { 10.dp.roundToPx() }
+        return remember(cursorPosition, below, above) {
+            object : androidx.compose.ui.window.PopupPositionProvider {
+                override fun calculatePosition(
+                    anchorBounds: androidx.compose.ui.unit.IntRect, windowSize: androidx.compose.ui.unit.IntSize,
+                    layoutDirection: androidx.compose.ui.unit.LayoutDirection, popupContentSize: androidx.compose.ui.unit.IntSize,
+                ): androidx.compose.ui.unit.IntOffset {
+                    val cx = anchorBounds.left + cursorPosition.x.roundToInt()
+                    val cy = anchorBounds.top + cursorPosition.y.roundToInt()
+                    val y = if (cy + below + popupContentSize.height <= windowSize.height) cy + below else cy - above - popupContentSize.height
+                    val x = cx.coerceAtMost(windowSize.width - popupContentSize.width).coerceAtLeast(0)
+                    return androidx.compose.ui.unit.IntOffset(x, y.coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0)))
+                }
+            }
+        }
+    }
 }

@@ -43,7 +43,14 @@ class ContextImpl private constructor(
     private val configurationOverride: Configuration?,
 ) : Context() {
     companion object {
-        private val prefs = ConcurrentHashMap<String, SharedPreferencesImpl>()
+        private data class Store(val root: File, val name: String, val host: Boolean) {
+            fun file(): File {
+                val dir = if (host) SharedPreferencesImpl.HOST_PREFS_DIR_NAME else "shared_prefs"
+                return File(File(root, dir), "$name.xml")
+            }
+        }
+
+        private val prefs = ConcurrentHashMap<Store, SharedPreferencesImpl>()
         private val receivers = ConcurrentHashMap<BroadcastReceiver, IntentFilter>()
         private val sharedPackageManager = PackageManager()
         private val notificationManager = NotificationManager()
@@ -58,6 +65,10 @@ class ContextImpl private constructor(
 
         @Volatile
         var appResourceTable: ResourceTable? = null
+            set(value) {
+                field = value
+                cachedResources = null
+            }
 
         @Volatile
         private var cachedResources: Resources? = null
@@ -71,9 +82,29 @@ class ContextImpl private constructor(
             cachedResources = null
         }
 
+        private fun storeFor(name: String): Store {
+            require(name.isNotBlank() && !name.contains('/') && !name.contains('\\') && !name.contains("..")) {
+                "Invalid SharedPreferences name: $name"
+            }
+            val isHost = SharedPreferencesImpl.isHostPreferenceName(name)
+            val fileBase = if (isHost) {
+                val lower = name.lowercase(java.util.Locale.ROOT)
+                if (lower.endsWith(".xml")) lower.dropLast(4) else lower
+            } else {
+                name
+            }
+            return Store(AndroidRuntime.dataDir, fileBase, isHost)
+        }
+
         @JvmStatic
-        fun sharedPreferences(name: String): SharedPreferencesImpl =
-            prefs.getOrPut(name) { SharedPreferencesImpl(File(AndroidRuntime.sharedPrefsDir(), "$name.xml")) }
+        fun sharedPreferences(name: String): SharedPreferencesImpl {
+            // Only the winning constructor registers a poller entry. Cached reads never touch the filesystem.
+            return prefs.computeIfAbsent(storeFor(name)) { store ->
+                val file = store.file()
+                com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier { file.parentFile.mkdirs() })
+                SharedPreferencesImpl(file)
+            }
+        }
     }
 
     private val mainLooper = Looper.getMainLooper()
@@ -135,8 +166,21 @@ class ContextImpl private constructor(
     override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = sharedPreferences(name)
 
     override fun deleteSharedPreferences(name: String): Boolean {
-        prefs.remove(name)?.edit()?.clear()?.commit()
-        return File(AndroidRuntime.sharedPrefsDir(), "$name.xml").delete()
+        val store = storeFor(name)
+        val xmlFile = store.file()
+        prefs.remove(store)?.let { sp ->
+            sp.edit().clear().commit()
+            sp.closeAndUnregister()
+        }
+        SharedPreferencesImpl.walFileFor(xmlFile).delete()
+        SharedPreferencesImpl.lockFileFor(xmlFile).delete()
+        val fileBase = xmlFile.nameWithoutExtension
+        val legacyDir = AndroidRuntime.sharedPrefsDir()
+        File(legacyDir, "$fileBase.xml.wal").delete()
+        File(legacyDir, "$fileBase.lock").delete()
+        val deletedPrimary = xmlFile.delete()
+        val deletedLegacy = if (store.host) File(legacyDir, "$fileBase.xml").delete() else false
+        return deletedPrimary || deletedLegacy
     }
 
     override fun openFileInput(name: String): FileInputStream = FileInputStream(File(filesDir, name))

@@ -39,7 +39,8 @@ object LogBuffer {
         val time = synchronized(format) { format.format(Date()) }
         val tid = Thread.currentThread().threadId()
         val prefix = "$time ${pid.toString().padStart(5)} ${tid.toString().padStart(5)} ${priorityChar(priority)} ${tag ?: "null"}: "
-        val text = msg ?: "null"
+        // masked before it is kept anywhere: the buffer, app.log and the console all go into bug reports
+        val text = LogMask.mask(msg ?: "null")
         for (part in text.split('\n')) {
             val line = prefix + part
             lines.addLast(line)
@@ -64,6 +65,8 @@ object LogBuffer {
         if (fileWriter != null) return
         runCatching { dir.mkdirs() }
         val file = File(dir, name)
+        // what was logged before the file was opened (when main() began: the JVM's own start-up time) goes in first
+        for (line in lines) fileQueue.offer(line)
         fileWriter = Thread({
             var out: java.io.Writer? = null
             var w: java.io.Writer
@@ -72,15 +75,30 @@ object LogBuffer {
                 w = file.bufferedWriter(Charsets.UTF_8); out = w
                 var written = 0L
                 var lastFlush = System.currentTimeMillis()
+                var dirty = false
                 while (true) {
-                    val line = fileQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    if (line != null) { w.write(line); w.write("\n"); written += line.length + 1 }
+                    val line = if (dirty) {
+                        fileQueue.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    } else {
+                        // Zero idle wakeups when nothing is buffered for flush.
+                        fileQueue.take()
+                    }
+                    if (line != null) {
+                        w.write(line)
+                        w.write("\n")
+                        written += line.length + 1
+                        dirty = true
+                    }
                     val now = System.currentTimeMillis()
-                    if (line == null || now - lastFlush > 1000) { w.flush(); lastFlush = now }
+                    if (dirty && (line == null || now - lastFlush > 1000)) {
+                        w.flush()
+                        lastFlush = now
+                        if (line == null) dirty = false
+                    }
                     if (written > 3_000_000L) {
                         w.close()
                         File(dir, "$name.1").delete(); file.renameTo(File(dir, "$name.1"))
-                        w = file.bufferedWriter(Charsets.UTF_8); out = w; written = 0
+                        w = file.bufferedWriter(Charsets.UTF_8); out = w; written = 0; dirty = false
                     }
                 }
             } catch (_: Throwable) {

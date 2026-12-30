@@ -1,5 +1,7 @@
 package com.lagradost.desktop
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
@@ -31,6 +33,13 @@ object DesktopLifecycle {
     fun install(act: MainActivity) {
         activity = act
         act.desktopSetResumed(true)
+        com.lagradost.desktop.runtime.SharedPreferencesImpl.pollIntervalProvider = {
+            when {
+                windowMinimized -> 15_000L
+                !windowActive -> 5_000L
+                else -> 2_000L
+            }
+        }
         val app = AndroidRuntime.applicationContext as? Application ?: return
         app.onLifecycleCallbackRegistered = { callback ->
             // the plugin has finished its own start by then
@@ -48,16 +57,55 @@ object DesktopLifecycle {
         }
     }
 
+    /** Whether the main window (or its native video overlay) currently holds keyboard focus. */
+    var windowFocused by androidx.compose.runtime.mutableStateOf(true)
+        private set
+
+    /** Whether the main window is currently minimized / iconified. */
+    var windowMinimized by androidx.compose.runtime.mutableStateOf(false)
+        private set
+
+    /**
+     * False while the main window is not the active one (another app in front, or the window minimised): what only decorates the page
+     * (the Home banner turning its slides) stops then. Home kept redrawing the whole window 8 times a second for its banner's progress line,
+     * also minimised: 9-10 % of a core for nothing, measured.
+     */
+    val windowActive: Boolean
+        get() = windowFocused && !windowMinimized
+
+    /** Whether the callbacks were last told "paused", and the "resumed" that waits for the end of the gap */
+    private var toldPaused = false
+    private var pendingResume: javax.swing.Timer? = null
+
+    /** The main window was minimized (iconified) or restored (called on the UI thread). */
+    fun windowMinimized(minimized: Boolean) {
+        windowMinimized = minimized
+        com.lagradost.desktop.platform.DesktopMemoryTrim.onWindowMinimized(minimized)
+    }
+
     /** The main window gained or lost the keyboard focus (called on the UI thread) */
     fun windowFocus(gained: Boolean) {
+        windowFocused = gained
         val a: Activity = activity ?: return
-        if (gained) com.lagradost.desktop.platform.PrefsBackup.maybeBackup("window focus")
+        if (gained && com.lagradost.desktop.ui.Startup.revealed.isCompleted) com.lagradost.desktop.platform.PrefsBackup.maybeBackup("window focus")
         val app = AndroidRuntime.applicationContext as? Application ?: return
         if (gained) {
             val now = System.currentTimeMillis()
-            if (now - lastResumeAt < RESUME_GAP_MS) return
+            val wait = RESUME_GAP_MS - (now - lastResumeAt)
+            if (wait > 0) {
+                // not told at every Alt+Tab; but callbacks that were told "paused" were left paused for as long as the window kept the focus
+                // (Alt+Tab away and back within the gap): they hear "resumed" once the gap is over, if the window is still the active one
+                if (toldPaused && pendingResume == null) {
+                    pendingResume = javax.swing.Timer(wait.toInt().coerceAtLeast(1)) { pendingResume = null; if (windowActive) windowFocus(true) }
+                        .apply { isRepeats = false; start() }
+                }
+                return
+            }
+            pendingResume?.stop()
+            pendingResume = null
             lastResumeAt = now
-        }
+            toldPaused = false
+        } else toldPaused = true
         val callbacks = app.lifecycleCallbacks()
         if (callbacks.isNotEmpty()) Log.i(TAG, "window ${if (gained) "gained" else "lost"} the focus: ${callbacks.size} lifecycle callback(s) told")
         for (callback in callbacks) {

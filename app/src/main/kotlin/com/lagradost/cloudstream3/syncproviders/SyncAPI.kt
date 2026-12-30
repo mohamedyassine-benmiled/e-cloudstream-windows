@@ -133,21 +133,28 @@ abstract class SyncAPI : AuthAPI() {
     data class Page(
         val title: UiText, var items: List<LibraryItem>
     ) {
-        fun sort(method: ListSorting?, query: String? = null) {
+        fun sort(method: ListSorting?, query: String? = null) = sortWithCancellation(method, query) {}
+
+        internal fun sortWithCancellation(method: ListSorting?, query: String?, checkActive: () -> Unit) {
             items = when (method) {
                 ListSorting.Query ->
-                    if (query != null) {
-                        items.sortedBy {
-                            -Levenshtein.partialRatio(
-                                query.lowercase(), it.name.lowercase()
-                            )
+                    if (query != null && items.size > 1) {
+                        // Score each title once. Keep ties in input order, just like a stable sort.
+                        val needle = query.lowercase()
+                        val byScore = items.groupBy {
+                            checkActive()
+                            Levenshtein.partialRatio(needle, it.name.lowercase())
+                        }
+                        buildList(items.size) {
+                            for (score in byScore.keys.sortedDescending()) addAll(byScore.getValue(score))
                         }
                     } else items
 
                 ListSorting.RatingHigh -> items.sortedBy { -(it.personalRating?.toInt(100) ?: 0) }
                 ListSorting.RatingLow -> items.sortedBy { (it.personalRating?.toInt(100) ?: 0) }
-                ListSorting.AlphabeticalA -> items.sortedBy { it.name }
-                ListSorting.AlphabeticalZ -> items.sortedBy { it.name }.reversed()
+                // desktop: letters of either case together ("xxxHOLiC" came after "Zom 100": every small letter sorted after every capital)
+                ListSorting.AlphabeticalA -> items.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+                ListSorting.AlphabeticalZ -> items.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }).reversed()
                 ListSorting.UpdatedNew -> items.sortedBy { it.lastUpdatedUnixTime?.times(-1) }
                 ListSorting.UpdatedOld -> items.sortedBy { it.lastUpdatedUnixTime }
                 ListSorting.ReleaseDateNew -> items.sortedByDescending { it.releaseDate }

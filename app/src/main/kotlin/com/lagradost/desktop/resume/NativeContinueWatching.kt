@@ -28,18 +28,6 @@ data class RemoteResumeCard(val request: RemoteResumeRequest) : SearchResponse {
     override var score: Score? = null
 }
 
-/** An account notice remains inside its provider row and never pretends to be a playable title. */
-data class NativeResumeNotice(val owner: ResumeSourceKey, val signIn: Boolean, override val name: String) : SearchResponse {
-    override val url = "native-resume-notice:${owner.providerId}:$signIn"
-    override val apiName = owner.providerId
-    override var type: TvType? = TvType.Others
-    override var posterUrl: String? = null
-    override var posterHeaders: Map<String, String>? = null
-    override var id: Int? = null
-    override var quality: SearchQuality? = null
-    override var score: Score? = null
-}
-
 internal fun ResumeSourceKey.belongsToHomeProvider(providerName: String?, providerPlugin: String?): Boolean =
     providerPlugin != null && providerId == providerName && pluginId == providerPlugin
 
@@ -81,7 +69,24 @@ data class NativeResumeShelf(
     val error: ResumeFailure? = null,
     val newEpisodes: Boolean = false,
     val consumedCursors: Set<String> = emptySet(),
+    val revision: Long = 0,
 )
+
+/**
+ * The row exists only while the extension has something of a signed-in account to show. Signed out, an expired login or a failed first
+ * request give no row at all, so the extension then looks like any other.
+ */
+internal fun NativeResumeShelf.hasHomeRow(): Boolean = state == ResumeListState.READY && cards.isNotEmpty()
+
+/** A refresh of the same account keeps what is on screen when nothing changed (pages loaded so far) or when it only failed. */
+internal fun refreshedShelf(old: NativeResumeShelf?, new: NativeResumeShelf): NativeResumeShelf {
+    if (old == null || old.owner != new.owner || old.revision != new.revision || old.cards.isEmpty()) return new
+    if (new.error != null) return if (new.context == null || new.context == old.context) old.copy(error = new.error) else new
+    if (new.state != ResumeListState.READY || new.context != old.context || new.cards.isEmpty()) return new
+    // a first page that says there is no more is the whole list: what is on screen beyond it was removed from the account
+    val samePages = old.cards.take(new.cards.size) == new.cards && (new.nextCursor != null || old.cards.size == new.cards.size)
+    return if (samePages) old.copy(error = null) else new
+}
 
 /** Remote cache is independent of local history; only explicit Hide writes a separate preference. */
 object NativeContinueWatching {
@@ -90,23 +95,28 @@ object NativeContinueWatching {
     private val more = ConcurrentHashMap.newKeySet<ResumeSourceKey>()
     private val state = MutableStateFlow<List<NativeResumeShelf>>(emptyList())
     val shelves = state.asStateFlow()
+    private val reloads = MutableStateFlow(0L)
+    internal val refreshes = reloads.asStateFlow()
 
     init {
         scope.launch {
-            combine(NativeResumeBridge.changes, DataStoreHelper.selectedAccountNumberFlow) { revision, _ -> revision }
+            combine(NativeResumeBridge.changes, DataStoreHelper.selectedAccountNumberFlow, reloads) { revision, _, _ -> revision }
                 .collectLatest { revision ->
-                    state.value = emptyList()
                     val profile = DataStoreHelper.currentAccount
                     val sources = NativeResumeBridge.registeredSources().filter(::providerStillLoaded).sortedBy { it.providerId }
+                    // Another account, profile or extension: its rows go at once. A plain refresh keeps them until the answer is here.
+                    state.update { old -> old.filter { it.owner in sources && it.revision == revision && it.context?.profileId == profile } }
                     val result = coroutineScope {
                         sources.map { owner -> async { permits.withPermit { firstPage(owner, profile, revision) } } }.awaitAll()
                     }
-                    if (revision == NativeResumeBridge.changes.value && profile == DataStoreHelper.currentAccount) state.value = result
+                    if (revision == NativeResumeBridge.changes.value && profile == DataStoreHelper.currentAccount)
+                        state.update { old -> result.map { new -> refreshedShelf(old.firstOrNull { it.owner == new.owner }, new.copy(revision = revision)) } }
                 }
         }
     }
 
-    fun refresh() = NativeResumeBridge.invalidate()
+    /** Asks the signed-in accounts again. Unlike a login or logout this does not invalidate the cards on screen. */
+    fun refresh() { reloads.update { it + 1 } }
 
     private fun providerStillLoaded(owner: ResumeSourceKey): Boolean =
         APIHolder.getApiFromNameNull(owner.providerId)?.sourcePlugin == owner.pluginId

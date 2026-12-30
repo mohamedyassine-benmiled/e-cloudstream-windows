@@ -1,6 +1,7 @@
 package com.lagradost.desktop.ui.screens.schedule
 
 import com.lagradost.desktop.ui.fluent.hoverEdge
+import com.lagradost.desktop.ui.fluent.collectIsHoveredWhenStillAsState
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
@@ -37,18 +38,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.desktop.core.Navigator
+import com.lagradost.desktop.core.rememberEntryState
 import com.lagradost.desktop.notify.AiringSchedule
 import com.lagradost.desktop.ui.components.RemoteImage
 import com.lagradost.desktop.ui.fluent.Badge
@@ -58,6 +63,7 @@ import com.lagradost.desktop.ui.fluent.Chip
 import com.lagradost.desktop.ui.fluent.EmptyState
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.lightShadow
 import com.lagradost.desktop.ui.fluent.FluentMotion
 import com.lagradost.desktop.ui.fluent.FluentShapes
 import com.lagradost.desktop.ui.fluent.Icon
@@ -103,24 +109,64 @@ internal class TimetableState(val first: LocalDate, val zone: ZoneId) {
     var selected by mutableStateOf(0)
     internal var show by mutableStateOf<Show?>(null)
     var refresh by mutableStateOf(0)
+    var loadedRefresh = -1
     var loaded by mutableStateOf<Result<List<AiringSchedule.Airing>>?>(null)
     var nowMs by mutableLongStateOf(System.currentTimeMillis())
-    var showAired by mutableStateOf(false)
+    /** The episodes that aired earlier today: shown or folded by the user; null = folded while more are to come today, shown when none are (late at night the page was empty) */
+    var showAired by mutableStateOf<Boolean?>(null)
 
     /** The filter in use: the viewer's choice, else the library's titles when any of them airs this week, else everything */
     internal fun activeShow(): Show = show ?: if (loaded?.getOrNull().orEmpty().any { it.inList }) Show.Mine else Show.All
+
+    internal val byDay: Map<LocalDate, List<AiringSchedule.Airing>> by derivedStateOf {
+        val currentShow = activeShow()
+        loaded?.getOrNull().orEmpty()
+            .filter { currentShow.keeps(it) }
+            .sortedWith(compareBy<AiringSchedule.Airing>({ it.airingAt }, { -it.popularity }))
+            .groupBy { Instant.ofEpochSecond(it.airingAt).atZone(zone).toLocalDate() }
+    }
 }
 
 @Composable
-internal fun rememberTimetable(): TimetableState {
+internal fun rememberTimetable(active: Boolean = true): TimetableState {
     val zone = remember { ZoneId.systemDefault() }
-    val state = remember { TimetableState(LocalDate.now(zone), zone) }
-    LaunchedEffect(state.refresh) {
+    // the page left open past midnight moves on to the new day (it kept calling yesterday "Today", every episode of it aired, and the new
+    // day's episodes stood under "Tomorrow")
+    var today by rememberEntryState("timetable:today") { mutableStateOf(LocalDate.now(zone)) }
+    var state by rememberEntryState("timetable:state") { mutableStateOf(TimetableState(today, zone)) }
+    var activated by rememberEntryState("timetable:activated") { mutableStateOf(active) }
+    if (active && !activated) activated = true
+    LaunchedEffect(state, state.refresh, activated) {
+        if (!activated) return@LaunchedEffect
+        if (state.loaded != null && state.loadedRefresh == state.refresh) return@LaunchedEffect
         state.loaded = null
-        state.loaded = runCatching { AiringSchedule.timetable(state.first, 7, force = state.refresh > 0) }
+        // a load stopped by Reload (or by leaving) is not stored as a failure: it flashed "could not be loaded" before the new one came in
+        val result = runCatching { AiringSchedule.timetable(state.first, 7, force = state.refresh > 0) }
+        if (!kotlinx.coroutines.currentCoroutineContext().let { it[kotlinx.coroutines.Job]?.isActive != false }) return@LaunchedEffect
+        state.loaded = result
+        state.loadedRefresh = state.refresh
     }
-    // the clock moves: "in 12 min" and the now line stay right while the page is open
-    LaunchedEffect(Unit) { while (true) { delay(30_000); state.nowMs = System.currentTimeMillis() } }
+    // the clock moves: "in 12 min" and the now line stay right while the page is open (paused when inactive/unfocused/minimized)
+    val timersActive = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current.timersActive
+    LaunchedEffect(state, active, timersActive) {
+        if (!active) return@LaunchedEffect
+        state.nowMs = System.currentTimeMillis()
+        LocalDate.now(zone).takeIf { it != state.first }?.let { newDay ->
+            today = newDay
+            state = TimetableState(newDay, zone)
+            return@LaunchedEffect
+        }
+        if (!timersActive) return@LaunchedEffect
+        while (true) {
+            delay(30_000)
+            state.nowMs = System.currentTimeMillis()
+            LocalDate.now(zone).takeIf { it != state.first }?.let { newDay ->
+                today = newDay
+                state = TimetableState(newDay, zone)
+                return@LaunchedEffect
+            }
+        }
+    }
     return state
 }
 
@@ -132,36 +178,34 @@ internal fun rememberTimetable(): TimetableState {
 internal fun LazyListScope.timetable(t: TimetableState, width: Dp, list: LazyListState) {
     val result = t.loaded
     val show = t.activeShow()
-    val shown = result?.getOrNull().orEmpty().filter { show.keeps(it) }
-        .sortedWith(compareBy<AiringSchedule.Airing>({ it.airingAt }, { -it.popularity }))
-    val byDay = shown.groupBy { Instant.ofEpochSecond(it.airingAt).atZone(t.zone).toLocalDate() }
+    val byDay = t.byDay
 
-    stickyHeader(key = "days") { StickyDays(t, list) { d -> if (result == null) null else byDay[d]?.size ?: 0 } }
+    stickyHeader(key = "days", contentType = "days") { StickyDays(t, list) { d -> if (result == null) null else byDay[d]?.size ?: 0 } }
 
     val day = t.first.plusDays(t.selected.toLong())
     val list = byDay[day].orEmpty()
     when {
         result == null -> {
-            item(key = "loading") {
+            item(key = "loading", contentType = "loading") {
                 Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     repeat(4) { Box(Modifier.fillMaxWidth().height(92.dp).clip(RoundedCornerShape(FluentShapes.card)).shimmer()) }
                 }
             }
         }
-        result.isFailure -> item(key = "failed") {
+        result.isFailure -> item(key = "failed", contentType = "failed") {
             EmptyState(Icons.Warning, "The timetable could not be loaded", result.exceptionOrNull()?.message ?: "Check the connection and try again.") {
                 Button("Try again", { t.refresh++ }, kind = ButtonKind.Accent, icon = Icons.Refresh, height = 36.dp)
             }
         }
         else -> {
-            item(key = "dayhead") { DayHeader(t, day, list.size, show) }
+            item(key = "dayhead", contentType = "dayhead") { DayHeader(t, day, list.size, show) }
             if (show == Show.Mine && result.getOrNull().orEmpty().none { it.inList }) {
-                item(key = "nolist") {
+                item(key = "nolist", contentType = "nolist") {
                     FText("Nothing in your library airs this week. \"My list\" needs titles you saved, subscribed to or favourited.", color = Fluent.colors.textSecondary)
                 }
             }
             if (list.isEmpty()) {
-                item(key = "empty") {
+                item(key = "empty", contentType = "empty") {
                     EmptyState(
                         Icons.Calendar, if (show == Show.Mine) "Nothing from your list airs ${dayWord(day, t.first)}" else "Nothing is scheduled ${dayWord(day, t.first)}",
                         if (show != Show.All) "Switch to \"Everything\" to see every show." else "Try another day.",
@@ -195,10 +239,25 @@ private fun dayTitle(day: LocalDate, first: LocalDate): String = when (day) {
 private fun StickyDays(t: TimetableState, list: LazyListState, count: (LocalDate) -> Int?) {
     val bg = Fluent.colors.bg
     // the header is item 2 (title, tabs, days): scrolled past its own place = stuck
-    val stuck by remember { derivedStateOf { list.firstVisibleItemIndex > 2 || (list.firstVisibleItemIndex == 2 && list.firstVisibleItemScrollOffset > 0) } }
-    val top by animateDpAsState(if (stuck) TopBarHeight + 6.dp else 0.dp, FluentMotion.tweenStd(160), label = "daysTop")
+    val stuck by remember(list) { derivedStateOf { list.firstVisibleItemIndex > 2 || (list.firstVisibleItemIndex == 2 && list.firstVisibleItemScrollOffset > 0) } }
+    val topState = animateDpAsState(if (stuck) TopBarHeight + 6.dp else 0.dp, FluentMotion.tweenStd(160), label = "daysTop")
+    // the page colour behind the days only while they hold the top of the window over the list that scrolls under them (in their own place the page, and its glow, shows through)
+    val coverState = androidx.compose.animation.core.animateFloatAsState(if (stuck) 1f else 0f, FluentMotion.tweenStd(160), label = "daysCover")
     Box(
-        Modifier.fillMaxWidth().background(Brush.verticalGradient(0f to bg, 0.86f to bg, 1f to bg.copy(alpha = 0f))).padding(top = top, bottom = 18.dp),
+        Modifier.fillMaxWidth().drawWithCache {
+            val coverBrush = Brush.verticalGradient(0f to bg, 0.86f to bg, 1f to bg.copy(alpha = 0f))
+            onDrawBehind {
+                val cover = coverState.value
+                if (cover > 0.01f) drawRect(coverBrush, alpha = cover)
+            }
+        }.layout { measurable, constraints ->
+            val topPx = topState.value.roundToPx()
+            val bottomPx = 18.dp.roundToPx()
+            val placeable = measurable.measure(constraints)
+            layout(placeable.width, placeable.height + topPx + bottomPx) {
+                placeable.placeRelative(0, topPx)
+            }
+        },
     ) {
         Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             for (i in 0 until 7) {
@@ -209,20 +268,23 @@ private fun StickyDays(t: TimetableState, list: LazyListState, count: (LocalDate
     }
 }
 
+private val DayButtonShape = RoundedCornerShape(16.dp)
+
 @Composable
 private fun DayButton(day: LocalDate, today: Boolean, on: Boolean, count: Int?, onClick: () -> Unit) {
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(16.dp)
-    val lift by animateFloatAsState(if (hovered && !on) 1.03f else 1f, FluentMotion.tweenStd(140), label = "dayLift")
+    var everHovered by remember { mutableStateOf(false) }
+    if (hovered && !everHovered) everHovered = true
+    val shape = DayButtonShape
+    val liftState = if (everHovered) animateFloatAsState(if (hovered && !on) 1.03f else 1f, FluentMotion.tweenStd(140), label = "dayLift") else null
     val fg = if (on) c.primaryContent() else c.text
     val soft = if (on) c.primaryContent().copy(alpha = 0.7f) else c.textSecondary
     Column(
-        Modifier.fillMaxWidth().height(82.dp).graphicsLayer { scaleX = lift; scaleY = lift }
+        Modifier.fillMaxWidth().height(82.dp).graphicsLayer { val s = liftState?.value ?: 1f; scaleX = s; scaleY = s }
             .background(if (on) c.primaryFill(hovered, false) else SolidColor(if (hovered) c.cardHover else c.card), shape)
-            .hairBorder(if (on) c.primaryBorder(hovered) else c.stroke, shape)
-            .hoverable(source)
+            .hairBorder(if (on) c.primaryBorder(hovered) else Color.Transparent, shape)
             .fluentClickable(source, true, shape, Role.Tab, onClick),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
     ) {
@@ -264,17 +326,18 @@ private fun LazyListScope.timeline(t: TimetableState, list: List<AiringSchedule.
     val coming = if (today) list.filter { it.airingAt > nowSec } else list
     val perRow = ((width - TimeColumn - RailColumn + 12.dp) / (CardMin + 12.dp)).toInt().coerceAtLeast(1)
     if (aired.isNotEmpty()) {
-        item(key = "fold") { AiredFold(aired.size, t.showAired) { t.showAired = !t.showAired } }
-        if (t.showAired) slots(aired).forEach { (time, items) -> item(key = "aired-$time") { Slot(time, items, true, nowSec, perRow, last = false) } }
+        val open = t.showAired ?: (today && coming.isEmpty())
+        item(key = "fold", contentType = "fold") { AiredFold(aired.size, open) { t.showAired = !open } }
+        if (open) slots(aired).forEach { (time, items) -> item(key = "aired-$time", contentType = "slot") { Slot(time, items, true, nowSec, perRow, last = false) } }
     }
-    if (today) item(key = "now") { NowLine(t.nowMs) }
+    if (today) item(key = "now", contentType = "now") { NowLine(t.nowMs) }
     val rest = slots(coming)
     if (coming.isEmpty() && today) {
-        item(key = "done") {
+        item(key = "done", contentType = "done") {
             FText("That was the last episode of today.", color = Fluent.colors.textSecondary, modifier = Modifier.padding(start = TimeColumn + RailColumn, top = 6.dp, bottom = 10.dp))
         }
     }
-    rest.forEachIndexed { i, (time, items) -> item(key = "slot-$time") { Slot(time, items, false, nowSec, perRow, last = i == rest.lastIndex) } }
+    rest.forEachIndexed { i, (time, items) -> item(key = "slot-$time", contentType = "slot") { Slot(time, items, false, nowSec, perRow, last = i == rest.lastIndex) } }
 }
 
 /** The episodes of one moment (the same minute) together, in time order */
@@ -315,11 +378,12 @@ private fun NowLine(nowMs: Long) {
 @Composable
 private fun Slot(time: Long, items: List<AiringSchedule.Airing>, aired: Boolean, nowSec: Long, perRow: Int, last: Boolean) {
     val c = Fluent.colors
-    val label = Instant.ofEpochSecond(time).atZone(ZoneId.systemDefault()).format(timeFormat)
+    val label = remember(time) { Instant.ofEpochSecond(time).atZone(ZoneId.systemDefault()).format(timeFormat) }
+    val rows = remember(items, perRow) { items.chunked(perRow) }
     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
         Column(Modifier.width(TimeColumn).padding(top = 2.dp)) {
-            FText(label, style = Fluent.type.bodyStrong, color = if (aired) c.textSecondary else c.text, maxLines = 1, softWrap = false)
-            if (!aired) FText(countdown(time - nowSec), style = Fluent.type.caption, color = c.accentText, maxLines = 1, softWrap = false)
+            FText(label, style = Fluent.type.bodyStrong, color = if (aired) c.textSecondary else c.text, maxLines = 1, softWrap = false, translate = false)
+            if (!aired) FText(countdown(time - nowSec), style = Fluent.type.caption, color = c.accentText, maxLines = 2)
         }
         // the rail: a dot at the time, a line down to the next one
         val line = c.stroke
@@ -332,7 +396,7 @@ private fun Slot(time: Long, items: List<AiringSchedule.Airing>, aired: Boolean,
             },
         )
         Column(Modifier.weight(1f).padding(bottom = 18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items.chunked(perRow).forEach { row ->
+            rows.forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     row.forEach { a -> Box(Modifier.weight(1f)) { EpisodeCard(a, aired) } }
                     repeat(perRow - row.size) { Box(Modifier.weight(1f)) }
@@ -366,20 +430,22 @@ private fun formatName(format: String?): String? = when (format) {
 private fun EpisodeCard(a: AiringSchedule.Airing, aired: Boolean) {
     val c = Fluent.colors
     val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
+    val hovered by source.collectIsHoveredWhenStillAsState()
     val shape = RoundedCornerShape(FluentShapes.card)
-    val edge by animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(140), label = "epEdge")
-    val lift by animateFloatAsState(if (hovered) 1.012f else 1f, FluentMotion.tweenStd(140), label = "epLift")
+    val edgeState = animateColorAsState(if (hovered) c.hoverEdge else c.stroke, FluentMotion.tweenStd(140), label = "epEdge")
+    val liftState = animateFloatAsState(if (hovered) 1.012f else 1f, FluentMotion.tweenStd(140), label = "epLift")
     Row(
-        Modifier.fillMaxWidth().height(92.dp).graphicsLayer { scaleX = lift; scaleY = lift }
-            .clip(shape).background(if (hovered) c.cardHover else c.card, shape)
-            .hairBorder(edge, shape)
-            .hoverable(source)
+        Modifier.fillMaxWidth().height(92.dp).graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }
+            .lightShadow(shape).clip(shape).background(if (hovered) c.cardHover else c.card, shape)
+            .hairBorder(shape) { edgeState.value }
             .fluentClickable(source, true, shape, Role.Button) { Navigator.search(a.title) }
             .padding(10.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.height(72.dp).width(50.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control).alpha(if (aired) 0.6f else 1f)) {
+        Box(
+            Modifier.height(72.dp).width(50.dp).clip(RoundedCornerShape(FluentShapes.small)).background(c.control)
+                .graphicsLayer { alpha = if (aired) 0.6f else 1f; compositingStrategy = CompositingStrategy.ModulateAlpha },
+        ) {
             RemoteImage(a.cover, null, null, Modifier.fillMaxSize(), ContentScale.Crop)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {

@@ -25,7 +25,7 @@ object DataKeep {
     private val explicit: Boolean get() = System.getProperty("cloudstream.data") != null
 
     /** `-Dcloudstream.keep=<folder>` names another place (the tests) */
-    private val folder: File?
+    internal val folder: File?
         get() {
             System.getProperty("cloudstream.keep")?.let { return File(it) }
             val base = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }?.let { File(it) }
@@ -37,35 +37,91 @@ object DataKeep {
 
     /** Called before anything reads the settings */
     fun restoreIfFresh(dataDir: File) {
-        runCatching {
-            if (explicit) return
-            val prefs = File(dataDir, "shared_prefs")
-            if (File(prefs, MARKER).exists() || File(prefs, MAIN_PREFS).exists()) return
-            val keep = folder ?: return
-            val saved = File(keep, "shared_prefs").listFiles { f -> f.isFile && f.name.endsWith(".xml") } ?: return
-            if (saved.isEmpty()) return
-            val from = versionOf(keep)
-            if (from == null || from == AppInfo.version) return
-            prefs.mkdirs()
-            for (f in saved) f.copyTo(File(prefs, f.name), overwrite = false)
-            Log.i(TAG, "a new data folder: ${saved.size} settings files of version $from put back from ${keep.absolutePath}")
-        }.onFailure { Log.w(TAG, "restore failed: ${it.message}") }
+        com.lagradost.desktop.sandbox.SandboxGate.run(Runnable {
+            runCatching {
+                if (explicit) return@runCatching
+                val prefs = File(dataDir, "shared_prefs")
+                val hostPrefs = File(dataDir, SharedPreferencesImpl.HOST_PREFS_DIR_NAME)
+                if (File(hostPrefs, MARKER).exists() || File(hostPrefs, MAIN_PREFS).exists() ||
+                    File(prefs, MARKER).exists() || File(prefs, MAIN_PREFS).exists()
+                ) return@runCatching
+                val keep = folder ?: return@runCatching
+                val savedByName = LinkedHashMap<String, File>()
+                File(keep, "shared_prefs")
+                    .listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { savedByName[it.name.lowercase(Locale.ROOT)] = it }
+                File(keep, SharedPreferencesImpl.HOST_PREFS_DIR_NAME)
+                    .listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { savedByName[it.name.lowercase(Locale.ROOT)] = it }
+                val saved = savedByName.values.toList()
+                if (saved.isEmpty()) return@runCatching
+                val from = versionOf(keep)
+                if (from == null || from == AppInfo.version) return@runCatching
+                for (f in saved) {
+                    if (SharedPreferencesImpl.isHostPreferenceName(f.name)) {
+                        hostPrefs.mkdirs()
+                        f.copyTo(File(hostPrefs, f.name.lowercase(Locale.ROOT)), overwrite = false)
+                    } else {
+                        prefs.mkdirs()
+                        f.copyTo(File(prefs, f.name), overwrite = false)
+                    }
+                }
+                Log.i(TAG, "a new data folder: ${saved.size} settings files of version $from put back from ${keep.absolutePath}")
+            }.onFailure { Log.w(TAG, "restore failed: ${it.message}") }
+        })
+    }
+
+    /** Deletes the copy (a reset that erases everything must not bring the old settings back at the next update) */
+    fun forget() {
+        com.lagradost.desktop.sandbox.SandboxGate.run(Runnable {
+            runCatching { if (!explicit || System.getProperty("cloudstream.keep") != null) folder?.deleteRecursively() }
+        })
     }
 
     /** Called after a snapshot of the settings (start, every 30 minutes) and when the app ends */
     fun mirror() {
-        runCatching {
-            if (explicit || !AndroidRuntime.isInitialized) return
-            val source = File(AndroidRuntime.dataDir, "shared_prefs")
-            val files = source.listFiles { f -> f.isFile && f.name.endsWith(".xml") } ?: return
-            // nothing worth keeping yet (a first start that has not been set up): the copy of an earlier run stays
-            val main = File(source, MARKER)
-            if (!main.exists() || runCatching { main.readText().let { "REPOSITORIES_KEY" in it || "PLUGINS_KEY" in it } }.getOrDefault(false).not()) return
-            val keep = folder ?: return
-            val target = File(keep, "shared_prefs").apply { mkdirs() }
-            for (f in files) f.copyTo(File(target, f.name), overwrite = true)
-            File(keep, "version.txt").writeText(AppInfo.version)
-        }.onFailure { Log.w(TAG, "copy failed: ${it.message}") }
+        com.lagradost.desktop.sandbox.SandboxGate.run(Runnable {
+            runCatching {
+                if (explicit || !AndroidRuntime.isInitialized) return@runCatching
+                val hostSource = File(AndroidRuntime.dataDir, SharedPreferencesImpl.HOST_PREFS_DIR_NAME)
+                val extSource = File(AndroidRuntime.dataDir, "shared_prefs")
+                val filesByName = LinkedHashMap<String, File>()
+                extSource.listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { filesByName[it.name.lowercase(Locale.ROOT)] = it }
+                hostSource.listFiles { f -> f.isFile && f.name.endsWith(".xml", ignoreCase = true) }
+                    ?.forEach { filesByName[it.name.lowercase(Locale.ROOT)] = it }
+                val files = filesByName.values.toList()
+                if (files.isEmpty()) return@runCatching
+                // nothing worth keeping yet (a first start that has not been set up): the copy of an earlier run stays
+                val main = File(hostSource, MARKER).takeIf { it.exists() } ?: File(extSource, MARKER)
+                val hasMarkerKeys = main.exists() && SharedPreferencesImpl.withFileLock(main) {
+                    main.exists() && runCatching {
+                        main.bufferedReader().useLines { lines ->
+                            lines.any { "REPOSITORIES_KEY" in it || "PLUGINS_KEY" in it }
+                        }
+                    }.getOrDefault(false)
+                }
+                if (!hasMarkerKeys) return@runCatching
+                val keep = folder ?: return@runCatching
+                val keepHost = File(keep, SharedPreferencesImpl.HOST_PREFS_DIR_NAME)
+                val keepExt = File(keep, "shared_prefs")
+                for (f in files) {
+                    SharedPreferencesImpl.withFileLock(f) {
+                        if (!f.isFile) return@withFileLock
+                        if (SharedPreferencesImpl.isHostPreferenceName(f.name)) {
+                            keepHost.mkdirs()
+                            val canonicalName = f.name.lowercase(Locale.ROOT)
+                            f.copyTo(File(keepHost, canonicalName), overwrite = true)
+                            runCatching { File(keepExt, canonicalName).delete() }
+                        } else {
+                            keepExt.mkdirs()
+                            f.copyTo(File(keepExt, f.name), overwrite = true)
+                        }
+                    }
+                }
+                File(keep, "version.txt").writeText(AppInfo.version)
+            }.onFailure { Log.w(TAG, "copy failed: ${it.message}") }
+        })
     }
 
     private var hooked = false

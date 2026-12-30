@@ -40,13 +40,15 @@ internal object VBlankClock {
     private val user: User? by lazy { runCatching { Native.load("user32", User::class.java) }.getOrNull() }
     private val gdiDc: GdiDc? by lazy { runCatching { Native.load("gdi32", GdiDc::class.java) }.getOrNull() }
 
+    private val monitorInfoBuf by lazy { Memory(104) }
+
     /** The display ("\\.\DISPLAY2") the player window is on now; null when it cannot be told (the primary display is used then) */
     private fun windowDisplay(): String? = runCatching {
         val u = user ?: return null
         val window = com.lagradost.desktop.ui.DesktopUiHost.window ?: return null
         val hwnd = Native.getComponentPointer(window) ?: return null
         val monitor = u.MonitorFromWindow(hwnd, 2) ?: return null // MONITOR_DEFAULTTONEAREST
-        val info = Memory(104).also { it.clear(); it.setInt(0, 104) } // MONITORINFOEXW: 40 bytes of MONITORINFO, then the 32 characters of szDevice
+        val info = monitorInfoBuf.also { it.clear(); it.setInt(0, 104) } // MONITORINFOEXW: 40 bytes of MONITORINFO, then the 32 characters of szDevice
         if (u.GetMonitorInfoW(monitor, info) == 0) null else info.getWideString(40).takeIf { it.isNotBlank() }
     }.getOrNull()
 
@@ -56,6 +58,7 @@ internal object VBlankClock {
         private set
     @Volatile private var lastAskedAt = 0L
     @Volatile private var failed = false
+    @Volatile private var running = false
     private var thread: Thread? = null
 
     /** True when the refresh grid is known and fresh; starts the helper thread when it is not running */
@@ -64,13 +67,14 @@ internal object VBlankClock {
             if (failed) return false
             val now = System.nanoTime()
             lastAskedAt = now
-            ensureRunning()
+            if (!running) ensureRunning()
             return periodNs > 0 && now - lastVBlankNs < 250_000_000L
         }
 
     @Synchronized
     private fun ensureRunning() {
-        if (thread?.isAlive == true) return
+        if (running && thread?.isAlive == true) return
+        running = true
         thread = Thread(::run, "VBlankClock").apply { isDaemon = true; priority = Thread.NORM_PRIORITY + 2; start() }
     }
 
@@ -101,6 +105,7 @@ internal object VBlankClock {
         var checkedAt = System.nanoTime()
         val wait = Memory(12).also { it.clear(); it.setInt(0, open.getInt(8)); it.setInt(8, open.getInt(20)) } // D3DKMT_WAITFORVERTICALBLANKEVENT {adapter; device; sourceId}
         val stamps = LongArray(48)
+        val diffs = LongArray(stamps.size - 1)
         var count = 0
         try {
             while (System.nanoTime() - lastAskedAt < 4_000_000_000L) {
@@ -115,11 +120,15 @@ internal object VBlankClock {
                     val current = windowDisplay()
                     if (current != display) { Log.i(TAG, "window moved to display $current (was $display)"); return }
                 }
-                if (count >= 8) {
+                if (count >= 8 && (periodNs == 0L || (count and 15) == 0)) {
                     val n = minOf(count, stamps.size)
+                    val diffCount = n - 1
                     val first = stamps[(count - n) % stamps.size]
-                    val diffs = LongArray(n - 1) { i -> stamps[(count - n + i + 1) % stamps.size] - stamps[(count - n + i) % stamps.size] }.also { it.sort() }
-                    val median = diffs[diffs.size / 2]
+                    for (i in 0 until diffCount) {
+                        diffs[i] = stamps[(count - n + i + 1) % stamps.size] - stamps[(count - n + i) % stamps.size]
+                    }
+                    java.util.Arrays.sort(diffs, 0, diffCount)
+                    val median = diffs[diffCount / 2]
                     // the whole span divided by the number of refreshes in it: the average, without the jitter of single stamps
                     val refreshes = Math.round((now - first).toDouble() / median)
                     val period = if (refreshes > 0) (now - first) / refreshes else median
@@ -132,6 +141,7 @@ internal object VBlankClock {
             }
         } finally {
             g.D3DKMTCloseAdapter(Memory(4).also { it.setInt(0, open.getInt(8)) })
+            running = false
             periodNs = 0L
             lastVBlankNs = 0L
         }
@@ -141,6 +151,9 @@ internal object VBlankClock {
     fun atOrAfter(t: Long): Long {
         val base = lastVBlankNs
         val period = periodNs
+        // the clock thread can end between a caller's [available] and this read (a move to another screen, 4 s unused): its finally sets the
+        // period to 0, and the division below threw "/ by zero" on the UI thread (frame statistics) or the render thread. No grid: t itself.
+        if (period <= 0L || base == 0L) return t
         val n = Math.floorDiv(t - base + period - 1, period)
         return base + n * period
     }
@@ -210,9 +223,11 @@ internal object FramePacer {
     private fun waitUntil(deadline: Long) {
         val wait = deadline - System.nanoTime()
         if (wait <= 0L || wait > MAX_HOLD_NS) return
-        // park for the bulk, spin for the last millisecond (parking wakes up late by up to a millisecond or two)
-        if (wait > 2_500_000L) {
-            val asked = wait - 1_500_000L
+        // park for the bulk, spin only the last 0.3 ms. The deadline is 2 ms after a refresh and the frame then has a whole refresh to be
+        // drawn, so waking a little late is harmless; parking overshot 0.23 ms on average (measured), and spinning 1.5 ms per frame burned
+        // 3-9 % of a core for nothing (24-60 fps)
+        if (wait > 600_000L) {
+            val asked = wait - 300_000L
             val t0 = System.nanoTime()
             java.util.concurrent.locks.LockSupport.parkNanos(asked)
             val over = System.nanoTime() - t0 - asked
@@ -232,6 +247,8 @@ internal object FramePacer {
             return
         }
         val period = VBlankClock.periodNs
+        // the grid went away since [available] (see VBlankClock.atOrAfter): as when it is not known
+        if (period <= 0L) { slot = 0L; waitUntil(targetNs); return }
         val relock = slot == 0L || Math.abs(targetNs - lastTarget) > RELOCK_NS
         // mpv's target times jitter by about a millisecond (audio clock corrections, reading two clocks). A film whose rate nearly divides the
         // refresh rate (29.97 fps on 60 Hz) drifts across a refresh boundary every ~17 s, and while it is near it the jitter made frames flip

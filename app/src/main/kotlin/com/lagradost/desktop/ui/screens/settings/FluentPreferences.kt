@@ -45,6 +45,7 @@ import com.lagradost.desktop.ui.fluent.CheckBox
 import com.lagradost.desktop.ui.fluent.ComboBox
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.lightShadow
 import com.lagradost.desktop.ui.fluent.FluentShapes
 import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.Icons
@@ -91,32 +92,56 @@ fun SettingsCard(
     onClick: (() -> Unit)? = null,
     /** content under the text instead of beside it (a slider on a narrow window) */
     below: (@Composable () -> Unit)? = null,
+    glyph: String? = null,
+    titleBadge: (@Composable () -> Unit)? = null,
     trailing: @Composable () -> Unit = {},
 ) {
     val c = Fluent.colors
-    val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
+    val clickable = onClick != null && enabled
+    val source = if (clickable) rememberInteraction() else null
+    val hovered = if (source != null) source.collectIsHoveredAsState().value else false
     val grouped = LocalRowGroup.current
-    val shape = if (grouped) RoundedCornerShape(0.dp) else RoundedCornerShape(FluentShapes.card)
-    val lit = hovered && onClick != null && enabled
+    val shape = if (grouped) androidx.compose.ui.graphics.RectangleShape else FluentShapes.cardShape
+    val lit = hovered && clickable
     // in a group the card is the group's (one rounded card, rows divided by a hairline); alone a row is a card of its own
     val base = if (grouped) Modifier.fillMaxWidth().heightIn(min = 60.dp).background(if (lit) c.subtleHover else Color.Transparent)
-    else Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(shape).background(if (lit) c.cardHover else c.card, shape).hairBorder(c.stroke, shape)
+    else Modifier.fillMaxWidth().heightIn(min = 64.dp).lightShadow(shape).clip(shape).background(if (lit) c.cardHover else c.card, shape).hairBorder(c.stroke, shape)
     Row(
-        (if (onClick != null && enabled) base.fluentClickable(source, true, shape, Role.Button, onClick) else base).padding(horizontal = 16.dp, vertical = 12.dp),
+        (if (source != null && onClick != null) base.fluentClickable(source, true, shape, Role.Button, onClick) else base).padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         // the icon sits in a small tinted square in the colour of its page, like the page's entry in the list: the phone-style (Material) vectors
         // of the engine's rows and the Windows glyphs of the others then read as one set
-        if (icon != null && LocalRowIcons.current) IconBadge(36.dp) { tint -> Image(icon, null, Modifier.size(18.dp), colorFilter = ColorFilter.tint(if (enabled) tint else c.textDisabled)) }
-        else if (icon == null && LocalRowIcons.current && LocalReserveIcon.current) Box(Modifier.size(36.dp))
-        Column(Modifier.weight(1f).widthIn(min = 120.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            FText(title, color = if (enabled) c.text else c.textDisabled, maxLines = 3)
-            if (!subtitle.isNullOrBlank()) FText(subtitle, style = Fluent.type.caption, color = if (enabled) c.textSecondary else c.textDisabled, maxLines = 4)
-            if (below != null) { Box(Modifier.height(8.dp)); below() }
+        val hasBadge = icon != null || glyph != null
+        if (hasBadge && !LocalQuickSettings.current) IconBadge(36.dp) { tint ->
+            val color = if (enabled) tint else c.textDisabled
+            if (icon != null) Image(icon, null, Modifier.size(18.dp), colorFilter = ColorFilter.tint(color))
+            else if (glyph != null) Icon(glyph, size = 17.dp, tint = color)
         }
-        trailing()
+        else if (!hasBadge && !LocalQuickSettings.current && LocalReserveIcon.current) Box(Modifier.size(36.dp))
+        // the control beside the text while the text keeps a readable width, under it (at the right) when not: in a half-screen window a 230 dp
+        // drop-down left the description a column of one or two words per line ("Follow / Windows, or / always use / light or dark / surfaces")
+        BesideOrUnder(Modifier.weight(1f), text = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (titleBadge != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FText(title, color = if (enabled) c.text else c.textDisabled, maxLines = 3)
+                        titleBadge()
+                    }
+                } else {
+                    FText(title, color = if (enabled) c.text else c.textDisabled, maxLines = 3)
+                }
+                // a description is never cut
+                // one sentence has no full stop (half the rows had one, half not): the same rule for all of them, after the translation (the table is keyed by the English text)
+                if (!subtitle.isNullOrBlank()) {
+                    val translated = com.lagradost.desktop.i18n.Tr.t(subtitle)
+                    val caption = if (translated.endsWith(".") && translated.count { it == '.' } == 1) translated.dropLast(1) else translated
+                    FText(caption, style = Fluent.type.caption, color = if (enabled) c.textSecondary else c.textDisabled, translate = false)
+                }
+                if (below != null) { Box(Modifier.height(8.dp)); below() }
+            }
+        }, control = trailing)
         if (onClick != null) Icon(Icons.ChevronRightSmall, size = 12.dp, tint = c.textSecondary)
     }
 }
@@ -137,20 +162,30 @@ internal fun PreferenceCard(item: Preference.PreferenceItem<*, *>) {
         is Preference.PreferenceItem.ListPreference<*> -> {
             val value by item.preference.collectAsState()
             val keys = item.entries.keys.toList()
-            SettingsCard(item.title, if (value in item.entries) item.internalSubtitleProvider(value, item.entries)?.takeIf { it != item.entries[value] } else null, item.icon) {
+            // the drop-down shows the choice: a summary that repeats it (alone, or as its first line: "Disable" over the description) leaves it out
+            val chosen = item.entries[value]
+            val summary = if (value in item.entries) item.internalSubtitleProvider(value, item.entries)?.let { s ->
+                if (chosen == null) s else if (s == chosen) null else s.removePrefix("$chosen\n").takeIf { it.isNotBlank() }
+            } else null
+            SettingsCard(item.title, summary, item.icon) {
                 // by position: a null key ("Normal", "Automatic") is a real choice, which a nullable "selected" could not tell from "nothing"
                 ComboBox(
                     // an unset app language ("" or null, not one of the codes) is English: the box showed nothing
                     items = keys.indices.toList(), selected = keys.indexOf(value).takeIf { it >= 0 } ?: (if (value == null || value == "") keys.indexOf("en").takeIf { it >= 0 } else null),
                     label = { i -> keys.getOrNull(i).let { k -> item.entries[k] ?: k.toString() } },
                     onSelect = { i -> val new = keys[i]; scope.launch { if (item.internalOnValueChanged(new)) item.internalSet(new) } },
-                    minWidth = 180.dp,
+                    minWidth = 230.dp,
                 )
             }
         }
         is Preference.PreferenceItem.MultiSelectListPreference<*> -> {
             val values by item.preference.collectAsState()
-            SettingsCard(item.title, item.internalSubtitleProvider(values, item.entries), item.icon, onClick = {
+            // everything chosen: "All" (the kinds of title listed all fifteen of them in a line that ran over two rows)
+            val all = item.entries.size > 3 && values.size >= item.entries.size && item.entries.keys.all { it in values }
+            val missing = item.entries.filterKeys { it !in values }.values.toList()
+            // nearly everything chosen: "All except X, Y" (a list of thirteen names said less)
+            val summary = if (all) "All" else if (item.entries.size > 6 && missing.isNotEmpty() && missing.size <= 3) "All except " + missing.joinToString(", ") else item.internalSubtitleProvider(values, item.entries)
+            SettingsCard(item.title, summary, item.icon, onClick = {
                 val keys = item.entries.keys.toList()
                 val working = mutableStateListOf<Any?>().apply { addAll(values) }
                 Overlays.show(
@@ -165,7 +200,7 @@ internal fun PreferenceCard(item: Preference.PreferenceItem<*, *>) {
                             }
                             Box(Modifier.size(8.dp))
                             LazyColumn(Modifier.heightIn(max = 380.dp)) {
-                                items(keys) { k -> CheckBox(k in working, { on -> if (on) working.add(k) else working.remove(k) }, Modifier.fillMaxWidth().padding(vertical = 6.dp), label = item.entries[k] ?: k.toString()) }
+                                items(keys, key = { k -> k?.let { "${it::class.java.name}:$it" } ?: "<null>" }) { k -> CheckBox(k in working, { on -> if (on) working.add(k) else working.remove(k) }, Modifier.fillMaxWidth().padding(vertical = 6.dp), label = item.entries[k] ?: k.toString()) }
                             }
                         }
                     },
@@ -181,11 +216,28 @@ internal fun PreferenceCard(item: Preference.PreferenceItem<*, *>) {
             val value by item.preference.collectAsState()
             SettingsCard(item.title, item.subtitle?.let { runCatching { it.format(value) }.getOrDefault(it) }, null, onClick = {
                 var text by mutableStateOf(value)
+                var saved = false
+                fun save() {
+                    if (saved) return
+                    saved = true
+                    prefScope.launch { if (item.onValueChanged(text)) item.preference.set(text) }
+                }
                 Overlays.show(
                     Overlays.Dialog(
                         title = item.title, primary = "Save", close = "Cancel", width = 460.dp,
-                        onPrimary = { prefScope.launch { if (item.onValueChanged(text)) item.preference.set(text) } },
-                    ) { TextBox(text, { text = it }, Modifier.fillMaxWidth(), singleLine = true) },
+                        onPrimary = { save() },
+                    ) { dismiss ->
+                        val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                        androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+                        TextBox(
+                            text,
+                            { text = it },
+                            Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            focusRequester = focus,
+                            onSubmit = { try { save() } finally { dismiss() } },
+                        )
+                    },
                 )
             }) { }
         }
@@ -261,7 +313,7 @@ internal fun PreferenceCard(item: Preference.PreferenceItem<*, *>) {
         is Preference.PreferenceItem.InfoPreference -> {
             Row(Modifier.fillMaxWidth().background(c.card, RoundedCornerShape(FluentShapes.card)).padding(14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
                 Icon(Icons.Info, size = 16.dp, tint = c.accentText)
-                FText(item.title, color = c.textSecondary, maxLines = 12)
+                FText(item.title, color = c.textSecondary)
             }
         }
         is Preference.PreferenceItem.CustomPreference -> {
@@ -312,8 +364,8 @@ private val prefScope = kotlinx.coroutines.MainScope()
 /** The colour of the Settings page being drawn (its rows' icon squares take it); unspecified = neutral */
 internal val LocalSettingsTint = androidx.compose.runtime.compositionLocalOf { Color.Unspecified }
 
-/** False where a list of rows borrowed from several pages is shown (the quick settings): their icons would not line up with the rows that have none */
-internal val LocalRowIcons = androidx.compose.runtime.compositionLocalOf { true }
+/** Overview rows omit mismatched icons and share one shortcut to Performance settings. */
+internal val LocalQuickSettings = androidx.compose.runtime.compositionLocalOf { false }
 
 /** True in a group where some rows have an icon: the others keep its place free, so the text of all of them lines up */
 internal val LocalReserveIcon = androidx.compose.runtime.compositionLocalOf { false }
@@ -339,4 +391,45 @@ internal fun IconBadge(size: androidx.compose.ui.unit.Dp = 36.dp, tint: Color = 
         Modifier.size(size).background(if (neutral) c.control else tint.copy(alpha = if (c.dark) 0.18f else 0.14f), shape),
         contentAlignment = Alignment.Center,
     ) { content(iconColor) }
+}
+
+/**
+ * [text] with [control] beside it at the right (vertically centred) while the text keeps at least [minText]; otherwise [control] goes under the
+ * text, at the right. Only the width decides, so a switch (small) stays beside the text in any window and a wide drop-down moves under it in a narrow one.
+ */
+@Composable
+private fun BesideOrUnder(modifier: Modifier, text: @Composable () -> Unit, control: @Composable () -> Unit, minText: androidx.compose.ui.unit.Dp = 220.dp) {
+    androidx.compose.ui.layout.Layout(contents = listOf(text, control), modifier = modifier) { (textM, controlM), cs ->
+        val gap = 16.dp.roundToPx()
+        val loose = cs.copy(minWidth = 0, minHeight = 0)
+        val controls = controlM.map { it.measure(loose) }
+        // several controls stand side by side (they were placed on top of each other: a slider's value was drawn on its track)
+        val between = 8.dp.roundToPx()
+        val cw = if (controls.isEmpty()) 0 else controls.sumOf { it.width } + between * (controls.size - 1)
+        val ch = controls.maxOfOrNull { it.height } ?: 0
+        val full = if (cs.hasBoundedWidth) cs.maxWidth else Int.MAX_VALUE
+        val beside = cw == 0 || !cs.hasBoundedWidth || full - cw - gap >= minText.roundToPx()
+        if (beside) {
+            val textW = if (cw == 0) full else (full - cw - gap).coerceAtLeast(0)
+            val texts = textM.map { it.measure(loose.copy(maxWidth = textW)) }
+            val th = texts.maxOfOrNull { it.height } ?: 0
+            val w = if (cs.hasBoundedWidth) cs.maxWidth else (texts.maxOfOrNull { it.width } ?: 0) + (if (cw > 0) gap + cw else 0)
+            val h = maxOf(th, ch).coerceAtLeast(cs.minHeight)
+            layout(w, h) {
+                texts.forEach { it.placeRelative(0, (h - it.height) / 2) }
+                var x = w - cw
+                controls.forEach { it.placeRelative(x, (h - it.height) / 2); x += it.width + between }
+            }
+        } else {
+            val texts = textM.map { it.measure(loose.copy(maxWidth = full)) }
+            val th = texts.maxOfOrNull { it.height } ?: 0
+            val space = 10.dp.roundToPx()
+            val h = (th + space + ch).coerceAtLeast(cs.minHeight)
+            layout(full, h) {
+                texts.forEach { it.placeRelative(0, 0) }
+                var x = full - cw
+                controls.forEach { it.placeRelative(x, th + space); x += it.width + between }
+            }
+        }
+    }
 }

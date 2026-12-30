@@ -12,34 +12,88 @@ import java.util.Locale
 object DesktopPlatform {
     private const val TAG = "DesktopPlatform"
 
-    val isWindows = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
+    private val osIsWindows = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
+
+    @Volatile
+    internal var isWindowsOverrideForTest: Boolean? = null
+
+    val isWindows: Boolean
+        get() = isWindowsOverrideForTest ?: osIsWindows
     val isMac = System.getProperty("os.name").lowercase(Locale.ROOT).contains("mac")
 
-    /** Set by the UI, opens a url in the built in Chromium browser */
-    @Volatile
-    var inAppBrowser: ((String) -> Unit)? = null
-
-    fun openInAppBrowser(url: String) {
-        val handler = inAppBrowser
-        if (handler != null) {
-            handler(url)
-        } else {
-            openExternalBrowser(url)
+    /** Validates and normalizes an http/https URI string, returning null if invalid. */
+    internal fun parseHttpUri(url: String): URI? {
+        if (url.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+        val trimmed = url.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return null
+        val uri = try {
+            URI(trimmed)
+        } catch (_: Throwable) {
+            return null
+        }
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (uri.host.isNullOrBlank()) return null
+        return try {
+            URI(uri.toASCIIString())
+        } catch (_: Throwable) {
+            null
         }
     }
 
-    /** Opens the url with the default browser/handler of the OS */
+    /** Validates and normalizes a mailto URI string, returning null if invalid. */
+    internal fun parseMailtoUri(url: String): URI? {
+        if (url.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+        val trimmed = url.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return null
+        val uri = try {
+            URI(trimmed)
+        } catch (_: Throwable) {
+            return null
+        }
+        if (!uri.scheme.equals("mailto", ignoreCase = true)) return null
+        if (uri.schemeSpecificPart.isNullOrBlank()) return null
+        return try {
+            URI(uri.toASCIIString())
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Opens an http/https URL with the default browser of the OS */
     fun openExternalBrowser(url: String): Boolean {
+        val uri = parseHttpUri(url)
+        if (uri == null) {
+            Log.w(TAG, "Refused non-http(s) or malformed URL")
+            return false
+        }
+        val normalized = uri.toASCIIString()
         return try {
             if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(URI(url))
+                Desktop.getDesktop().browse(uri)
                 true
             } else {
-                openWithShell(url)
+                openWithShell(normalized)
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "Desktop.browse failed for $url: $t")
-            openWithShell(url)
+            Log.w(TAG, "Desktop.browse failed for $normalized: $t")
+            openWithShell(normalized)
+        }
+    }
+
+    /** Opens a validated mailto URI with the OS default mail client */
+    internal fun openMailto(uri: URI): Boolean {
+        if (!uri.scheme.equals("mailto", ignoreCase = true) || uri.schemeSpecificPart.isNullOrBlank()) return false
+        return try {
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.MAIL)) {
+                Desktop.getDesktop().mail(uri)
+                true
+            } else {
+                false
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Desktop.mail failed for ${uri.toASCIIString()}: $t")
+            false
         }
     }
 
@@ -54,6 +108,47 @@ object DesktopPlatform {
             Log.w(TAG, "Desktop.open failed for $file: $t")
             openWithShell(file.absolutePath)
         }
+    }
+
+    /** Reveals [file] highlighted in the OS file manager (Explorer / Finder), or opens its parent folder. */
+    fun revealInFileManager(file: File): Boolean {
+        if (file.isDirectory) return openFile(file)
+        if (file.isFile) {
+            return try {
+                when {
+                    isWindows -> {
+                        ProcessBuilder("explorer.exe", "/select,${file.absolutePath}").start()
+                        true
+                    }
+                    isMac -> {
+                        ProcessBuilder("open", "-R", file.absolutePath).start()
+                        true
+                    }
+                    else -> openFile(file.parentFile ?: file)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "revealInFileManager failed for $file: $t")
+                file.parentFile?.takeIf { it.isDirectory }?.let(::openFile) ?: false
+            }
+        }
+        return file.parentFile?.takeIf { it.isDirectory }?.let(::openFile) ?: false
+    }
+
+    /** Copies plain [text] to the system clipboard, returning false on headless or unavailable clipboards. */
+    fun copyToClipboard(text: String): Boolean = runCatching {
+        val clipboard = java.awt.Toolkit.getDefaultToolkit().systemClipboard
+        clipboard.setContents(java.awt.datatransfer.StringSelection(text), null)
+        true
+    }.getOrDefault(false)
+
+    /** Resolves a `file://` URI or plain path string into a local [File], or null for non-file schemes. */
+    internal fun resolveUriToFile(uriOrPath: String?): File? {
+        val raw = uriOrPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (raw.startsWith("file:", ignoreCase = true)) {
+            return runCatching { File(URI(raw)) }.getOrNull()
+        }
+        if (raw.contains("://")) return null
+        return File(raw)
     }
 
     private fun openWithShell(target: String): Boolean {
@@ -97,7 +192,9 @@ object DesktopPlatform {
     }
 
     /** The user's Downloads folder (Windows known folder, XDG_DOWNLOAD_DIR, ~/Downloads) */
-    fun downloadsDir(): File = userFolder("Downloads", "{374DE290-123F-4565-9164-39C4925E467B}", "XDG_DOWNLOAD_DIR")
+    // -Dcloudstream.downloads=<folder>: a test copy never writes into the real Downloads folder (tools/hidden-desktop sets it)
+    fun downloadsDir(): File = System.getProperty("cloudstream.downloads")?.takeIf { it.isNotBlank() }?.let { File(it) }
+        ?: userFolder("Downloads", "{374DE290-123F-4565-9164-39C4925E467B}", "XDG_DOWNLOAD_DIR")
 
     fun videosDir(): File = userFolder("Videos", "My Video", "XDG_VIDEOS_DIR", macName = "Movies")
 
@@ -115,19 +212,26 @@ object DesktopPlatform {
         return File(home, if (isMac) macName else name)
     }
 
-    private fun readWindowsShellFolder(value: String): File? {
+    /** The answers of [readWindowsShellFolderNow]: cached per key after first lookup */
+    private val shellFolders = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<File>>()
+    private val envVarRegex = Regex("%([^%]+)%")
+
+    private fun readWindowsShellFolder(value: String): File? =
+        shellFolders.computeIfAbsent(value) { java.util.Optional.ofNullable(readWindowsShellFolderNow(it)) }.orElse(null)
+
+    private fun readWindowsShellFolderNow(value: String): File? {
         return try {
-            val p = ProcessBuilder(
-                "reg", "query",
-                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
-                "/v", value
-            ).redirectErrorStream(true).start()
-            val out = p.inputStream.bufferedReader().readText()
-            p.waitFor()
-            val line = out.lines().firstOrNull { it.contains("REG_") } ?: return null
-            var path = line.substringAfter("REG_EXPAND_SZ").substringAfter("REG_SZ").trim()
-            Regex("%([^%]+)%").findAll(path).toList().forEach { m ->
-                System.getenv(m.groupValues[1])?.let { path = path.replace(m.value, it) }
+            val keyPath = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders"
+            val root = com.sun.jna.platform.win32.WinReg.HKEY_CURRENT_USER
+            val raw = if (com.sun.jna.platform.win32.Advapi32Util.registryValueExists(root, keyPath, value)) {
+                com.sun.jna.platform.win32.Advapi32Util.registryGetStringValue(root, keyPath, value)
+            } else {
+                null
+            } ?: return null
+            var path = raw.trim()
+            if (path.isBlank()) return null
+            if ('%' in path) {
+                path = envVarRegex.replace(path) { m -> System.getenv(m.groupValues[1]) ?: m.value }
             }
             File(path).takeIf { path.isNotBlank() }
         } catch (_: Throwable) {

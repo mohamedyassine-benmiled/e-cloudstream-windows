@@ -26,10 +26,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -71,26 +73,29 @@ internal fun SkinTopBar(spec: SkinSpec) {
     val c = Fluent.colors
     val onHome = Navigator.current.route is Route.Home
     val solid = ShellState.topBarSolid
-    val fade by animateFloatAsState(if (solid) 1f else 0f, FluentMotion.tweenStd(400), label = "skinBar")
+    val fadeState = animateFloatAsState(if (solid) 1f else 0f, FluentMotion.tweenStd(400), label = "skinBar")
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
             .height(TopBarHeight)
-            .drawBehind {
-                // see-through over the artwork: a dark fade from the top, as the picture needs for the white text; solid once the page has scrolled
+            .drawWithCache {
                 val reach = size.height + 40.dp.toPx()
-                if (fade < 0.99f) drawRect(Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f * (1f - fade)), Color.Transparent), endY = reach), size = Size(size.width, reach))
-                if (fade > 0.01f) drawRect(c.bg.copy(alpha = fade))
+                val scrimBrush = Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent), endY = reach)
+                onDrawBehind {
+                    // see-through over the artwork: a dark fade from the top, as the picture needs for the white text; solid once the page has scrolled
+                    val fade = fadeState.value
+                    if (fade < 0.99f) drawRect(scrimBrush, size = Size(size.width, reach), alpha = 1f - fade)
+                    if (fade > 0.01f) drawRect(c.bg.copy(alpha = fade))
+                }
             },
     ) {
         // a narrow window (half a screen, a snapped one): the mark instead of the name, then icons instead of the links
-        // the extension search opened as a box takes room: the bar then keeps its short form up to 1500 dp
         val searching = onHome && ShellState.homeSearchOpen
-        val narrow = maxWidth < 1040.dp || (searching && maxWidth < 1500.dp)
+        val narrow = maxWidth < 1040.dp
         val tiny = maxWidth < 780.dp
         Row(Modifier.fillMaxSize().padding(start = if (narrow) 4.dp else 24.dp, end = if (narrow) 12.dp else 36.dp), verticalAlignment = Alignment.CenterVertically) {
             if (!WinChrome.windowedBar) {
-                IconButton(Icons.Back, { Navigator.back() }, Modifier.noWindowDrag("skinBack"), enabled = Navigator.canGoBack, tooltip = "Back (Alt+Left)")
+                IconButton(Icons.Back, { Navigator.back() }, Modifier.noWindowDrag("skinBack"), enabled = Navigator.canGoBack, tooltip = "Back (Alt+Left)", size = com.lagradost.desktop.ui.fluent.BackMetrics.bar, iconSize = com.lagradost.desktop.ui.fluent.BackMetrics.icon)
                 Box(Modifier.width(6.dp))
             } else Box(Modifier.width(12.dp))
             if (narrow) brandLogo?.let { androidx.compose.foundation.Image(it, "CloudStream", Modifier.size(26.dp).noWindowDrag("skinMark").fluentClickable(rememberInteraction(), true, RoundedCornerShape(6.dp), Role.Button) { Navigator.goTab(Tab.Home) }) }
@@ -100,15 +105,15 @@ internal fun SkinTopBar(spec: SkinSpec) {
                 for (id in spec.links) SkinLink(spec, item(id), iconOnly = tiny)
             }
             Box(Modifier.weight(1f))
-            if (onHome) {
-                if (!narrow && !searching) ShellState.homeActions?.let { a ->
+            if (onHome && !searching) {
+                if (!narrow) ShellState.homeActions?.let { a ->
                     IconButton(Icons.Refresh, a.reload, Modifier.noWindowDrag("skinReload"), tooltip = "Reload the home page", kind = ButtonKind.Subtle, size = 36.dp, tint = Color.White)
                     Box(Modifier.width(2.dp))
                 }
                 ProviderSelector(Modifier.widthIn(max = if (narrow) 150.dp else 200.dp).noWindowDrag("skinProvider"))
                 Box(Modifier.width(8.dp))
             }
-            SkinSearch(onHome)
+            SkinSearch(onHome, if (tiny) 160.dp else if (narrow) 200.dp else 252.dp)
             Box(Modifier.width(2.dp))
             val schedule = item("schedule")
             if (!searching) Tooltip("Notifications and new episodes") {
@@ -125,9 +130,9 @@ internal fun SkinTopBar(spec: SkinSpec) {
 
 /** Home: the search of the extension that is shown there opens as a box (the same one as the floating bar's); elsewhere the search page */
 @Composable
-private fun SkinSearch(onHome: Boolean) {
+private fun SkinSearch(onHome: Boolean, fieldWidth: androidx.compose.ui.unit.Dp) {
     val provider = if (onHome) selectedHomeProvider() else null
-    if (provider != null) ExtensionSearch(provider)
+    if (provider != null) ExtensionSearch(provider, fieldWidth)
     else IconButton(Icons.Search, { Navigator.goTab(Tab.Search) }, Modifier.noWindowDrag("skinSearch"), tooltip = "Search (Ctrl+K)", kind = ButtonKind.Subtle, size = 36.dp, iconSize = 18.dp, tint = Color.White)
 }
 
@@ -186,9 +191,9 @@ private fun SkinProfileMenu() {
     Box {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             AccountAvatar(shape = shape, onClick = { open = !open })
-            val caret by animateFloatAsState(if (open) 180f else 0f, FluentMotion.tweenStd(200), label = "caret")
+            val caretState = animateFloatAsState(if (open) 180f else 0f, FluentMotion.tweenStd(200), label = "caret")
             Box(Modifier.size(20.dp, 32.dp).noWindowDrag("skinCaret").fluentClickable(rememberInteraction(), true, RoundedCornerShape(4.dp), Role.Button) { open = !open }, contentAlignment = Alignment.Center) {
-                Icon(Icons.ChevronDown, Modifier.rotate(caret), size = 12.dp, tint = Color.White)
+                Icon(Icons.ChevronDown, Modifier.graphicsLayer { rotationZ = caretState.value }, size = 12.dp, tint = Color.White)
             }
         }
         if (open) {

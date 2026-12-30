@@ -1,6 +1,7 @@
 package com.lagradost.desktop.ui.screens.details
 
 import com.lagradost.desktop.ui.fluent.hoverEdge
+import com.lagradost.desktop.ui.fluent.collectIsHoveredWhenStillAsState
 
 import com.lagradost.desktop.ui.fluent.hairBorder
 
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -28,7 +30,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,6 +45,8 @@ import androidx.compose.ui.unit.sp
 import com.lagradost.cloudstream3.ActorData
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
+import com.lagradost.desktop.core.produceEntryState
+import com.lagradost.desktop.core.rememberEntryState
 import com.lagradost.desktop.tmdb.Tmdb
 import com.lagradost.desktop.tmdb.TmdbCrew
 import com.lagradost.desktop.tmdb.TmdbInfo
@@ -68,7 +71,8 @@ import com.lagradost.desktop.ui.fluent.smoothWheel
 import com.lagradost.desktop.ui.shell.TopBarHeight
 
 /** One person as a card: [badge] is the small label over the photo for the crew ("DIRECTOR"), [role] what they played or did */
-internal class CastEntry(val id: Int?, val name: String, val image: String?, val role: String?, val badge: String? = null)
+@androidx.compose.runtime.Immutable
+internal data class CastEntry(val id: Int?, val name: String, val image: String?, val role: String?, val badge: String? = null)
 
 private val CastTileWidth = 140.dp
 
@@ -114,22 +118,34 @@ private fun openPerson(p: CastEntry) { p.id?.let { Navigator.go(Route.Person(it,
 @Composable
 fun CastAndCrewTab(info: TmdbInfo?, extensionCast: List<ActorData>, actorsText: String?, mediaTitle: String, seasonNumbers: List<Int>) {
     val c = Fluent.colors
-    var season by remember(info?.id) { mutableStateOf<Int?>(null) }
-    val credits by produceState(info?.allCredits(), info?.id, season) { info?.let { value = creditsOf(it, season) } }
+    var season by rememberEntryState("cast:season:${info?.id}") { mutableStateOf<Int?>(null) }
+    // no TMDB entry any more ("Wrong match?" > No match): the extension's cast again, not the cast of the entry that was dropped
+    val credits by produceEntryState("cast:credits", info?.allCredits(), info?.id, season) { value = info?.let { creditsOf(it, season) } }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         val shown = credits
-        val cast = shown?.castEntries() ?: extensionCast.take(60).map { CastEntry(null, it.actor.name, it.actor.image, it.roleString) }
-        // the crew in one row, like Ayu's app: directors, creators, writers and producers, each card tagged with what the person did; one card
+        val cast = remember(shown, extensionCast) {
+            shown?.castEntries() ?: extensionCast.take(60).map { CastEntry(null, it.actor.name, it.actor.image, it.roleString) }
+        }
+        // the crew in one row: directors, creators, writers and producers, each card tagged with what the person did; one card
         // per person (a director who also wrote it has both jobs under the name)
-        val crewRow = shown?.let { cr ->
-            listOf(1, 0, 2, 3).flatMap { cr.entries(CrewHeadings[it]).take(4) }.groupBy { it.id ?: it.name }.values
-                .map { same -> CastEntry(same[0].id, same[0].name, same.firstNotNullOfOrNull { it.image }, same.mapNotNull { it.role }.distinct().take(2).joinToString(", "), same[0].badge) }
-        }.orEmpty()
+        val crewRow = remember(shown) {
+            shown?.let { cr ->
+                listOf(1, 0, 2, 3).flatMap { cr.entries(CrewHeadings[it]).take(4) }.groupBy { it.id ?: it.name }.values
+                    .map { same -> CastEntry(same[0].id, same[0].name, same.firstNotNullOfOrNull { it.image }, same.mapNotNull { it.role }.distinct().take(2).joinToString(", "), same[0].badge) }
+            }.orEmpty()
+        }
+        val castTop = remember(cast) { cast.take(14) }
+        val crewTop = remember(crewRow) { crewRow.take(14) }
         val total = cast.size + (shown?.crew?.size ?: 0)
         val canOpenAll = info != null && total > 8
         val openAll = { info?.let { Navigator.go(Route.FullCast(mediaTitle, it.id, it.isMovie, seasonNumbers, season)) }; Unit }
         // header
-        Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        FlowRow(
+            Modifier.fillMaxWidth().padding(bottom = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             FText(if (season != null) (if (season == 0) "Specials cast & crew" else "Season $season cast & crew") else "Cast & crew", style = Fluent.type.subtitle)
             if (info != null && seasonNumbers.size >= 2) ComboBox(
                 listOf(-1) + seasonNumbers, season ?: -1, { seasonLabel(it) }, { season = it.takeIf { n -> n >= 0 } }, minWidth = 150.dp, height = 32.dp,
@@ -137,14 +153,14 @@ fun CastAndCrewTab(info: TmdbInfo?, extensionCast: List<ActorData>, actorsText: 
             Box(Modifier.weight(1f))
             if (canOpenAll) Button("View all", openAll, kind = ButtonKind.Subtle, icon = Icons.ChevronRightSmall)
         }
-        if (cast.isNotEmpty()) PeopleShelf(cast.take(14), if (canOpenAll) openAll else null, cast.size)
+        if (castTop.isNotEmpty()) PeopleShelf(castTop, if (canOpenAll) openAll else null, cast.size)
         else if (shown == null && info != null) FText("Loading…", color = c.textSecondary)
-        if (crewRow.isNotEmpty()) {
+        if (crewTop.isNotEmpty()) {
             Row(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 FText("Directors, creators & producers", style = Fluent.type.bodyStrong.copy(fontSize = 17.sp), modifier = Modifier.weight(1f))
                 if (canOpenAll && crewRow.size > 6) Button("View all", openAll, kind = ButtonKind.Subtle, icon = Icons.ChevronRightSmall)
             }
-            PeopleShelf(crewRow.take(14), if (canOpenAll && crewRow.size > 6) openAll else null, crewRow.size)
+            PeopleShelf(crewTop, if (canOpenAll && crewRow.size > 6) openAll else null, crewRow.size)
         }
         actorsText?.let { text -> FText(text, color = c.textSecondary, modifier = Modifier.padding(vertical = 8.dp).widthIn(max = 900.dp)) }
     }
@@ -155,8 +171,17 @@ private object ViewAllMarker
 /** A row of person cards that scrolls (wheel, arrows, or held and dragged); a last card opens the whole list when [openAll] is given */
 @Composable
 private fun PeopleShelf(people: List<CastEntry>, openAll: (() -> Unit)?, count: Int) {
-    val items: List<Any> = if (openAll != null) people + ViewAllMarker else people
-    Shelf(items, CastTileWidth, gutter = 0.dp, spacing = 16.dp) { item ->
+    val hasViewAll = openAll != null
+    val items: List<Any> = remember(people, hasViewAll) { if (hasViewAll) people + ViewAllMarker else people }
+    Shelf(
+        items,
+        CastTileWidth,
+        gutter = 0.dp,
+        spacing = 16.dp,
+        key = { item ->
+            if (item is CastEntry) "p:${item.id ?: ""}:${item.name}:${item.badge ?: ""}" else "view-all"
+        },
+    ) { item ->
         if (item is CastEntry) CastCard(item.name, item.image, item.role, item.badge, item.id?.let { { openPerson(item) } })
         else ViewAllCard(count) { openAll?.invoke() }
     }
@@ -168,8 +193,8 @@ private fun ViewAllCard(count: Int, onClick: () -> Unit) {
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(FluentShapes.card)
-    Column(Modifier.width(CastTileWidth).hoverable(source).fluentClickable(source, true, shape, Role.Button, onClick)) {
+    val shape = FluentShapes.cardShape
+    Column(Modifier.width(CastTileWidth).fluentClickable(source, true, shape, Role.Button, onClick)) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(shape).background(if (hovered) c.cardHover else c.card)
                 .hairBorder(if (hovered) c.hoverEdge else c.stroke, shape),
@@ -186,29 +211,32 @@ private fun ViewAllCard(count: Int, onClick: () -> Unit) {
     }
 }
 
+private val CastBadgeShape = RoundedCornerShape(6.dp)
+
 /** A person: a portrait photo in a rounded rectangle (a badge over it for the crew), the name under it and what they played or did */
 @Composable
 internal fun CastCard(name: String, image: String?, role: String?, badge: String? = null, onClick: (() -> Unit)? = null) {
     val c = Fluent.colors
     val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
-    val scale by androidx.compose.animation.core.animateFloatAsState(if (hovered) 1.03f else 1f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(200))
-    val shape = RoundedCornerShape(FluentShapes.card)
-    Column(Modifier.width(CastTileWidth).hoverable(source).let { if (onClick != null) it.fluentClickable(source, true, shape, Role.Button, onClick) else it }) {
+    val hovered by source.collectIsHoveredWhenStillAsState()
+    val scaleState = androidx.compose.animation.core.animateFloatAsState(if (hovered) 1.03f else 1f, com.lagradost.desktop.ui.fluent.FluentMotion.tweenIn(200))
+    val shape = FluentShapes.cardShape
+    val initials = remember(name) { name.split(' ').mapNotNull { it.firstOrNull()?.uppercase() }.take(2).joinToString("") }
+    Column(Modifier.width(CastTileWidth).let { if (onClick != null) it.fluentClickable(source, true, shape, Role.Button, onClick) else it.hoverable(source) }) {
         Box(
-            Modifier.fillMaxWidth().aspectRatio(2f / 3f).graphicsLayer { scaleX = scale; scaleY = scale }.clip(shape).background(c.layer)
+            Modifier.fillMaxWidth().aspectRatio(2f / 3f).graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }.clip(shape).background(c.layer)
                 .hairBorder(if (hovered) c.strokeStrong else c.stroke, shape),
             contentAlignment = Alignment.Center,
         ) {
-            FText(name.split(' ').mapNotNull { it.firstOrNull()?.uppercase() }.take(2).joinToString(""), style = Fluent.type.subtitle, color = c.textTertiary)
+            FText(initials, style = Fluent.type.subtitle, color = c.textTertiary, translate = false)
             RemoteImage(image, null, name, Modifier.fillMaxSize(), ContentScale.Crop)
             if (badge != null) Box(
-                Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0xAD000000), RoundedCornerShape(6.dp)).padding(horizontal = 7.dp, vertical = 3.dp),
+                Modifier.align(Alignment.TopStart).padding(8.dp).background(Color(0xAD000000), CastBadgeShape).padding(horizontal = 7.dp, vertical = 3.dp),
             ) { FText(badge, style = Fluent.type.caption, color = if (badge == "DIRECTOR" || badge == "CREATOR") Color(0xFFFFB74D) else c.accentText, maxLines = 1, softWrap = false) }
         }
         Box(Modifier.height(8.dp))
-        FText(name, style = Fluent.type.bodyStrong, maxLines = 2)
-        role?.takeIf { it.isNotBlank() }?.let { FText(it, style = Fluent.type.caption, color = c.textTertiary, maxLines = 2) }
+        FText(name, style = Fluent.type.bodyStrong, maxLines = 2, translate = false)
+        role?.takeIf { it.isNotBlank() }?.let { FText(it, style = Fluent.type.caption, color = c.textTertiary, maxLines = 2, translate = false) }
     }
 }
 
@@ -216,46 +244,70 @@ internal fun CastCard(name: String, image: String?, role: String?, badge: String
 @Composable
 fun FullCastScreen(route: Route.FullCast) {
     val c = Fluent.colors
-    val info by produceState<TmdbInfo?>(null, route.tmdbId) { value = Tmdb.byId(route.tmdbId, route.isMovie) }
-    var season by remember { mutableStateOf(route.initialSeason) }
-    var query by remember { mutableStateOf("") }
-    val credits by produceState<Credits?>(null, info, season) { value = info?.let { creditsOf(it, season) } }
+    // TMDB not answering gave "Loading…" for ever: [failed] shows a message with Try again ([tries] loads once more)
+    var tries by rememberEntryState("fullCast:tries") { mutableStateOf(0) }
+    var failed by rememberEntryState("fullCast:failed") { mutableStateOf(false) }
+    val info by produceEntryState<TmdbInfo?>("fullCast:info", null, route.tmdbId, tries) { failed = false; value = Tmdb.byId(route.tmdbId, route.isMovie); failed = value == null }
+    var season by rememberEntryState("fullCast:season") { mutableStateOf(route.initialSeason) }
+    var query by rememberEntryState("fullCast:query") { mutableStateOf("") }
+    val credits by produceEntryState<Credits?>("fullCast:credits", null, info, season) { value = info?.let { creditsOf(it, season) } }
     val listState = rememberLazyListState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val perRow = ((maxWidth - 72.dp + 18.dp) / (CastTileWidth + 18.dp)).toInt().coerceAtLeast(2)
+        val cr = credits
+        val allSections = remember(cr) {
+            if (cr == null) emptyList()
+            else buildList {
+                add(Triple("Cast", null as String?, cr.castEntries()))
+                CrewHeadings.forEach { h -> add(Triple(h.title, h.badge, cr.entries(h))) }
+            }
+        }
+        val filteredSections = remember(allSections, query) {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) allSections.filter { it.third.isNotEmpty() }
+            else allSections.map { (t, badge, people) ->
+                Triple(t, badge, people.filter { p -> p.name.contains(trimmed, true) || p.role?.contains(trimmed, true) == true })
+            }.filter { it.third.isNotEmpty() }
+        }
+        val chunkedSections = remember(filteredSections, perRow) {
+            filteredSections.map { (title, badge, people) -> Triple(title, badge, people.size to people.chunked(perRow)) }
+        }
         FluentScrollbar(listState, TopBarHeight)
         LazyColumn(
             Modifier.fillMaxSize().smoothWheel(listState), state = listState,
             contentPadding = PaddingValues(start = 36.dp, end = 36.dp, top = TopBarHeight + 20.dp, bottom = 40.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current),
         ) {
-            item { PageHeader("Cast & crew", Modifier.padding(bottom = 12.dp), subtitle = route.title) }
-            item {
-                Row(Modifier.padding(bottom = 18.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            item(key = "cast-header") { PageHeader("Cast & crew", Modifier.padding(bottom = 12.dp), subtitle = route.title) }
+            item(key = "cast-toolbar") {
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(bottom = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
                     TextBox(query, { query = it }, Modifier.width(320.dp), placeholder = "Search by name or role", leadingIcon = Icons.Search)
                     if (route.seasons.size >= 2) ComboBox(listOf(-1) + route.seasons, season ?: -1, { seasonLabel(it) }, { season = it.takeIf { n -> n >= 0 } }, minWidth = 170.dp, height = 32.dp)
                 }
             }
-            val cr = credits
-            if (cr == null) item { FText("Loading…", color = c.textSecondary) }
+            if (cr == null) item(key = "cast-loading") {
+                if (failed) com.lagradost.desktop.ui.fluent.EmptyState(Icons.Warning, "The cast list could not be loaded", "TMDB did not answer. Check the connection and try again.") {
+                    Button("Try again", { tries++ }, kind = ButtonKind.Accent, icon = Icons.Refresh, height = 36.dp)
+                } else FText("Loading…", color = c.textSecondary)
+            }
             else {
-                fun matches(p: CastEntry) = query.isBlank() || p.name.contains(query.trim(), true) || p.role?.contains(query.trim(), true) == true
-                val sections = buildList {
-                    add("Cast" to cr.castEntries())
-                    CrewHeadings.forEach { h -> add(h.title to cr.entries(h)) }
-                }.map { (t, people) -> t to people.filter(::matches) }.filter { it.second.isNotEmpty() }
-                if (sections.isEmpty()) item { EmptyState(Icons.Search, "No one found", "Nothing in the cast or crew matches that.") }
-                sections.forEach { (title, people) ->
+                if (chunkedSections.isEmpty()) item(key = "cast-empty") { EmptyState(Icons.Search, "No one found", "Nothing in the cast or crew matches that.") }
+                chunkedSections.forEach { (title, badge, sizedRows) ->
+                    val (count, rows) = sizedRows
                     item(key = "h-$title") {
                         Row(Modifier.padding(top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             FText(title, style = Fluent.type.subtitle)
-                            FText(people.size.toString(), style = Fluent.type.caption, color = c.textTertiary)
+                            FText(count.toString(), style = Fluent.type.caption, color = c.textTertiary)
                         }
                     }
-                    val rows = people.chunked(perRow)
                     rows.forEachIndexed { i, row ->
                         item(key = "r-$title-$i") {
                             Row(Modifier.padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-                                row.forEach { p -> CastCard(p.name, p.image, p.role, if (title == "Cast") null else CrewHeadings.firstOrNull { it.title == title }?.badge, p.id?.let { { openPerson(p) } }) }
+                                row.forEach { p -> CastCard(p.name, p.image, p.role, badge, p.id?.let { { openPerson(p) } }) }
                             }
                         }
                     }

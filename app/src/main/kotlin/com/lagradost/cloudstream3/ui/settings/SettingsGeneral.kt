@@ -37,6 +37,7 @@ import com.lagradost.cloudstream3.ui.settings.SettingsFragment.Companion.hideOn
 import com.lagradost.cloudstream3.ui.settings.SettingsFragment.Companion.setPaddingBottom
 import com.lagradost.cloudstream3.ui.settings.SettingsFragment.Companion.setToolBarScrollFlags
 import com.lagradost.cloudstream3.ui.settings.SettingsFragment.Companion.setUpToolbar
+import com.lagradost.cloudstream3.ui.settings.SettingsFragmentScreen.launchSafe
 import com.lagradost.cloudstream3.ui.settings.utils.getChooseFolderLauncher
 import com.lagradost.cloudstream3.utils.BatteryOptimizationChecker.isAppRestricted
 import com.lagradost.cloudstream3.utils.BatteryOptimizationChecker.showBatteryOptimizationDialog
@@ -79,14 +80,14 @@ val appLanguages = arrayListOf(
     Pair("Azərbaycan dili", "az"),
     Pair("Bahasa Indonesia", "in"),
     Pair("Bahasa Melayu", "ms"),
-    Pair("català", "ca"),
+    Pair("Català", "ca"),
     Pair("Deutsch", "de"),
     Pair("English", "en"),
     Pair("Español", "es"),
     Pair("Esperanto", "eo"),
     Pair("Français", "fr"),
     Pair("Galego", "gl"),
-    Pair("hrvatski", "hr"),
+    Pair("Hrvatski", "hr"),
     Pair("Italiano", "it"),
     Pair("Latviešu valoda", "lv"),
     Pair("Lietuvių kalba", "lt"),
@@ -142,6 +143,8 @@ val appLanguages = arrayListOf(
 ).sortedBy { it.first.lowercase(Locale.ROOT) } // ye, we go alphabetical, so ppl don't put their lang on top
 
 fun Pair<String, String>.nameNextToFlagEmoji(): String {
+    // desktop: Windows draws no flag emoji (a flag showed as two letters: "GB English"), so the name stands alone
+    if (System.getProperty("os.name").orEmpty().startsWith("Windows")) return this.first
     // fallback to [A][A] -> [?] question mak flag
     val flag = SubtitleHelper.getFlagFromIso(this.second) ?: "\ud83c\udde6\ud83c\udde6"
 
@@ -211,7 +214,8 @@ class SettingsGeneral : BasePreferenceFragmentCompat() {
                     val url = binding.siteUrlInput.text?.toString()
                     val lang = binding.siteLangInput.text?.toString()
                     val realLang = if (lang.isNullOrBlank()) provider.lang else lang
-                    val simpleName = provider::class.simpleName
+                    // desktop: an extension in the sandbox is a stand-in here; the name of its real class is what the copy is made of
+                    val simpleName = (provider as? com.lagradost.desktop.isolate.RemoteMainAPI)?.className ?: provider::class.simpleName
                     if (url.isNullOrBlank() || name.isNullOrBlank() || simpleName == null) {
                         showToast(R.string.error_invalid_data, Toast.LENGTH_SHORT)
                         return@setOnClickListener
@@ -402,11 +406,7 @@ class SettingsGeneral : BasePreferenceFragmentCompat() {
                 {}) {
                 // Last = custom
                 if (it == dirs.size) {
-                    try {
-                        pathPicker.launch(Uri.EMPTY)
-                    } catch (e: Exception) {
-                        logError(e)
-                    }
+                    pathPicker.launchSafe(Uri.EMPTY)
                 } else {
                     // Sets both visual and actual paths.
                     // key = used path

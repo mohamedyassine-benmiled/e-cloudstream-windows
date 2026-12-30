@@ -13,7 +13,6 @@ import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.mvvm.debugAssert
-import com.lagradost.cloudstream3.mvvm.debugWarning
 import com.lagradost.cloudstream3.mvvm.launchSafe
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
@@ -22,7 +21,7 @@ import com.lagradost.cloudstream3.utils.DataStoreHelper.currentAccount
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 
@@ -55,29 +54,47 @@ class SearchViewModel : ViewModel() {
 
     private var suggestionJob: Job? = null
 
-    private var repos = apis.withLock { apis.map { APIRepository(it) } }
+    @Volatile private var repos = apis.withLock { apis.map { APIRepository(it) } }
 
+    /** desktop: the error of a host name that does not resolve: throwAbleToResource's text for an UnknownHostException, or the message itself (as the extension sandbox passes it on) */
+    internal fun noSuchHost(error: String): Boolean = listOf("Cannot connect to server, try again later.", "No such host is known", "UnknownHostException", "Unable to resolve host", "nodename nor servname")
+        .any { error.contains(it, ignoreCase = true) }
+
+    /**
+     * desktop: also stops the search that is running. The page clears the results when its query is empty or one letter, and a search still
+     * running then filled them in again: the results of the earlier query showed under the new one.
+     */
+    @Synchronized
     fun clearSearch() {
+        synchronized(expandableSearches) {
+            currentSearchIndex++
+            onGoingSearch?.cancel()
+            clearResults()
+        }
+    }
+
+    private fun clearResults() {
         _searchResponse.postValue(Resource.Success(ExpandableSearchList(emptyList(), 0, false)))
         _currentSearch.postValue(emptyMap())
         _progress.postValue(SearchProgress(emptyList(), 0))
-        synchronized(expandableSearches) { expandableSearches.clear() }
+        expandableSearches.clear()
+        lastQuery = null
     }
 
-    // a copy, so the page sees a changed value (the live map is edited in place by the searches that are running)
+    // Called under expandableSearches so snapshots are posted in completion order.
+    // Keep the item lists shared until a provider replaces its page.
     private fun publishSearches() {
-        val copy = synchronized(expandableSearches) { LinkedHashMap(expandableSearches.mapValues { it.value.copy() }) }
-        _currentSearch.postValue(copy)
+        _currentSearch.postValue(expandableSearches.mapValues { it.value.copy() })
     }
 
-    var lastQuery: String? = null
+    @Volatile var lastQuery: String? = null
 
     /** Save which providers can searched again and which search result page they are on.
      * Maps provider name to search list.
      * @see [HomeViewModel.expandable] */
     private val expandableSearches: MutableMap<String, ExpandableSearchList> = mutableMapOf()
 
-    private var currentSearchIndex = 0
+    @Volatile private var currentSearchIndex = 0
     private var onGoingSearch: Job? = null
 
     fun reloadRepos() {
@@ -89,27 +106,42 @@ class SearchViewModel : ViewModel() {
     // extensions now; rebuilt only when they changed because every APIRepository registers a listener.
     private fun refreshRepos() {
         val current = apis.withLock { apis.toList() }
-        if (current.size != repos.size || current.indices.any { current[it] !== repos[it].api }) {
+        val previous = repos
+        if (current.size != previous.size || current.indices.any { current[it] !== previous[it].api }) {
             repos = current.map { APIRepository(it) }
         }
     }
 
+    @Synchronized
     fun searchAndCancel(
         query: String,
         providersActive: Set<String> = setOf(),
         ignoreSettings: Boolean = false,
         isQuickSearch: Boolean = false,
     ) {
-        currentSearchIndex++
-        onGoingSearch?.cancel()
-        onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch)
+        val index = synchronized(expandableSearches) {
+            onGoingSearch?.cancel()
+            lastQuery = null
+            ++currentSearchIndex
+        }
+        onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch, index)
     }
 
-    fun updateHistory() = ioSafe {
-        val items = getKeys("$currentAccount/$SEARCH_HISTORY_KEY")?.mapNotNull {
-            getKey<SearchHistoryItem>(it)
-        }?.sortedByDescending { it.searchedAt } ?: emptyList()
-        _currentHistory.postValue(items)
+    private var historyJob: Job? = null
+
+    @Synchronized
+    fun updateHistory(): Job {
+        historyJob?.cancel()
+        val account = currentAccount
+        return ioSafe {
+            val items = getKeys("$account/$SEARCH_HISTORY_KEY")?.mapNotNull {
+                if (!isActive) return@ioSafe
+                getKey<SearchHistoryItem>(it)
+            }?.sortedByDescending { it.searchedAt } ?: emptyList()
+            synchronized(this@SearchViewModel) {
+                if (isActive && account == currentAccount) _currentHistory.postValue(items)
+            }
+        }.also { historyJob = it }
     }
 
     /**
@@ -129,6 +161,8 @@ class SearchViewModel : ViewModel() {
         suggestionJob = ioSafe {
             delay(300) // Debounce
             val suggestions = SearchSuggestionApi.getSuggestions(query)
+            // desktop: getSuggestions answers a cancelled request too (with nothing, or with what came late): only the newest text is shown
+            if (!isActive) return@ioSafe
             _searchSuggestions.postValue(suggestions)
         }
     }
@@ -141,55 +175,47 @@ class SearchViewModel : ViewModel() {
         _searchSuggestions.postValue(emptyList())
     }
 
-    private val lock: MutableSet<String> = mutableSetOf()
+    private val expanding = mutableSetOf<Pair<Int, String>>()
 
-    // ExpandableHomepageList because the home adapter is reused in the search fragment
-    suspend fun expandAndReturn(name: String): HomeViewModel.ExpandableHomepageList? {
-        if (lock.contains(name)) return null
-        val query = lastQuery ?: return null
-        val repo = repos.find { it.name == name } ?: return null
-
-        lock += name
-
-        expandableSearches[name]?.let { current ->
-            debugAssert({ !current.hasNext }) {
-                "Expand called when not needed"
-            }
-
-            val nextPage = current.currentPage + 1
-            val next = repo.search(query, nextPage)
-            if (next is Resource.Success) {
-                val nextValue = next.value
-                expandableSearches[name]?.apply {
-                    this.hasNext = nextValue.hasNext
-                    this.currentPage = nextPage
-
-                    debugWarning({ nextValue.items.any { outer -> this.list.any { it.url == outer.url } } }) {
-                        "Expanded search contained an item that was previously already in the list.\nQuery = $query, ${nextValue.items} = ${this.list}"
-                    }
-
-                    // just to be sure we are not adding the same shit for some reason
-                    // Avoids weird behavior in the recyclerview by recreating the list
-                    this.list = (this.list + nextValue.items).distinctBy { it.url }
-                } ?: debugWarning {
-                    "Expanded an item not in search load named $name, current list is ${expandableSearches.keys}"
-                }
-            } else {
-                current.hasNext = false
-            }
-
-            _searchResponse.postValue(Resource.Success(synchronized(expandableSearches) { bundleSearch(expandableSearches) }))
-            publishSearches()
+    // A slow page from a previous query must neither block nor append to its replacement.
+    suspend fun expandAndReturn(name: String, forQuery: String? = null): HomeViewModel.ExpandableHomepageList? {
+        val query: String
+        val repo: APIRepository
+        val current: ExpandableSearchList
+        val key: Pair<Int, String>
+        synchronized(expandableSearches) {
+            query = lastQuery ?: return null
+            if (forQuery != null && forQuery != query) return null
+            current = expandableSearches[name] ?: return null
+            repo = repos.firstOrNull { it.name == name } ?: return null
+            key = currentSearchIndex to name
+            if (!expanding.add(key)) return null
         }
+        try {
+            debugAssert({ !current.hasNext }) { "Expand called when not needed" }
+            val page = current.currentPage + 1
+            val next = repo.search(query, page)
+            val updated = if (next is Resource.Success) {
+                val seen = HashSet<String>()
+                val items = buildList(current.list.size + next.value.items.size) {
+                    for (item in current.list) if (seen.add(item.url)) add(item)
+                    for (item in next.value.items) if (seen.add(item.url)) add(item)
+                }
+                ExpandableSearchList(items, page, next.value.hasNext)
+            } else current.copy(hasNext = false)
 
-        lock -= name
-
-        val item = expandableSearches[name] ?: return null
-        return HomeViewModel.ExpandableHomepageList(
-            HomePageList(name, item.list),
-            item.currentPage,
-            item.hasNext
-        )
+            synchronized(expandableSearches) {
+                if (key.first != currentSearchIndex || expandableSearches[name] !== current) return null
+                expandableSearches[name] = updated
+                _searchResponse.postValue(Resource.Success(bundleSearch(expandableSearches)))
+                publishSearches()
+            }
+            return HomeViewModel.ExpandableHomepageList(
+                HomePageList(name, updated.list), updated.currentPage, updated.hasNext,
+            )
+        } finally {
+            synchronized(expandableSearches) { expanding.remove(key) }
+        }
     }
 
     private fun bundleSearch(lists: MutableMap<String, ExpandableSearchList>): ExpandableSearchList {
@@ -221,75 +247,126 @@ class SearchViewModel : ViewModel() {
     private fun search(
         query: String,
         providersActive: Set<String>,
-        ignoreSettings: Boolean = false,
-        isQuickSearch: Boolean = false,
+        ignoreSettings: Boolean,
+        isQuickSearch: Boolean,
+        currentIndex: Int,
     ) =
         viewModelScope.launchSafe {
-            val currentIndex = currentSearchIndex
             if (query.length <= 1) {
-                clearSearch()
+                synchronized(expandableSearches) {
+                    if (currentIndex == currentSearchIndex) clearResults()
+                }
                 return@launchSafe
             }
 
-            if (!isQuickSearch) {
-                val key = query.hashCode().toString()
-                setKey(
-                    "$currentAccount/$SEARCH_HISTORY_KEY",
-                    key,
-                    SearchHistoryItem(
-                        searchedAt = System.currentTimeMillis(),
-                        searchText = query,
-                        type = emptyList(), // TODO implement tv type
-                        key = key,
-                    )
-                )
-            }
-
             refreshRepos()
+            val homeApi = com.lagradost.cloudstream3.utils.DataStoreHelper.currentHomePage
             val chosen = repos.filter { a ->
-                (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) && (!isQuickSearch || a.hasQuickSearch)
-            }
+                (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) && (!isQuickSearch || a.hasQuickSearch) &&
+                    com.lagradost.desktop.core.Kids.allows(a.api)
+            }.sortedWith(
+                // desktop: launch pinned extensions and the current Home source first so top results arrive fastest
+                compareBy(
+                    { com.lagradost.desktop.net.ExtensionPriority.rank(it.name) },
+                    { if (it.name == homeApi) 0 else 1 },
+                )
+            )
             // desktop: every extension that answers is published at once, the ones still searching stay listed as pending
             val pending = LinkedHashSet(chosen.map { it.name })
-            synchronized(expandableSearches) { expandableSearches.clear() }
-            _searchResponse.postValue(Resource.Loading())
-            _currentSearch.postValue(emptyMap())
-            _progress.postValue(SearchProgress(pending.toList(), chosen.size))
-
-            lastQuery = query
+            synchronized(expandableSearches) {
+                if (currentIndex != currentSearchIndex) return@launchSafe
+                expandableSearches.clear()
+                _searchResponse.postValue(Resource.Loading())
+                _currentSearch.postValue(emptyMap())
+                _progress.postValue(SearchProgress(pending.toList(), chosen.size))
+                lastQuery = query
+            }
 
             withContext(Dispatchers.IO) { // This interrupts UI otherwise
-                chosen.amap { a -> // Parallel
-                    var search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
-                    // desktop: a provider that failed (timeout, dropped connection, busy host) is asked again, up to twice;
-                    // flaky hosts usually answer the second time, otherwise the user sees results from "some sources only"
-                    var attempt = 0
-                    while (search is Resource.Failure && attempt < 2 && currentSearchIndex == currentIndex) {
-                        android.util.Log.w("SearchVM", "${a.name}: ${search.errorString.take(160)}, retrying")
-                        attempt++
-                        kotlinx.coroutines.delay(700L * attempt)
-                        search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
-                    }
-                    if (search is Resource.Failure) android.util.Log.w("SearchVM", "${a.name} failed: ${search.errorString.take(200)}")
-                    if (currentSearchIndex != currentIndex) return@amap
-                    synchronized(expandableSearches) {
-                        if (search is Resource.Success && search.value.items.isNotEmpty()) {
-                            val searchValue = search.value
-                            expandableSearches[a.name] =
-                                ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
-                        }
-                        pending.remove(a.name)
-                    }
-                    publishSearches()
-                    _progress.postValue(SearchProgress(synchronized(expandableSearches) { pending.toList() }, chosen.size))
+                if (!isQuickSearch) {
+                    val key = query.hashCode().toString()
+                    setKey(
+                        "$currentAccount/$SEARCH_HISTORY_KEY",
+                        key,
+                        SearchHistoryItem(
+                            searchedAt = System.currentTimeMillis(),
+                            searchText = query,
+                            type = emptyList(), // TODO implement tv type
+                            key = key,
+                        )
+                    )
                 }
 
-                if (currentSearchIndex != currentIndex) return@withContext // this should prevent rewrite of existing data bug
+                // desktop: bound parallel search fan-out so pinned & Home providers are not starved by 40+ concurrent sockets,
+                // and coalesce rapid provider completions (~100ms) while publishing the first non-empty hit immediately.
+                val permits = kotlinx.coroutines.sync.Semaphore(10)
+                var publishedFirstHit = false
+                var lastPublishNs = 0L
+                var dirtySearches = false
+                var dirtyProgress = false
+                chosen.amap { a -> // Parallel
+                    permits.acquire()
+                    val search = try {
+                        val firstStartNs = System.nanoTime()
+                        var res = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
+                        // desktop: retry once on fast transient failures (< 5 s); do not spend 30+ s retrying slow/dead hosts twice
+                        val maxRetries = if (System.nanoTime() - firstStartNs >= 5_000_000_000L) 0 else 1
+                        var attempt = 0
+                        while (res is Resource.Failure && attempt < maxRetries && currentSearchIndex == currentIndex && !noSuchHost(res.errorString)) {
+                            android.util.Log.w("SearchVM", "${a.name}: ${res.errorString.lineSequence().firstOrNull { it.isNotBlank() }?.take(160)}, retrying")
+                            attempt++
+                            kotlinx.coroutines.delay(600L)
+                            res = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
+                        }
+                        if (res is Resource.Failure) android.util.Log.w("SearchVM", "${a.name} failed: ${res.errorString.lineSequence().firstOrNull { it.isNotBlank() }?.take(200)}")
+                        res
+                    } finally {
+                        permits.release()
+                    }
+                    // desktop: the check is made under the lock the next search clears the results with; made before it, an answer that came
+                    // just as a new search started was put among the new query's results
+                    synchronized(expandableSearches) {
+                        if (currentSearchIndex != currentIndex) return@amap
+                        var isFirstHit = false
+                        if (search is Resource.Success && search.value.items.isNotEmpty()) {
+                            val result = search.value
+                            expandableSearches[a.name] = ExpandableSearchList(result.items, 1, result.hasNext)
+                            dirtySearches = true
+                            if (!publishedFirstHit) {
+                                publishedFirstHit = true
+                                isFirstHit = true
+                            }
+                        }
+                        pending.remove(a.name)
+                        dirtyProgress = true
+                        val nowNs = System.nanoTime()
+                        if (isFirstHit || pending.isEmpty() || nowNs - lastPublishNs >= 100_000_000L) {
+                            if (dirtySearches) {
+                                publishSearches()
+                                dirtySearches = false
+                            }
+                            if (dirtyProgress) {
+                                _progress.postValue(SearchProgress(pending.toList(), chosen.size))
+                                dirtyProgress = false
+                            }
+                            lastPublishNs = nowNs
+                        }
+                    }
+                }
 
-                publishSearches()
-                val list = synchronized(expandableSearches) { bundleSearch(expandableSearches) }
-
-                _searchResponse.postValue(Resource.Success(list))
+                synchronized(expandableSearches) {
+                    if (currentSearchIndex == currentIndex) {
+                        if (dirtySearches) publishSearches()
+                        if (dirtyProgress) _progress.postValue(SearchProgress(pending.toList(), chosen.size))
+                        _searchResponse.postValue(Resource.Success(bundleSearch(expandableSearches)))
+                    }
+                }
             }
         }
+
+    override fun onCleared() {
+        historyJob?.cancel()
+        suggestionJob?.cancel()
+        super.onCleared()
+    }
 }

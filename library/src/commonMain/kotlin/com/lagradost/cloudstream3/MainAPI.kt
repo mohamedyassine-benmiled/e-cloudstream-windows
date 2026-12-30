@@ -497,8 +497,13 @@ abstract class MainAPI {
         var settingsForProvider: SettingsJson = SettingsJson()
     }
 
+    /** Class-name key used by [init] to look up [overrideData]; overridden by proxy providers such as RemoteMainAPI */
+    open val overrideClassName: String?
+        get() = this::class.simpleName
+
     fun init() {
-        overrideData?.get(this::class.simpleName)?.let { data ->
+        val key = overrideClassName ?: return
+        overrideData?.get(key)?.let { data ->
             overrideWithNewData(data)
         }
     }
@@ -788,7 +793,6 @@ fun sortUrls(urls: Set<ExtractorLink>): List<ExtractorLink> {
  * splitUrlParameters(Url("https://example.com/path?foo=bar&baz=qux"))
  * // returns {"foo": "bar", "baz": "qux"}
  */
-@Prerelease
 fun splitUrlParameters(url: Url): Map<String, String> {
     return url.parameters.entries().associate { (key, values) -> key to values.firstOrNull().orEmpty() }
 }
@@ -807,7 +811,6 @@ fun splitUrlParameters(url: Url): Map<String, String> {
  * splitUrlParameters("https://example.com/path?foo=bar&baz=qux")
  * // returns {"foo": "bar", "baz": "qux"}
  */
-@Prerelease
 fun splitUrlParameters(url: String): Map<String, String> {
     return splitUrlParameters(Url(url))
 }
@@ -2598,8 +2601,11 @@ fun Episode.addDate(date: String?, format: String = "yyyy-MM-dd") {
                  * 2. If it has time but no offset (e.g. "2026-05-17 14:35"), fall back to device timezone
                  * 3. If it's date-only (e.g. "2026-05-17"), use start of day in device timezone
                  */
-                runCatching { components.toInstantUsingOffset().toEpochMilliseconds() }
-                    .recoverCatching { components.toLocalDateTime().toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds() }
+                // desktop: toInstantUsingOffset defaults a missing offset to UTC, shifting local episode times.
+                runCatching {
+                    if (components.offsetHours != null) components.toInstantUsingOffset().toEpochMilliseconds()
+                    else components.toLocalDateTime().toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds()
+                }
                     .getOrElse { components.toLocalDate().atStartOfDayIn(TimeZone.currentSystemDefault()).toEpochMilliseconds() }
             }
     }.onFailure { logError(it) }.getOrNull()

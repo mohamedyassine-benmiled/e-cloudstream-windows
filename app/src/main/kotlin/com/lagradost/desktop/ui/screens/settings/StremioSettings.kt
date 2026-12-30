@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.screens.settings
 
+import com.lagradost.desktop.ui.fluent.cardSurface
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import androidx.compose.foundation.background
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.DesktopPlatform
+import com.lagradost.desktop.iptv.IptvPlaylists
 import com.lagradost.desktop.stremio.StremioAddon
 import com.lagradost.desktop.stremio.StremioAddons
 import com.lagradost.desktop.stremio.StremioClient
@@ -56,25 +59,30 @@ import kotlinx.coroutines.withContext
 @Composable
 fun StremioPage() {
     val c = Fluent.colors
-    StremioAddons.load()
-    TorrentEngine.load()
+    // load saved add-on manifests, IPTV playlists, and torrent preferences off the UI thread instead of during composition
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            StremioAddons.load()
+            IptvPlaylists.load()
+            TorrentEngine.load()
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         FText("Add-ons", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 8.dp, start = 2.dp))
         AddAddonCard()
         for (a in StremioAddons.addons.toList()) AddonCard(a)
-        FText(
-            "Add-ons and extensions stay apart: an add-on's titles are played from the add-ons' sources and subtitles, and an extension's titles from that extension.",
-            style = Fluent.type.caption, color = c.textTertiary, maxLines = 3, modifier = Modifier.padding(top = 6.dp, start = 2.dp).widthIn(max = 720.dp),
-        )
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.padding(top = 28.dp)) {
+        FText("TV playlists", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 8.dp, start = 2.dp))
+        IptvCards()
     }
     Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.padding(top = 28.dp)) {
         FText("Torrents", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 8.dp, start = 2.dp))
         TorrentCards()
     }
     FText(
-        "Stremio add-ons are made by other people and are not part of this app or of Stremio. This app is not made by or connected to Stremio; it speaks the open add-on protocol. " +
-            "Add only add-ons you trust: an add-on sees the title you open.",
-        style = Fluent.type.caption, color = c.textTertiary, maxLines = 4, modifier = Modifier.padding(top = 20.dp, start = 2.dp).widthIn(max = 720.dp),
+        "Add-ons are made by other people, not by this app or Stremio. Add only ones you trust: an add-on sees what you open.",
+        style = Fluent.type.caption, color = c.textTertiary, maxLines = 3, modifier = Modifier.padding(top = 20.dp, start = 2.dp).widthIn(max = 720.dp),
     )
 }
 
@@ -100,7 +108,7 @@ private fun AddAddonCard() {
         }
     }
     val shape = RoundedCornerShape(FluentShapes.card)
-    Column(Modifier.fillMaxWidth().background(c.card, shape).hairBorder(c.stroke, shape).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(Modifier.fillMaxWidth().cardSurface(shape).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         FText("Add an add-on", style = Fluent.type.body)
         FText("Paste the address of its manifest (stremio://… or https://…/manifest.json) or of its page.", style = Fluent.type.caption, color = c.textSecondary)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -112,7 +120,7 @@ private fun AddAddonCard() {
         if (offered.isNotEmpty()) {
             FText("Popular", style = Fluent.type.caption, color = c.textTertiary)
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (s in offered) com.lagradost.desktop.ui.fluent.Tooltip(s.about) { Button(s.name + if (s.needsP2p) "  (torrents)" else "", { add(s.url) }, icon = Icons.Add, enabled = !busy) }
+                for (s in offered) com.lagradost.desktop.ui.fluent.Tooltip(s.about) { Button(s.name + if (s.needsP2p) " (torrents)" else "", { add(s.url) }, icon = Icons.Add, enabled = !busy) }
             }
         }
     }
@@ -126,7 +134,7 @@ private fun AddonCard(a: StremioAddon) {
     val shape = RoundedCornerShape(FluentShapes.card)
     val index = StremioAddons.addons.indexOfFirst { it.manifestUrl == a.manifestUrl }
     Row(
-        Modifier.fillMaxWidth().background(c.card, shape).hairBorder(c.stroke, shape).padding(horizontal = 16.dp, vertical = 14.dp),
+        Modifier.fillMaxWidth().cardSurface(shape).padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Box(Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(c.control), contentAlignment = Alignment.Center) {
@@ -152,7 +160,10 @@ private fun AddonCard(a: StremioAddon) {
             if (m?.configurable == true) FText("This add-on has settings of its own (for example a debrid service): configure it on its page, then add the address it gives you.", style = Fluent.type.caption, color = c.textTertiary, maxLines = 3)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
                 if (m?.configurable == true) Button("Configure", { DesktopPlatform.openExternalBrowser(StremioClient.baseOf(a.manifestUrl) + "/configure") }, kind = ButtonKind.Subtle, icon = Icons.OpenInNewWindow, height = 30.dp)
-                Button("Refresh", { scope.launch(Dispatchers.IO) { StremioAddons.refresh(a.manifestUrl); Toasts.show("${a.name} refreshed", false) } }, kind = ButtonKind.Subtle, icon = Icons.Refresh, height = 30.dp)
+                Button("Refresh", {
+                    // it said "refreshed" also when the add-on did not answer
+                    scope.launch(Dispatchers.IO) { if (StremioAddons.refresh(a.manifestUrl)) Toasts.show("${a.name} refreshed", false) else Toasts.show("${a.name} did not answer", true) }
+                }, kind = ButtonKind.Subtle, icon = Icons.Refresh, height = 30.dp)
                 Button("Remove", {
                     Overlays.show(
                         Overlays.Dialog(title = "Remove ${a.name}?", primary = "Remove", close = "Keep", onPrimary = { StremioAddons.remove(a.manifestUrl) }) {
@@ -178,7 +189,7 @@ private fun TorrentCards() {
     val scope = rememberCoroutineScope()
     SettingsCard(
         "Torrent streaming",
-        "Plays the torrent sources of your add-ons (such as Torrentio) and of extensions, while they download. The engine is a separate program that runs on this PC only while a torrent plays.",
+        "Plays torrent sources while they download. The engine runs only while a torrent plays.",
     ) {
         ToggleSwitch(TorrentEngine.enabled, { on -> if (on) TorrentConsent.request({}, {}) else TorrentEngine.chooseEnabled(false) })
     }
@@ -187,7 +198,7 @@ private fun TorrentCards() {
     val shape = RoundedCornerShape(FluentShapes.card)
     var latest by remember { mutableStateOf<String?>(null) }
     var checking by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().background(c.card, shape).hairBorder(c.stroke, shape).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxWidth().cardSurface(shape).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         FText("Torrent engine (TorrServer)", style = Fluent.type.body)
         if (TorrentEngine.installed) FText("Installed: ${TorrentEngine.version ?: "unknown version"}  ·  ${TorrentEngine.sizeMb} MB", style = Fluent.type.caption, color = c.textSecondary)
         else FText("Not installed. It is downloaded once, about 60 MB, from github.com/YouROK/TorrServer.", style = Fluent.type.caption, color = c.textSecondary)
@@ -211,12 +222,14 @@ private fun TorrentCards() {
         }
     }
     SettingsCard("Buffer size", "How much of the playing torrent is kept ready on the disk. A bigger buffer helps with seeking and slow swarms.") {
-        ComboBox(listOf(128, 256, 512, 1024, 2048), TorrentEngine.cacheMb, { if (it >= 1024) "${it / 1024} GB" else "$it MB" }, { TorrentEngine.chooseCacheMb(it) }, minWidth = 110.dp)
+        ComboBox(listOf(128, 256, 512, 1024, 2048), TorrentEngine.cacheMb, { if (it >= 1024) "${it / 1024} GB" else "$it MB" }, { TorrentEngine.chooseCacheMb(it) }, minWidth = 230.dp)
     }
     SettingsCard("Only encrypted connections", "Some internet providers slow plain torrent traffic down. Some peers do not support encryption, so fewer are found.") {
         ToggleSwitch(TorrentEngine.encrypt, { TorrentEngine.chooseEncrypt(it) })
     }
-    var used by remember { mutableStateOf(TorrentEngine.diskUseMb()) }
+    var used by remember { mutableStateOf(0L) }
+    // walking the torrent cache directory on composition blocked the UI thread
+    LaunchedEffect(Unit) { used = withContext(Dispatchers.IO) { TorrentEngine.diskUseMb() } }
     SettingsCard("Downloaded parts", "What the engine keeps of the torrents you played: $used MB. It is deleted when a torrent is closed; this removes what a crash left behind.") {
         Button("Clear", { TorrentEngine.clearCache(); used = 0; Toasts.show("Torrent cache cleared", false) }, icon = Icons.Delete, enabled = used > 0)
     }

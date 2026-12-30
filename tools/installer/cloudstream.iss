@@ -1,6 +1,6 @@
 ; Inno Setup script: a per-user installer that does not use Windows Installer to install (msiexec is only used to REMOVE an earlier MSI copy).
-; Build: ISCC.exe /DAppVersion=1.0.8 /DPayload="<dir of the app image>" /DOutDir="<out dir>" tools\installer\cloudstream.iss
-; The payload is the same image the MSI is made from (app\build\installer\CloudStream after ./gradlew :app:installerMsi).
+; Build: ISCC.exe /DAppVersion=1.6.1 /DPayload="<dir of the app image>" /DOutDir="<out dir>" tools\installer\cloudstream.iss
+; The payload is the staged app image (app\build\installer\CloudStream after ./gradlew :app:installerImage or :app:installerMsi).
 ; Data stays in %APPDATA%\CloudStream: it is never part of the payload and never removed by the uninstaller.
 ;
 ; UPDATING AN MSI COPY. Many people installed from the MSI. This setup finds that copy (Windows Installer's own answer for the upgrade code
@@ -14,7 +14,14 @@
 ;   /DAppIdValue=  /DAppNameValue=  /DMsiUpgradeCode=  /DAppExe=  /DShortcutName=  /DLegacyDataTarget=
 
 #ifndef AppVersion
-  #define AppVersion "1.0.8"
+  #define AppVersion "1.6.1"
+#endif
+#ifndef AppNumericVersion
+  #if Pos("-", AppVersion) > 0
+    #define AppNumericVersion Copy(AppVersion, 1, Pos("-", AppVersion) - 1)
+  #else
+    #define AppNumericVersion AppVersion
+  #endif
 #endif
 #ifndef AppVersionLabel
   #define AppVersionLabel AppVersion
@@ -54,7 +61,7 @@ AppPublisher=mohamedyassine-benmiled (unofficial fork)
 AppPublisherURL=https://github.com/mohamedyassine-benmiled/e-cloudstream-windows
 AppSupportURL=https://github.com/mohamedyassine-benmiled/e-cloudstream-windows/issues
 AppUpdatesURL=https://github.com/mohamedyassine-benmiled/e-cloudstream-windows/releases
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#AppNumericVersion}.0
 ; the folder of an MSI copy when there is one (see [Code]), else %LOCALAPPDATA%\Programs\CloudStream; a copy of this setup program is reused by
 ; Inno itself (UsePreviousAppDir)
 DefaultDirName={code:DefaultAppDir}
@@ -65,6 +72,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutDir}
 OutputBaseFilename=e-cloudstream-{#AppVersionLabel}-windows-x64-setup
+LicenseFile=..\..\LICENSE
 SetupIconFile=..\..\app\src\main\icons\icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppNameValue}
@@ -80,11 +88,18 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
 
+[InstallDelete]
+; remove previous program and runtime files on in-place upgrades so stale jars are never left behind (settings live in %APPDATA%\CloudStream)
+Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\runtime"
+
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#ShortcutName}"; Filename: "{app}\{#AppExe}"
+; for a window that flickers or is blank: starts the app drawing with the processor and keeps that choice (Settings > General > Performance changes it)
+Name: "{autoprograms}\{#ShortcutName} (safe graphics)"; Filename: "{app}\{#AppExe}"; Parameters: "--safe-graphics"
 Name: "{autodesktop}\{#ShortcutName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
@@ -300,7 +315,7 @@ begin
             'Your settings are untouched. Close CloudStream, remove "CloudStream" under Settings > Apps > Installed apps, ' +
             'then run this setup again.';
 
-  if (MsiVersion <> '') and (CompareVersions(MsiVersion, '{#AppVersion}') > 0) then
+  if (MsiVersion <> '') and (CompareVersions(MsiVersion, '{#AppNumericVersion}') > 0) then
   begin
     Result := 'A newer version of CloudStream (' + MsiVersion + ') is installed from the MSI. This setup is version {#AppVersion}. ' +
               'Use the setup program of that version or newer.';

@@ -1,7 +1,11 @@
 package com.lagradost.desktop.notify
 
+import kotlinx.coroutines.sync.withLock
+import com.lagradost.desktop.core.writeTextAtomic
 import android.util.Log
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.EpisodeResponse
@@ -58,15 +62,48 @@ object UpdateNotices {
 
     val unread: Int get() = items.count { !it.read }
 
+    /**
+     * The corner card of new episodes (AppShell): the unread ones of an earlier run when the app opens, then what a check finds. Set once per
+     * find; the card clears it when it closes.
+     */
+    var popup by androidx.compose.runtime.mutableStateOf<List<Notice>>(emptyList())
+
+    /** How far the viewer is: the episode last played here or the AniList progress (the higher), the newest out, AniList's total */
+    class Progress(val seen: Int?, val out: Int?, val total: Int?) {
+        val behind: Int? get() = if (seen != null && out != null && out > seen) out - seen else null
+    }
+
+    /** Episodes seen when the resume point is episode [resumeEpisode]; null when none is */
+    internal fun seenBefore(resumeEpisode: Int): Int? = (resumeEpisode - 1).takeIf { it > 0 }
+
+    fun progress(n: Notice): Progress {
+        val id = n.key.substringBefore(':').toIntOrNull()
+        // the resume point is the episode to play next (the player moves it on once one is 90 % watched, and it stays on one half watched):
+        // the episodes before it are the ones seen. Counted as seen, a new episode the viewer had not started showed "Caught up"
+        val local = runCatching { DataStoreHelper.getLastWatched(id)?.episode }.getOrNull()?.let { seenBefore(it) }
+        val aid = runCatching { DataStoreHelper.getSubscribedData(id)?.syncData?.get("anilist")?.toIntOrNull() }.getOrNull()
+        val al = aid?.let { AniListProgress.known[it] }
+        val seen = listOfNotNull(local, al?.seen).maxOrNull()
+        return Progress(seen, n.episode, al?.total)
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var started = false
+    private val started = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var dirty = false
+    @Volatile private var pending: List<Notice>? = null
     private val file: File get() = File(AndroidRuntime.dataDir, "notices.json")
 
-    fun start() {
-        if (started) return
-        started = true
+    init {
+        Runtime.getRuntime().addShutdownHook(Thread({ runCatching { flush() } }, "notices-flush"))
+    }
+
+    fun start(aniListDelayMs: Long = 0L) {
+        if (!started.compareAndSet(false, true)) return
         scope.launch {
             load()
+            items.filter { !it.read }.takeIf { it.isNotEmpty() }?.let { kotlinx.coroutines.withContext(Dispatchers.Main) { popup = it } }
+            if (aniListDelayMs > 0L) delay(aniListDelayMs)
+            runCatching { AniListProgress.refresh() }
             delay(FIRST_CHECK_MS)
             while (true) {
                 runCatching { check() }.onFailure { Log.w(TAG, "check failed: $it") }
@@ -89,6 +126,7 @@ object UpdateNotices {
     }
 
     fun markAllRead() {
+        popup = emptyList()
         if (items.none { !it.read }) return
         for (i in items.indices) if (!items[i].read) items[i] = items[i].copy(read = true)
         save()
@@ -108,7 +146,12 @@ object UpdateNotices {
 
     // ------------------------------------------------------------------ checking
 
-    private suspend fun check() {
+    // the timed check and "Check now" never run together: both could add the same notice, and two rows with one key crash the Notifications tab
+    private val checkLock = kotlinx.coroutines.sync.Mutex()
+
+    private suspend fun check() = checkLock.withLock { checkLocked() }
+
+    private suspend fun checkLocked() {
         val subscriptions = DataStoreHelper.getAllSubscriptions()
         if (subscriptions.isEmpty()) return
         checking = true
@@ -137,40 +180,75 @@ object UpdateNotices {
             (e > (saved.lastSeenEpisodeCount[DubStatus.None] ?: Int.MIN_VALUE)) to e
         }
         DataStoreHelper.updateSubscribedData(id, saved, response)
-        if (!isNew || episode == Int.MIN_VALUE) return
-        val key = "$id:$episode"
+        // a new season: the count above is of the latest season's episodes only, so season 2 episode 1 never beat season 1's episode 12 and no
+        // notice came for any of season 2. The season seen last is kept here (the first check only notes it, it does not announce anything)
+        val season = latestSeason(response)
+        val seasonPrefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
+        val seenSeason = seasonPrefs.getInt("desktop_notice_season_$id", -1)
+        if (season != null && season != seenSeason) seasonPrefs.edit().putInt("desktop_notice_season_$id", season).apply()
+        val newSeason = season != null && seenSeason >= 0 && season > seenSeason
+        if (!(isNew || newSeason) || episode == Int.MIN_VALUE) return
+        // with the season in it: "id:3" was the same notice for episode 3 of every season
+        val key = if (season != null) "$id:$season:$episode" else "$id:$episode"
         if (items.any { it.key == key }) return
+        val text = if (newSeason) "Season $season, episode $episode is out" else "Episode $episode is out"
         val notice = Notice(
-            key, saved.name, "Episode $episode is out", saved.apiName, saved.url, saved.posterUrl, saved.posterHeaders,
+            key, saved.name, text, saved.apiName, saved.url, saved.posterUrl, saved.posterHeaders,
             System.currentTimeMillis(), false, episode,
         )
-        kotlinx.coroutines.withContext(Dispatchers.Main) {
+        val added = kotlinx.coroutines.withContext(Dispatchers.Main) {
+            if (items.any { it.key == key }) return@withContext false
             items.add(0, notice)
+            popup = listOf(notice) + popup.filter { it.key != notice.key }
             while (items.size > MAX_KEPT) items.removeAt(items.size - 1)
+            pending = items.toList()
+            dirty = true
+            true
         }
-        save()
+        if (!added) return
+        scope.launch { flush() }
         // the window in front already shows it (the badge), a tray balloon would only be noise
         val inFront = runCatching { com.lagradost.desktop.ui.DesktopUiHost.window?.isActive == true }.getOrDefault(false)
         if (!inFront) {
             val n = android.app.Notification()
             n.title = saved.name
-            n.text = com.lagradost.desktop.i18n.Tr.t("Episode $episode is out")
+            n.text = com.lagradost.desktop.i18n.Tr.t(text)
             Notifications.post("subscription", id, n)
         }
     }
 
     // ------------------------------------------------------------------ storage
 
+    /**
+     * One save at a time, off the UI thread: marking read on the UI thread used to block on saveLock and write the file synchronously,
+     * while checks also save from background threads. A shutdown hook flushes any pending write on exit.
+     */
+    private val saveLock = Any()
+
     private fun save() {
-        runCatching {
-            val arr = JSONArray()
-            for (n in items.toList()) arr.put(JSONObject().apply {
-                put("key", n.key); put("title", n.title); put("text", n.text); put("api", n.apiName); put("url", n.url)
-                put("poster", n.poster ?: JSONObject.NULL); put("time", n.time); put("read", n.read); put("ep", n.episode ?: JSONObject.NULL)
-                n.posterHeaders?.let { h -> put("headers", JSONObject(h)) }
-            })
-            file.writeText(arr.toString())
-        }.onFailure { Log.w(TAG, "save: $it") }
+        pending = items.toList()
+        dirty = true
+        scope.launch { flush() }
+    }
+
+    private fun flush() {
+        synchronized(saveLock) {
+            if (!dirty) return
+            dirty = false
+            val list = pending ?: return
+            runCatching {
+                val arr = JSONArray()
+                for (n in list) arr.put(JSONObject().apply {
+                    put("key", n.key); put("title", n.title); put("text", n.text); put("api", n.apiName); put("url", n.url)
+                    put("poster", n.poster ?: JSONObject.NULL); put("time", n.time); put("read", n.read); put("ep", n.episode ?: JSONObject.NULL)
+                    n.posterHeaders?.let { h -> put("headers", JSONObject(h)) }
+                })
+                file.writeTextAtomic(arr.toString())
+            }.onFailure {
+                dirty = true
+                Log.w(TAG, "save: $it")
+            }
+        }
     }
 
     private suspend fun load() {
@@ -186,10 +264,17 @@ object UpdateNotices {
                     if (o.isNull("ep")) null else o.optInt("ep"),
                 )
             }
-        }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList()).distinctBy { it.key } // a file saved with a repeated notice (before the lock above) loads again
         kotlinx.coroutines.withContext(Dispatchers.Main) {
             items.clear()
             items.addAll(list)
         }
     }
+}
+
+/** The highest season a title lists (null: its episodes have no season) */
+internal fun latestSeason(r: EpisodeResponse): Int? = when (r) {
+    is com.lagradost.cloudstream3.AnimeLoadResponse -> r.episodes.values.flatten().mapNotNull { it.season }.maxOrNull()
+    is com.lagradost.cloudstream3.TvSeriesLoadResponse -> r.episodes.mapNotNull { it.season }.maxOrNull()
+    else -> null
 }

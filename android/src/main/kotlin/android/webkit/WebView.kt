@@ -66,6 +66,9 @@ open class WebView : AbsoluteLayout {
         @JvmStatic
         fun getSafeBrowsingPrivacyPolicyUrl(): android.net.Uri = android.net.Uri.parse("https://www.google.com/chrome/privacy/")
 
+        @JvmStatic
+        fun getWebViewClassLoader(): ClassLoader = WebView::class.java.classLoader
+
         internal fun forEachLive(block: (WebView) -> Unit) {
             for (ref in live) {
                 val v = ref.get()
@@ -116,6 +119,29 @@ open class WebView : AbsoluteLayout {
         abstract fun onComplete(requestId: Long)
     }
 
+    /**
+     * Set for a page made on behalf of an extension in the sandbox: every address the page loads, navigates or is redirected to is asked first, and one that is refused
+     * (this PC, the local network: see PrivateNetworkGuard) is not loaded.
+     */
+    @Volatile
+    var networkGuard: ((String) -> Boolean)? = null
+
+    // desktop: a sandboxed client creates its child WebView in the worker process.
+    var popupHandler: ((String, Boolean) -> Unit)? = null
+
+    internal fun dispatchPopup(target: String, gesture: Boolean): Boolean {
+        if (!jcefSettings().multipleWindows) return false
+        popupHandler?.let { it(target, gesture); return true }
+        val chrome = chromeClient ?: return false
+        val transport = WebViewTransport()
+        val handler = object : android.os.Handler(android.os.Looper.getMainLooper()) {
+            override fun handleMessage(msg: android.os.Message) {
+                transport.getWebView()?.loadUrl(target)
+            }
+        }
+        return chrome.onCreateWindow(this, false, gesture, handler.obtainMessage(0, transport))
+    }
+
     internal val engine: WebViewBackend
     private val mSettings: JcefWebSettings
     @Volatile
@@ -124,6 +150,7 @@ open class WebView : AbsoluteLayout {
     internal var chromeClient: WebChromeClient? = null
     @Volatile
     internal var downloadListener: DownloadListener? = null
+    @Volatile
     private var findListener: FindListener? = null
 
     constructor(context: Context?) : this(context, null)
@@ -151,6 +178,7 @@ open class WebView : AbsoluteLayout {
     open fun getWebViewClient(): WebViewClient = client
     open fun setWebChromeClient(client: WebChromeClient?) {
         chromeClient = client
+        engine.clientChanged()
     }
 
     open fun getWebChromeClient(): WebChromeClient? = chromeClient
@@ -177,10 +205,7 @@ open class WebView : AbsoluteLayout {
     open fun postUrl(url: String, postData: ByteArray?) = engine.load(url, emptyMap(), postData ?: ByteArray(0))
 
     open fun loadData(data: String, mimeType: String?, encoding: String?) {
-        val mime = mimeType ?: "text/html"
-        val url = if ("base64".equals(encoding, ignoreCase = true)) "data:$mime;base64,$data"
-        else "data:$mime;charset=utf-8;base64," + java.util.Base64.getEncoder().encodeToString(data.toByteArray(Charsets.UTF_8))
-        engine.load(url, emptyMap(), null)
+        engine.load(WebViewDataPayload.toDataUrl(data, mimeType, encoding), emptyMap(), null)
     }
 
     open fun loadDataWithBaseURL(baseUrl: String?, data: String, mimeType: String?, encoding: String?, historyUrl: String?) {
@@ -194,7 +219,7 @@ open class WebView : AbsoluteLayout {
             return
         }
         if (baseUrl == null || baseUrl.startsWith("data:") || !(baseUrl.startsWith("http://") || baseUrl.startsWith("https://"))) {
-            loadData(data, mimeType, null)
+            loadData(data, mimeType, encoding)
             return
         }
         engine.loadDataAt(baseUrl, data, mimeType ?: "text/html", encoding ?: "utf-8")
@@ -214,6 +239,16 @@ open class WebView : AbsoluteLayout {
         bridgeObjects.remove(name)
         engine.removeJavascriptInterface(name)
     }
+
+    /** Desktop/compat: registers a document-start JavaScript snippet (`WebViewCompat.addDocumentStartJavaScript`). */
+    fun addDocumentStartScript(script: String, allowedOriginRules: Set<String>): () -> Unit =
+        engine.addDocumentStartScript(script, allowedOriginRules)
+
+    /** Desktop/compat: sets per-view audio mute state (`WebViewCompat.setAudioMuted`). */
+    fun setAudioMuted(muted: Boolean) = engine.setAudioMuted(muted)
+
+    /** Desktop/compat: returns whether this WebView's audio is muted (`WebViewCompat.isAudioMuted`). */
+    fun isAudioMuted(): Boolean = engine.isAudioMuted()
 
     open fun reload() = engine.reload()
     open fun stopLoading() = engine.stopLoading()
@@ -247,16 +282,17 @@ open class WebView : AbsoluteLayout {
     open fun pauseTimers() {}
     open fun resumeTimers() {}
     open fun clearCache(includeDiskFiles: Boolean) = engine.clearCache()
+    open fun clearStorage(origin: String? = null) = engine.clearStorage(origin)
     open fun clearHistory() {}
     open fun clearFormData() {}
-    open fun clearMatches() {}
+    open fun clearMatches() = engine.clearMatches()
     open fun clearSslPreferences() {}
     open fun freeMemory() {}
     open fun findAllAsync(find: String?) {
-        if (!find.isNullOrEmpty()) engine.find(find)
+        if (find.isNullOrEmpty()) engine.clearMatches() else engine.find(find)
     }
 
-    open fun findNext(forward: Boolean) {}
+    open fun findNext(forward: Boolean) = engine.findNext(forward)
     open fun setInitialScale(scaleInPercent: Int) {}
     open fun zoomIn(): Boolean = false
     open fun zoomOut(): Boolean = false
@@ -339,6 +375,12 @@ open class WebView : AbsoluteLayout {
         if (w == 0 && wMode != MeasureSpec.UNSPECIFIED && wSize > 0) w = wSize
         if (h == 0 && hMode != MeasureSpec.UNSPECIFIED && hSize > 0) h = hSize
         if (w != getMeasuredWidth() || h != getMeasuredHeight()) setMeasuredDimension(w, h)
+    }
+
+    /** As on Android: also the colour of the page where it draws nothing (WebView2's own is white); only opaque colours reach the page */
+    override fun setBackgroundColor(color: Int) {
+        super.setBackgroundColor(color)
+        if (constructed) engine.pageBackground(color)
     }
 
     override fun setVisibility(visibility: Int) {

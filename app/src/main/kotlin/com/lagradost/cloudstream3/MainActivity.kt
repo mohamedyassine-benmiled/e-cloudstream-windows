@@ -298,8 +298,13 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                 fun safeURI(uri: String) = safe { URI(uri) }
 
                 if (str != null && this != null) {
+                    // desktop: unwrap https://recloudstream.github.io/csredirect?redirectto=... so pasted/dropped share links open directly
+                    com.lagradost.desktop.platform.ShareLinks.unwrapRedirect(str)?.takeIf { it != str }?.let { unwrapped ->
+                        return handleAppIntentUrl(activity, unwrapped, isWebview, extraArgs)
+                    }
                     if (str.startsWith("https://cs.repo")) {
-                        val realUrl = "https://" + str.substringAfter("?")
+                        // desktop: "https://cs.repo/?https://..." became "https://https://..." (see RepositoryManager.repoLinkToUrl)
+                        val realUrl = com.lagradost.cloudstream3.plugins.RepositoryManager.repoLinkToUrl(str) ?: ("https://" + str.substringAfter("?"))
                         println("Repository url: $realUrl")
                         loadRepository(realUrl)
                         return true
@@ -364,8 +369,13 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                             R.id.navigation_search
                     } else if (safeURI(str)?.scheme == APP_STRING_PLAYER) {
                         val uri = str.toUri()
+                        // "cloudstreamplayer:x" and "cloudstreamplayer:/x" have no authority, and
+                        // getQueryParameter throws on the first, so check before reading either
+                        val authority = uri.authority ?: return false
                         val name = uri.getQueryParameter("name")
-                        val url = URLDecoder.decode(uri.authority, "UTF-8")
+                        // uri.authority is decoded already, and decoding it again fails on a "%"
+                        // that isn't an escape, like in ".../100%.mp4": then it is used as it is
+                        val url = safe { URLDecoder.decode(authority, "UTF-8") } ?: authority
 
                         navigate(
                             R.id.global_to_navigation_player,
@@ -390,17 +400,13 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                                 START_ACTION_RESUME_LATEST
                             )
                         }
-                    } else if (str.startsWith(APP_STRING_SHARE)) {
-                        try {
-                            val data = str.substringAfter("$APP_STRING_SHARE:")
-                            val parts = data.split("?", limit = 2)
-                            loadResult(
-                                String(base64DecodeArray(parts[1]), Charsets.UTF_8),
-                                String(base64DecodeArray(parts[0]), Charsets.UTF_8),
-                                ""
-                            )
+                    } else if (str.startsWith(APP_STRING_SHARE, ignoreCase = true)) {
+                        // desktop: parse csshare: links with tolerance for browser/Windows encoding quirks
+                        val target = com.lagradost.desktop.platform.ShareLinks.parse(str)
+                        if (target != null) {
+                            loadResult(target.url, target.apiName, "")
                             return true
-                        } catch (e: Exception) {
+                        } else {
                             showToast("Invalid Uri", Toast.LENGTH_SHORT)
                             return false
                         }
@@ -1386,7 +1392,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                     }
 
                     //Automatically download not existing plugins, using mode specified.
-                    val autoDownloadPlugin = AutoDownloadMode.getEnum(
+                    /*val autoDownloadPlugin = AutoDownloadMode.getEnum(
                         settingsManager.getInt(
                             getString(R.string.auto_download_plugins_key),
                             0
@@ -1397,7 +1403,7 @@ class MainActivity : AppCompatActivity(), ColorPickerDialogListener, BiometricCa
                             this@MainActivity,
                             autoDownloadPlugin
                         )
-                    }
+                    }*/
                 }
 
                 ioSafe {

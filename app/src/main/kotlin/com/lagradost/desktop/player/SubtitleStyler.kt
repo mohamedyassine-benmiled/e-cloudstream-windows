@@ -44,32 +44,80 @@ object SubtitleStyler {
             .mapNotNull { m -> listOf("ttf", "otf").firstOrNull { loader.getResource("android-res/font/${m.first}.$it") != null }?.let { "${m.first}.$it" } }
     }
 
+    private val prepareLock = java.util.concurrent.locks.ReentrantLock()
+    @Volatile private var fontsPrepared = false
+    private val bgPreparing = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** Writes the packaged fonts to [fontsDir]; their family names are what mpv's `sub-font` asks for */
     fun prepareFonts() {
-        for (font in SubtitleFont.entries) {
-            if (font.resource == 0 || families.containsKey(font)) continue
-            runCatching {
-                val entry = AndroidRuntime.context.resources.getResourceEntryName(font.resource)
-                val loader = SubtitleStyler::class.java.classLoader
-                val files = resourceFonts(entry).map { name ->
-                    File(fontsDir, name).also { file ->
-                        if (!file.isFile || file.length() == 0L) loader.getResourceAsStream("android-res/font/$name")?.use { input -> file.outputStream().use { input.copyTo(it) } }
+        if (fontsPrepared) return
+        if (java.awt.EventQueue.isDispatchThread()) {
+            if (bgPreparing.compareAndSet(false, true)) {
+                Thread({
+                    try {
+                        prepareFontsNow()
+                    } finally {
+                        bgPreparing.set(false)
                     }
+                }, "subtitle-fonts-prepare").apply { isDaemon = true; start() }
+            }
+            return
+        }
+        prepareFontsNow()
+    }
+
+    private fun prepareFontsNow() {
+        if (fontsPrepared) return
+        prepareLock.lock()
+        try {
+            if (fontsPrepared) return
+            var allReady = true
+            for (font in SubtitleFont.entries) {
+                if (font.resource == 0 || families.containsKey(font)) continue
+                runCatching {
+                    val entry = AndroidRuntime.context.resources.getResourceEntryName(font.resource)
+                    val loader = SubtitleStyler::class.java.classLoader
+                    val files = resourceFonts(entry).map { name ->
+                        File(fontsDir, name).also { file ->
+                            if (!file.isFile || file.length() == 0L) {
+                                loader.getResourceAsStream("android-res/font/$name")?.use { input ->
+                                    val tmp = File(fontsDir, "$name.${System.nanoTime()}.tmp")
+                                    try {
+                                        tmp.outputStream().use { input.copyTo(it) }
+                                        if (!tmp.renameTo(file)) {
+                                            if (!file.isFile || file.length() == 0L) tmp.copyTo(file, overwrite = true)
+                                            tmp.delete()
+                                        }
+                                    } catch (t: Throwable) {
+                                        tmp.delete()
+                                        throw t
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    val main = files.firstOrNull() ?: return@runCatching
+                    bundledFiles[font] = main
+                    families[font] = familyOf(main) ?: return@runCatching
+                }.onFailure {
+                    allReady = false
+                    Log.w(TAG, "font ${font.label}: ${it.message}")
                 }
-                val main = files.firstOrNull() ?: return@runCatching
-                bundledFiles[font] = main
-                families[font] = familyOf(main) ?: return@runCatching
-            }.onFailure { Log.w(TAG, "font ${font.label}: ${it.message}") }
+            }
+            if (allReady) fontsPrepared = true
+        } finally {
+            prepareLock.unlock()
         }
     }
 
     /** The font file the style draws with (for previews): a packaged font, a Windows font or the user's own file */
-    fun fontFileOf(style: SaveCaptionStyle): File? {
-        prepareFonts()
-        return when {
-            style.font == SubtitleFont.Custom -> style.typefaceFilePath?.let(::File)?.takeIf { it.isFile }
-            style.font != null -> bundledFiles[style.font]
-            else -> null
+    fun fontFileOf(style: SaveCaptionStyle): File? = when {
+        style.font == null -> null
+        style.font == SubtitleFont.Custom -> style.typefaceFilePath?.let(::File)?.takeIf { it.isFile }
+        else -> bundledFiles[style.font] ?: run {
+            // extract only when this packaged font is not ready yet; null and Custom styles need none of them
+            prepareFonts()
+            bundledFiles[style.font]
         }
     }
 
@@ -135,11 +183,32 @@ object SubtitleStyler {
      * Returns the copy and whether it is new to the player.
      */
     private fun customCopy(file: File): Pair<File, Boolean>? = runCatching {
-        val bytes = file.readBytes()
-        val hash = java.security.MessageDigest.getInstance("SHA-1").digest(bytes).joinToString("") { "%02x".format(it) }.take(12)
+        // stream the digest and copy in chunks so multi-MB font collections are not buffered whole in memory
+        val digest = java.security.MessageDigest.getInstance("SHA-1")
+        val buf = ByteArray(8192)
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n > 0) digest.update(buf, 0, n)
+            }
+        }
+        val hash = digest.digest().joinToString("") { "%02x".format(it) }.take(12)
         val copy = File(fontsDir, "custom-$hash.${file.extension.ifBlank { "ttf" }.lowercase()}")
         val created = !copy.isFile
-        if (created) copy.writeBytes(bytes)
+        if (created) {
+            val tmp = File(fontsDir, "${copy.name}.${System.nanoTime()}.tmp")
+            try {
+                file.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                if (!tmp.renameTo(copy)) {
+                    if (!copy.isFile) tmp.copyTo(copy, overwrite = false)
+                    tmp.delete()
+                }
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
+            }
+        }
         fontsDir.listFiles()?.filter { it.name.startsWith("custom") && it != copy }?.forEach { it.delete() }
         copy to created
     }.onFailure { Log.w(TAG, "custom font ${file.name}: ${it.message}") }.getOrNull()
@@ -207,6 +276,14 @@ object SubtitleStyler {
     }
 
     fun apply(player: MpvPlayer, style: SaveCaptionStyle) {
+        if (java.awt.EventQueue.isDispatchThread()) {
+            player.runOffUi { applyNow(player, style) }
+            return
+        }
+        applyNow(player, style)
+    }
+
+    private fun applyNow(player: MpvPlayer, style: SaveCaptionStyle) {
         prepareFonts()
         for ((name, value) in properties(style)) player.setMpvProperty(name, value)
         // a font file the subtitle renderer has not read yet: the track starts again, which makes libass read the fonts folder

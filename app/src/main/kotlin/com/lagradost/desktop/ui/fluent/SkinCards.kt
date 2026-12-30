@@ -23,12 +23,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -40,9 +44,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ui.WatchType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** The green of "98% Match" */
 val MatchGreen = Color(0xFF46D369)
+
+private val SkinCardScrim = Brush.verticalGradient(0.2f to Color.Transparent, 0.62f to Color(0xB3000000), 1f to Color(0xF2000000))
+private val SkinQualityShape = RoundedCornerShape(3.dp)
 
 /** A score out of ten as Netflix shows a taste: "71% Match" (the extension's or TMDB's score times ten) */
 fun matchText(score: com.lagradost.cloudstream3.Score?): String? {
@@ -68,40 +77,71 @@ fun SkinPosterCard(
     menu: (() -> List<MenuEntry>)? = null,
 ) {
     val c = Fluent.colors
-    val source = rememberInteraction()
-    val hovered by source.collectIsHoveredAsState()
-    val pressed by source.collectIsPressedAsState()
-    val shape = RoundedCornerShape(FluentShapes.card)
-    val lift by animateFloatAsState(if (pressed) 0.98f else if (hovered && Appearance.hoverZoom) 1.1f else 1f, FluentMotion.springSoft(), label = "skinLift")
-    val info by animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(200), label = "skinInfo")
+    val source = remember { PosterInteractions() }
+    val hovered = source.hovered
+    val flat = Appearance.motion == Motion.Off
+    val motion = rememberPosterMotion(hovered, !flat && source.pressed, skin = true)
+    val shape = FluentShapes.cardShape
+    val showInfo = motion?.showing ?: (flat && hovered)
+    val fadeTitle = if (motion != null) Modifier.graphicsLayer { alpha = 1f - motion.info.value }
+        else if (showInfo) Modifier.graphicsLayer { alpha = 0f } else Modifier
     val owned = item.apiName.isNotBlank() && item.url.isNotBlank() && item !is com.lagradost.desktop.tmdb.TmdbCard
-    val status = remember(item.url, hovered) { if (hovered && owned) runCatching { CardLibrary.status(item) }.getOrDefault(WatchType.NONE) else WatchType.NONE }
-    val saved = status != WatchType.NONE
+    var status by remember(item.url) { mutableStateOf(WatchType.NONE) }
+    if (hovered && owned) {
+        LaunchedEffect(item.url) {
+            status = withContext(Dispatchers.IO) {
+                runCatching { CardLibrary.status(item) }.getOrDefault(WatchType.NONE)
+            }
+        }
+    }
+    var flipped by remember(item.url, hovered) { mutableStateOf<Boolean?>(null) }
+    val saved = flipped ?: (status != WatchType.NONE)
     val body = @Composable {
         Column(
             modifier
                 .let { if (width != null) it.width(width) else it.fillMaxWidth() }
                 // the one under the pointer is drawn above its neighbours: it grows over them
-                .zIndex(if (hovered) 2f else 0f)
+                .let { if (hovered) it.zIndex(2f) else it }
                 .fluentClickable(source, true, shape, Role.Button, onClick),
         ) {
+            val shadowsAllowed = fluentShadowsAllowed()
             Box(
                 Modifier
                     .fillMaxWidth()
                     .aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
-                    .graphicsLayer { scaleX = lift; scaleY = lift }
-                    .let { if (info > 0.05f) it.shadow((14 * info).dp, shape, clip = false, ambientColor = Color.Black, spotColor = Color.Black) else it }
+                    .then(if (motion == null) Modifier else Modifier.graphicsLayer {
+                        val s = motion.lift.value
+                        scaleX = s
+                        scaleY = s
+                        val i = motion.info.value
+                        if (shadowsAllowed && i > 0.05f) {
+                            shadowElevation = (14f * i).dp.toPx()
+                            this.shape = shape
+                            clip = false
+                            ambientShadowColor = Color.Black
+                            spotShadowColor = Color.Black
+                        } else {
+                            shadowElevation = 0f
+                        }
+                    })
                     .clip(shape),
             ) {
                 PosterImage(item, Modifier.fillMaxSize())
-                if (info > 0.01f) {
-                    Box(Modifier.fillMaxSize().graphicsLayer { alpha = info }) {
-                        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.2f to Color.Transparent, 0.62f to Color(0xB3000000), 1f to Color(0xF2000000))))
-                        InfoPanel(item, width, owned, saved, onPlay ?: onClick, onClick)
+                if (showInfo) {
+                    Box(Modifier.fillMaxSize().then(if (motion == null) Modifier else Modifier.graphicsLayer { alpha = motion.info.value })) {
+                        Box(Modifier.fillMaxSize().background(SkinCardScrim))
+                        InfoPanel(item, width, owned, saved, onPlay ?: onClick, onClick) {
+                            val target = !saved
+                            flipped = target
+                            toggleList(item, saved) { changed ->
+                                if (changed) status = if (target) WatchType.PLANTOWATCH else WatchType.NONE
+                                if (flipped == target) flipped = null
+                            }
+                        }
                     }
                 }
                 qualityLabel(item.quality)?.let { q ->
-                    Box(Modifier.align(Alignment.TopStart).padding(6.dp).graphicsLayer { alpha = 1f - info }.background(Color(0xB3000000), RoundedCornerShape(3.dp)).padding(horizontal = 5.dp, vertical = 1.dp)) {
+                    Box(Modifier.align(Alignment.TopStart).padding(6.dp).then(fadeTitle).background(Color(0xB3000000), SkinQualityShape).padding(horizontal = 5.dp, vertical = 1.dp)) {
                         FText(q, style = Fluent.type.caption.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = Color.White, maxLines = 1, softWrap = false)
                     }
                 }
@@ -109,7 +149,20 @@ fun SkinPosterCard(
             }
             Box(Modifier.height(8.dp))
             // under the pointer the title is on the card itself (which has grown over this line)
-            if (item.name.isNotBlank()) FText(item.name, style = Fluent.type.caption.copy(fontSize = 12.5.sp), color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 1.dp).graphicsLayer { alpha = 1f - info })
+            val rawTitles = Appearance.showRawTitles
+            if (item.name.isNotBlank()) {
+                val titleLabel = @Composable {
+                    FText(
+                        item.name,
+                        style = Fluent.type.caption.copy(fontSize = 12.5.sp),
+                        color = c.textSecondary,
+                        maxLines = if (rawTitles) 2 else 1,
+                        modifier = Modifier.padding(horizontal = 1.dp).then(fadeTitle),
+                        translate = false,
+                    )
+                }
+                if (rawTitles) Tooltip(item.name, translate = false) { titleLabel() } else titleLabel()
+            }
             val sub = subtitle ?: if (showType) typeLabel(item.type) else null
             if (sub != null) FText(sub, style = Fluent.type.caption, color = c.textTertiary, maxLines = 1, modifier = Modifier.padding(horizontal = 1.dp))
         }
@@ -121,17 +174,17 @@ fun SkinPosterCard(
 
 /** What comes up on a card: the round buttons, the title and the facts */
 @Composable
-private fun InfoPanel(item: SearchResponse, width: Dp?, owned: Boolean, saved: Boolean, onPlay: () -> Unit, onOpen: () -> Unit) {
+private fun InfoPanel(item: SearchResponse, width: Dp?, owned: Boolean, saved: Boolean, onPlay: () -> Unit, onOpen: () -> Unit, onToggle: () -> Unit) {
     val narrow = width != null && width < 150.dp
     Box(Modifier.fillMaxSize()) {
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (!narrow) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 SkinCircleButton(Icons.Play, "Play", onPlay, size = 30.dp, filled = true)
-                if (owned) SkinCircleButton(if (saved) Icons.Check else Icons.Add, if (saved) "Remove from My List" else "Add to My List", { toggleList(item, saved) }, size = 30.dp)
+                if (owned) SkinCircleButton(if (saved) Icons.Check else Icons.Add, if (saved) "Remove from My List" else "Add to My List", onToggle, size = 30.dp)
                 Box(Modifier.weight(1f))
                 SkinCircleButton(Icons.ChevronDown, "More Info", onOpen, size = 30.dp)
             }
-            FText(item.name, style = Fluent.type.bodyStrong.copy(fontSize = 13.sp, lineHeight = 17.sp), color = Color.White, maxLines = 2)
+            FText(item.name, style = Fluent.type.bodyStrong.copy(fontSize = 13.sp, lineHeight = 17.sp), color = Color.White, maxLines = if (Appearance.showRawTitles) 3 else 2, translate = false)
             Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
                 matchText(item.score)?.let { FText(it, style = Fluent.type.caption.copy(fontWeight = FontWeight.Bold, fontSize = 11.sp), color = MatchGreen, maxLines = 1, softWrap = false) }
                 val facts = listOfNotNull(CardLibrary.yearOf(item)?.toString(), typeLabel(item.type)).joinToString("  ·  ")
@@ -141,8 +194,8 @@ private fun InfoPanel(item: SearchResponse, width: Dp?, owned: Boolean, saved: B
     }
 }
 
-private fun toggleList(item: SearchResponse, saved: Boolean) {
-    runCatching { CardLibrary.setStatus(item, if (saved) WatchType.NONE else WatchType.PLANTOWATCH) }
+private fun toggleList(item: SearchResponse, saved: Boolean, onResult: ((Boolean) -> Unit)? = null) {
+    CardLibrary.setStatus(item, if (saved) WatchType.NONE else WatchType.PLANTOWATCH, onResult)
 }
 
 /** A round button on a card or on the artwork: outlined and dark, or filled white */
@@ -150,7 +203,7 @@ private fun toggleList(item: SearchResponse, saved: Boolean) {
 fun SkinCircleButton(glyph: String, tooltip: String, onClick: () -> Unit, modifier: Modifier = Modifier, size: Dp = 40.dp, filled: Boolean = false) {
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val fill by animateColorAsState(
+    val fillState = animateColorAsState(
         when {
             filled -> if (hovered) Color.White.copy(alpha = 0.85f) else Color.White
             hovered -> Color(0x99000000)
@@ -160,7 +213,7 @@ fun SkinCircleButton(glyph: String, tooltip: String, onClick: () -> Unit, modifi
     )
     Tooltip(tooltip) {
         Box(
-            modifier.size(size).background(fill, CircleShape)
+            modifier.size(size).clip(CircleShape).drawBehind { drawCircle(fillState.value) }
                 .let { if (filled) it else it.border(1.5.dp, if (hovered) Color.White else Color(0x99FFFFFF), CircleShape) }
                 .fluentClickable(source, true, CircleShape, Role.Button, onClick),
             contentAlignment = Alignment.Center,
@@ -174,13 +227,13 @@ fun SkinRowHeader(spec: SkinSpec, title: String, modifier: Modifier = Modifier, 
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val slide by animateDpAsState(if (hovered) 0.dp else (-8).dp, FluentMotion.tweenIn(220), label = "skinSeeAll")
-    val reveal by animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(220), label = "skinSeeAllA")
+    val slideState = animateDpAsState(if (hovered) 0.dp else (-8).dp, FluentMotion.tweenIn(220), label = "skinSeeAll")
+    val revealState = animateFloatAsState(if (hovered) 1f else 0f, FluentMotion.tweenIn(220), label = "skinSeeAllA")
     Row(modifier.fillMaxWidth().hoverable(source), verticalAlignment = Alignment.CenterVertically) {
         FText(title, style = Fluent.type.subtitle.copy(fontSize = spec.rowTitleSp.sp, lineHeight = (spec.rowTitleSp + 8).sp, fontWeight = FontWeight.Bold), color = c.text, maxLines = 1)
         if (onSeeAll != null) {
             Row(
-                Modifier.padding(start = 12.dp).graphicsLayer { alpha = reveal; translationX = slide.toPx() }.fluentClickable(rememberInteraction(), true, RoundedCornerShape(4.dp), Role.Button, onSeeAll),
+                Modifier.padding(start = 12.dp).graphicsLayer { alpha = revealState.value; translationX = slideState.value.toPx() }.fluentClickable(rememberInteraction(), true, RoundedCornerShape(4.dp), Role.Button, onSeeAll),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 FText(spec.seeAll, style = Fluent.type.caption.copy(fontWeight = FontWeight.SemiBold, fontSize = 13.sp), color = c.accentText, maxLines = 1, softWrap = false)
@@ -204,11 +257,11 @@ fun SkinButton(label: String, glyph: String?, kind: SkinButtonKind, onClick: () 
     val pressed by source.collectIsPressedAsState()
     val shape = FluentShapes.pill
     val primary = kind == SkinButtonKind.Primary
-    val scale by animateFloatAsState(if (pressed) 0.97f else 1f, FluentMotion.tweenIn(120), label = "skinBtn")
+    val scaleState = animateFloatAsState(if (pressed) 0.97f else 1f, FluentMotion.tweenIn(120), label = "skinBtn")
     val fill = if (primary) (if (hovered) Color(0xBFFFFFFF) else Color.White) else (if (hovered) Color(0x996D6D6E) else Color(0xB36D6D6E))
     val fg = if (primary) Color(0xFF111111) else Color.White
     Row(
-        modifier.height(height).graphicsLayer { scaleX = scale; scaleY = scale }
+        modifier.height(height).graphicsLayer { val s = scaleState.value; scaleX = s; scaleY = s }
             .clip(shape).background(fill, shape)
             .fluentClickable(source, true, shape, Role.Button, onClick)
             .padding(horizontal = if (label.isEmpty()) 0.dp else 24.dp)
@@ -231,10 +284,15 @@ fun SkinShelfArrow(glyph: String, modifier: Modifier = Modifier, onClick: () -> 
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
     val start = glyph == Icons.ChevronLeft
-    val strip by animateFloatAsState(if (hovered) 0.85f else 0.55f, FluentMotion.tweenIn(160), label = "shelfArrow")
+    val stripState = animateFloatAsState(if (hovered) 0.85f else 0.55f, FluentMotion.tweenIn(160), label = "shelfArrow")
     Box(
         modifier.fillMaxHeight().width(46.dp)
-            .background(Brush.horizontalGradient(if (start) listOf(c.bg.copy(alpha = strip), Color.Transparent) else listOf(Color.Transparent, c.bg.copy(alpha = strip))))
+            .drawWithCache {
+                val brush = Brush.horizontalGradient(if (start) listOf(c.bg, Color.Transparent) else listOf(Color.Transparent, c.bg))
+                onDrawBehind {
+                    drawRect(brush, alpha = stripState.value)
+                }
+            }
             .fluentClickable(source, true, RoundedCornerShape(0.dp), Role.Button, onClick),
         contentAlignment = if (start) Alignment.CenterStart else Alignment.CenterEnd,
     ) { Icon(glyph, size = if (hovered) 24.dp else 20.dp, tint = Color.White, modifier = Modifier.padding(horizontal = 10.dp)) }

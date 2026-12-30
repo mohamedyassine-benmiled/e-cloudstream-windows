@@ -1,11 +1,14 @@
 package com.lagradost.desktop.stats
 
+import com.lagradost.desktop.core.writeTextAtomic
+import com.lagradost.desktop.core.keepUnreadable
 import android.util.Log
 import com.lagradost.desktop.runtime.AndroidRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -53,6 +56,16 @@ object WatchLog {
 
     private val lock = Any()
     private val titles = LinkedHashMap<String, Title>()
+    private var completionWeek = ""
+    private var completedEpisodes = 0
+
+    private fun weekStart(): String = LocalDate.now().with(java.time.DayOfWeek.MONDAY).toString()
+
+    fun episodesThisWeek(): Int = synchronized(lock) {
+        ensureLoaded()
+        if (completionWeek == weekStart()) completedEpisodes else 0
+    }
+
     private val days = LinkedHashMap<String, MutableMap<String, Long>>()
     private var loaded = false
     private var dirty = false
@@ -60,7 +73,22 @@ object WatchLog {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val file: File get() = File(AndroidRuntime.dataDir, "watchlog.json")
 
-    private fun today(): String = LocalDate.now(ZoneId.systemDefault()).toString()
+    init {
+        // the minutes of the last few seconds are only in memory: closing the app (window, tray Exit) writes them
+        Runtime.getRuntime().addShutdownHook(Thread({ runCatching { flush() } }, "watchlog-flush"))
+    }
+
+    @Volatile private var cachedDayMinute = -1L
+    @Volatile private var cachedDayStr = ""
+
+    private fun today(): String {
+        val minute = System.currentTimeMillis() / 60_000L
+        if (minute == cachedDayMinute && cachedDayStr.isNotEmpty()) return cachedDayStr
+        return LocalDate.now(ZoneId.systemDefault()).toString().also {
+            cachedDayStr = it
+            cachedDayMinute = minute
+        }
+    }
 
     private fun ensureLoaded() {
         if (loaded) return
@@ -68,6 +96,8 @@ object WatchLog {
         runCatching {
             if (!file.isFile) return
             val root = JSONObject(file.readText())
+            completionWeek = root.optString("completionWeek")
+            completedEpisodes = root.optInt("completedEpisodes")
             root.optJSONObject("titles")?.let { t ->
                 for (k in t.keys()) {
                     val o = t.optJSONObject(k) ?: continue
@@ -86,7 +116,11 @@ object WatchLog {
                     days[day] = o.keys().asSequence().associateWith { k -> o.optLong(k) }.toMutableMap()
                 }
             }
-        }.onFailure { Log.w(TAG, "load: $it") }
+        }.onFailure {
+            Log.w(TAG, "load: $it")
+            // an unreadable file would be written over by the next save: keep a copy
+            file.keepUnreadable()
+        }
     }
 
     /** [ms] more of the title were played now */
@@ -130,7 +164,17 @@ object WatchLog {
             val t = titles[key] ?: return rewatchNoted
             var noted = rewatchNoted
             if (fraction >= 0.9f) {
-                if (t.finished.add(episodeId)) dirty = true
+                if (t.finished.add(episodeId)) {
+                    dirty = true
+                    if (t.type in setOf("TvSeries", "Anime", "Cartoon", "AsianDrama", "OVA")) {
+                        val week = weekStart()
+                        if (completionWeek != week) {
+                            completionWeek = week
+                            completedEpisodes = 0
+                        }
+                        completedEpisodes++
+                    }
+                }
             } else if (fraction in 0.1f..0.5f && !noted && episodeId in t.finished) {
                 t.rewatches++
                 noted = true
@@ -161,8 +205,17 @@ object WatchLog {
         scope.launch { flush() }
     }
 
+    /**
+     * Snapshot and write go together, one save at a time: the snapshot was taken under [lock] and written after it, so a save started earlier
+     * (every 30 s) could land after a newer one (end of playback, exit) and put older numbers back; and a write in flight brought back the file
+     * that [reset] had just deleted. Always [writeLock] before [lock].
+     */
+    private val writeLock = Any()
+
     /** Writes what is not written yet (at the end of playback) */
-    fun flush() {
+    fun flush() = synchronized(writeLock) { flushLocked() }
+
+    private fun flushLocked() {
         val text = synchronized(lock) {
             if (!dirty) return
             dirty = false
@@ -174,6 +227,8 @@ object WatchLog {
                 put("first", v.firstDay); put("finished", JSONArray(v.finished.toList()))
             })
             root.put("titles", t)
+            root.put("completionWeek", completionWeek)
+            root.put("completedEpisodes", completedEpisodes)
             val d = JSONObject()
             // a year of days is plenty for the heat map
             val keep = LocalDate.now(ZoneId.systemDefault()).minusDays(400).toString()
@@ -181,16 +236,20 @@ object WatchLog {
             root.put("days", d)
             root.toString()
         }
-        runCatching { file.writeText(text) }.onFailure { Log.w(TAG, "save: $it") }
+        runCatching { file.writeTextAtomic(text) }.onFailure { Log.w(TAG, "save: $it") }
         lastSave = System.currentTimeMillis()
     }
 
-    fun reset() {
+    fun reset() = synchronized(writeLock) {
         synchronized(lock) {
+            completionWeek = ""
+            completedEpisodes = 0
             titles.clear(); days.clear(); dirty = false; loaded = true
         }
         runCatching { file.delete() }
     }
+
+    suspend fun resetAsync() = withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { reset() }
 
     // ------------------------------------------------------------------ reading
 

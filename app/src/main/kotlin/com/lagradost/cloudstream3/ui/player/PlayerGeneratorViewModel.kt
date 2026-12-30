@@ -106,22 +106,41 @@ data class VideoState(
         val hideErrorSources =
             QualityDataHelper.getProfileSetting(qualityProfile, ProfileSettings.HideErrorSources)
 
+        // desktop: every link's place is worked out once, before the sort. Read during it, values that change meanwhile (a torrent marked failed or
+        // played on another thread, a failure that is 30 min old in the middle of the sort, the "Prefer smooth sources" switch) gave one link two
+        // different places, and a long list (Torrentio: 50+ releases) failed with "Comparison method violates its general contract"
+        // desktop: preferred server, language and quality labels outrank old selections.
+        val words = com.lagradost.desktop.net.LastSource.preferredWords.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val smooth = com.lagradost.desktop.ui.fluent.Appearance.smoothSources
+        val torrentSnap = com.lagradost.desktop.torrent.TorrentEngine.sortSnapshot()
         return links.map { link ->
             // negative because we want to sort highest quality first
             link.toDisplayLink(qualityProfile, hideNegativeSources, hideErrorSources)
-        }.sortedWith(
+        }.map { d ->
+            val l = d.link.first
+            val tm = com.lagradost.desktop.torrent.TorrentEngine.parseSortMeta(l, torrentSnap, checkHeavy = smooth)
             // direct sources before torrents (they start in seconds and need nothing turned on); then the highest quality first; among equal quality the kinds of source that failed lately go last
             // (desktop: HostHealth; a link that failed itself keeps its place, the order of what was tried must not change)
-            // (torrents: the ones with hardly any seeders go last, they would not buffer; then by quality, then the most seeders)
+            // (torrents: by how many share them first, in steps (TorrentEngine.seedTier: under 3, 3-9, 10-29, 30-99, 100+), then by quality, then the most
+            // seeders; a 4K release with 5 seeders was tried before a 1080p one with 500, and a thin swarm never buffers)
             // (desktop: the source that played the last episode of this title comes first, setting "Last used source" in the sources list)
-            compareBy<DisplayLink> { if (com.lagradost.desktop.net.LastSource.isPreferred(it.link.first)) 0 else 1 }
-                .thenBy { if (com.lagradost.desktop.torrent.TorrentEngine.isTorrent(it.link.first)) 1 else 0 }
-                .thenBy { d -> com.lagradost.desktop.torrent.TorrentEngine.seeders(d.link.first)?.let { if (it < 3) 1 else 0 } ?: 0 }
+            d to longArrayOf(
+                -com.lagradost.desktop.net.LastSource.keywordScore(l, words),
+                if (com.lagradost.desktop.net.LastSource.isPreferred(l)) 0 else 1,
+                if (tm.isTorrent) 1 else 0,
+                // (torrents: the one that played the episode before first, the ones that failed lately last, see TorrentEngine.history)
+                tm.history.toLong(),
+                if (tm.tooHeavy) 1 else 0,
+                -tm.seedTier.toLong(),
                 // 4K, REMUX and huge files after the lighter ones (setting "Prefer smooth sources"); they stay in the list
-                .thenBy { d -> if (com.lagradost.desktop.ui.fluent.Appearance.smoothSources && com.lagradost.desktop.net.SourceWeight.heavy(d.link.first)) 1 else 0 }
-                .thenBy { -it.priority }
-                .thenBy { d -> -(com.lagradost.desktop.torrent.TorrentEngine.seeders(d.link.first) ?: 0) }.thenBy { if (hasLinkErrored(it.link)) 0 else com.lagradost.desktop.net.HostHealth.penalty(it.link.first) },
-        ).also { value -> sortedLinks[qualityProfile] = value }
+                if (smooth && com.lagradost.desktop.net.SourceWeight.heavy(l)) 1 else 0,
+                -d.priority.toLong(),
+                -tm.seeders.toLong(),
+                if (hasLinkErrored(d.link)) 0 else com.lagradost.desktop.net.HostHealth.penalty(l).toLong(),
+            )
+        }.sortedWith(Comparator { a, b -> java.util.Arrays.compare(a.second, b.second) })
+            .map { it.first }
+            .also { value -> sortedLinks[qualityProfile] = value }
     }
 
     @Contract(pure = true)
@@ -256,10 +275,9 @@ class PlayerGeneratorViewModel : ViewModel() {
     private val _currentSubtitleYear = MutableLiveData<Int?>(null)
     val currentSubtitleYear: LiveData<Int?> = _currentSubtitleYear
 
-    /**
-     * Save the Episode ID to prevent starting multiple link loading Jobs when preloading links.
-     */
-    private var currentLoadingEpisodeId: Int? = null
+    /** The episode whose next episode's links were preloaded (or are being preloaded), so the preload runs once per episode */
+    private var preloadedForEpisodeId: Int? = null
+    private var preloadJob: Job? = null
 
     var forceClearCache = false
 
@@ -292,15 +310,19 @@ class PlayerGeneratorViewModel : ViewModel() {
     }
 
     fun preLoadNextLinks() {
-        val id = generator?.getId(episodeIndex)
-        // Do not preload if already loading
-        if (id == currentLoadingEpisodeId) return
+        val id = generator?.getId(episodeIndex) ?: return
+        // desktop: once per episode. The guard was cleared when the preload ended, so it ran again on the next position tick, about every 0.75 s
+        // after 80 % (issue #4)
+        if (id == preloadedForEpisodeId) return
+        // desktop: this episode's sources are still coming in; cancelling them for the next episode lost sources, a later tick tries again
+        if (currentJob?.isActive == true) return
 
         Log.i(TAG, "preLoadNextLinks")
-        currentJob?.cancel()
-        currentLoadingEpisodeId = id
+        preloadedForEpisodeId = id
+        preloadJob?.cancel()
 
-        currentJob = viewModelScope.launch {
+        // desktop: its own job, so that isLoadingLinks (this episode's sources) stays false: the preload showed "Looking for subtitles…" (issue #4)
+        preloadJob = viewModelScope.launch {
             try {
                 if (generator?.hasCache == true && generator?.hasNext(episodeIndex) == true) {
                     safeApiCall {
@@ -316,10 +338,6 @@ class PlayerGeneratorViewModel : ViewModel() {
                 }
             } catch (t: Throwable) {
                 logError(t)
-            } finally {
-                if (currentLoadingEpisodeId == id) {
-                    currentLoadingEpisodeId = null
-                }
             }
         }
     }
@@ -397,9 +415,20 @@ class PlayerGeneratorViewModel : ViewModel() {
         }
     }
 
+    /** desktop: when the links of this episode were asked for (they can be up to 20 min older: the generator keeps them that long), see PlayerSession.reloadIfStale */
+    @Volatile
+    var linksRequestedAt = 0L
+        private set
+
     fun loadLinks(sourceTypes: Set<ExtractorLinkType> = LOADTYPE_INAPP) {
         Log.i(TAG, "loadLinks with generator=$generator and index=$episodeIndex")
+        linksRequestedAt = System.currentTimeMillis()
         currentJob?.cancel()
+        // desktop: a forced refresh belongs to this request only.
+        val refresh = forceClearCache
+        forceClearCache = false
+        preloadJob?.cancel()
+        preloadedForEpisodeId = null
         val index = episodeIndex
 
         // Clear old data and reset the state
@@ -425,7 +454,7 @@ class PlayerGeneratorViewModel : ViewModel() {
             val loadingState = safeApiCall {
                 generator?.generateLinks(
                     sourceTypes = sourceTypes,
-                    clearCache = forceClearCache,
+                    clearCache = refresh,
                     callback = { link ->
                         if (isActive)
                             modifyState {

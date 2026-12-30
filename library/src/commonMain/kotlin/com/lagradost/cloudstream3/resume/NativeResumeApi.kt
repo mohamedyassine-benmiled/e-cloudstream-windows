@@ -143,12 +143,21 @@ object NativeResumeBridge {
     private val enabled = MutableStateFlow(emptySet<ResumeCapability>())
     private val revision = MutableStateFlow(0L)
     val changes = revision.asStateFlow()
+    private val accounts = MutableStateFlow(0L)
+    /** Only logins, logouts and account settings reported by extensions, not registrations. */
+    val accountChanges = accounts.asStateFlow()
     private val registry = ResumeProviderRegistry(ResumeHostCapabilities(NATIVE_RESUME_API_VERSION,
-        setOf(ResumeCapability.READ_LIST, ResumeCapability.RESOLVE_RESUME, ResumeCapability.TITLE_PROGRESS, ResumeCapability.NEW_EPISODES)))
+        setOf(ResumeCapability.READ_LIST, ResumeCapability.RESOLVE_RESUME, ResumeCapability.TITLE_PROGRESS, ResumeCapability.NEW_EPISODES,
+            ResumeCapability.REPORT_PROGRESS)))
 
-    /** Host startup only. Call only where native cards and typed resume navigation are installed. */
-    fun installHostUi() {
-        enabled.value = setOf(ResumeCapability.READ_LIST, ResumeCapability.RESOLVE_RESUME, ResumeCapability.TITLE_PROGRESS, ResumeCapability.NEW_EPISODES)
+    /**
+     * Host startup only. Call only where native cards and typed resume navigation are installed.
+     * [reportsProgress]: the host's player also reports positions; [ResumePlaybackEvent.episode] then carries the extension's own
+     * episode data as its episodeId, and the title's URL as itemId and seriesId.
+     */
+    fun installHostUi(reportsProgress: Boolean = false) {
+        enabled.value = setOf(ResumeCapability.READ_LIST, ResumeCapability.RESOLVE_RESUME, ResumeCapability.TITLE_PROGRESS, ResumeCapability.NEW_EPISODES) +
+            (if (reportsProgress) setOf(ResumeCapability.REPORT_PROGRESS) else emptySet())
     }
 
     @JvmStatic
@@ -160,11 +169,16 @@ object NativeResumeBridge {
         invalidate()
         return object : ResumeRegistration {
             override fun close() { registration.close(); invalidate() }
-            override fun invalidate() { NativeResumeBridge.invalidate() }
+            override fun invalidate() { NativeResumeBridge.invalidate(); accounts.update { it + 1 } }
         }
     }
 
-    fun unregisterPlugin(pluginId: String) { registry.unregisterPlugin(pluginId); invalidate() }
+    /** Unloading an extension that registered nothing changes nothing. */
+    fun unregisterPlugin(pluginId: String) {
+        if (registeredSources().none { it.pluginId == pluginId }) return
+        registry.unregisterPlugin(pluginId)
+        invalidate()
+    }
     fun invalidate() { revision.update { it + 1 } }
     fun registeredSources(): Set<ResumeSourceKey> = registry.registeredSources()
     fun supports(owner: ResumeSourceKey, capability: ResumeCapability): Boolean =
@@ -174,4 +188,5 @@ object NativeResumeBridge {
     suspend fun resolveResume(owner: ResumeSourceKey, request: ResumeResolveRequest) = registry.resolveResume(owner, request)
     suspend fun getTitleProgress(owner: ResumeSourceKey, context: ResumeContext, detailUrl: String) = registry.getTitleProgress(owner, context, detailUrl)
     suspend fun getNewEpisodes(owner: ResumeSourceKey, request: ResumeListRequest) = registry.getNewEpisodes(owner, request)
+    suspend fun reportProgress(owner: ResumeSourceKey, event: ResumePlaybackEvent) = registry.reportProgress(owner, event)
 }

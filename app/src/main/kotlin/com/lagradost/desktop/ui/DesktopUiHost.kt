@@ -27,6 +27,8 @@ object Toasts {
     private var ids = 0L
 
     fun show(text: String, long: Boolean) {
+        // in the log too: what the app told the user is the first thing to know when something is reported
+        android.util.Log.i("Toast", text.take(300))
         EventQueue.invokeLater {
             // Like Android, a new toast replaces the one showing
             current.clear()
@@ -50,6 +52,20 @@ class DesktopUiHost : UiHost {
 
         /** Android dialogs currently shown, rendered by the compose dialog host */
         val androidDialogs = mutableStateListOf<Dialog>()
+
+        /** Dialogs asked for while a page dialog is open (or the other way round): they come up one after the other */
+        private val waiting = ArrayDeque<Dialog>()
+
+        /** The Reload button of Home: every dialog holding a page (an extension's check) is closed, through its own Cancel when it has one */
+        fun cancelPageDialogs() {
+            EventQueue.invokeLater {
+                val gate = com.lagradost.desktop.runtime.web.CloudflareGate
+                for (d in (androidDialogs.toList() + waiting.toList())) {
+                    val decor = d.getWindow().getDecorView()
+                    if (gate.hasWebView(decor)) gate.cancelBrowserDialog(decor) { runCatching { d.cancel() } }
+                }
+            }
+        }
 
         /** Back / Esc for the topmost Android dialog: it cancels itself when it is cancelable; true when there was one */
         fun closeTopAndroidDialog(): Boolean {
@@ -94,9 +110,31 @@ class DesktopUiHost : UiHost {
         Snackbars.remove(bar)
     }
 
-    override fun openUrl(url: String): Boolean = DesktopPlatform.openExternalBrowser(url)
+    override fun openUrl(url: String): Boolean {
+        // an extension may open a web page or a mail address, not a file or a program (Desktop.browse starts the program a file:// address belongs to)
+        val extension = com.lagradost.desktop.sandbox.PluginSandbox.extensionOnStack()
+        if (extension != null) {
+            val scheme = runCatching { java.net.URI(url.trim()).scheme?.lowercase(java.util.Locale.ROOT) }.getOrNull()
+            if (scheme != "http" && scheme != "https" && scheme != "mailto") com.lagradost.desktop.sandbox.PluginSandbox.refuse(extension, "open the address $url")
+        }
+        return com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
+            val mailtoUri = DesktopPlatform.parseMailtoUri(url)
+            if (mailtoUri != null) {
+                DesktopPlatform.openMailto(mailtoUri)
+            } else {
+                DesktopPlatform.openExternalBrowser(url)
+            }
+        })
+    }
 
     override fun startActivity(intent: Intent): Boolean {
+        // An extension can ask for a page, a file or the clipboard. The app does these for it, and for safe things only: the extension's own rights stop
+        // at the sandbox (see PluginSandbox), so the work is done as the app's own (SandboxGate) after the extension was found out and its request judged below.
+        val extension = com.lagradost.desktop.sandbox.PluginSandbox.extensionOnStack()
+        return com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier { startActivityAsApp(intent, extension) })
+    }
+
+    private fun startActivityAsApp(intent: Intent, extension: String?): Boolean {
         Log.d(TAG, "startActivity $intent")
         val action = intent.action
         val data = intent.dataString
@@ -134,25 +172,28 @@ class DesktopUiHost : UiHost {
                 data.contains("127.0.0.1:${com.lagradost.desktop.net.OAuthCallback.PORT}/") ||
                 data.contains("[::1]:${com.lagradost.desktop.net.OAuthCallback.PORT}/")
             )
-            when {
-                isLoopbackAuth -> {
-                    var handled = false
-                    EventQueue.invokeAndWait {
-                        handled = MainActivity.handleAppIntentUrl(DesktopBootstrap.activity, data, false, intent.extras)
-                    }
-                    if (handled) return true
+            fun handleOnEdt(): Boolean {
+                // invokeAndWait throws Error if startActivity is already called on the AWT dispatch thread
+                if (EventQueue.isDispatchThread()) return MainActivity.handleAppIntentUrl(DesktopBootstrap.activity, data, false, intent.extras)
+                var handled = false
+                EventQueue.invokeAndWait {
+                    handled = MainActivity.handleAppIntentUrl(DesktopBootstrap.activity, data, false, intent.extras)
                 }
+                return handled
+            }
+            when {
+                isLoopbackAuth -> if (handleOnEdt()) return true
                 scheme == "http" || scheme == "https" || scheme == "mailto" -> return openUrl(data)
                 scheme == null -> {}
                 else -> {
                     // cloudstreamapp://, cloudstreamrepo://, csshare: ... deep links into the app
-                    var handled = false
-                    EventQueue.invokeAndWait {
-                        handled = MainActivity.handleAppIntentUrl(DesktopBootstrap.activity, data, false, intent.extras)
-                    }
-                    if (handled) return true
+                    if (handleOnEdt()) return true
                     if (scheme == "file") {
-                        return DesktopPlatform.openFile(File(intent.data!!.path!!))
+                        val path = intent.data?.path ?: return false
+                        val file = File(path)
+                        // a program, a script or a shortcut is run when it is opened: an extension may only ask for passive files (media, subtitles, pictures, documents)
+                        if (extension != null && !com.lagradost.desktop.sandbox.SafeOpen.isPassive(file)) com.lagradost.desktop.sandbox.PluginSandbox.refuse(extension, "open the file ${file.name}")
+                        return DesktopPlatform.openFile(file)
                     }
                 }
             }
@@ -186,17 +227,37 @@ class DesktopUiHost : UiHost {
     }
 
     override fun showDialog(dialog: Dialog) {
+        com.lagradost.desktop.isolate.Isolation.onSettingsDialogShown(dialog)
         EventQueue.invokeLater {
             // desktop: the native UI shows simple Android dialogs (message, buttons, plain lists) as Fluent dialogs
             if (com.lagradost.desktop.core.NativeUi.active && FluentAlerts.show(dialog)) return@invokeLater
-            if (!androidDialogs.contains(dialog)) androidDialogs.add(dialog)
+            if (androidDialogs.contains(dialog) || waiting.contains(dialog)) return@invokeLater
+            if (holdsPage(dialog) && !com.lagradost.desktop.runtime.web.CloudflareGate.windowsAllowed()) {
+                dialog.cancel()
+                return@invokeLater
+            }
+            // a page in a dialog (a Cloudflare check) is a window of its own that is drawn above everything: a dialog that comes while one is up waits for it
+            // (the donation popup of an extension showed through it as a smear), and so does a second page. A page may open above a plain dialog: an
+            // extension's own settings, where its "Bypass Cloudflare" button was clicked, waited under its own window and nothing happened
+            if (androidDialogs.any { holdsPage(it) }) waiting.addLast(dialog) else androidDialogs.add(dialog)
         }
     }
 
+    private fun holdsPage(dialog: Dialog) = com.lagradost.desktop.runtime.web.CloudflareGate.hasWebView(dialog.getWindow().getDecorView())
+
     override fun dismissDialog(dialog: Dialog) {
         EventQueue.invokeLater {
+            waiting.remove(dialog)
             androidDialogs.remove(dialog)
             FluentAlerts.dismiss(dialog)
+            com.lagradost.desktop.isolate.Isolation.onSettingsDialogDismissed(dialog)
+            // the waiting ones come up in order as long as no page is up (a page among them stops the rest again)
+            while (waiting.isNotEmpty() && androidDialogs.none { holdsPage(it) }) waiting.removeFirst().let {
+                if (it.isShowing()) {
+                    if (holdsPage(it) && !com.lagradost.desktop.runtime.web.CloudflareGate.windowsAllowed()) it.cancel()
+                    else androidDialogs.add(it)
+                }
+            }
         }
     }
 

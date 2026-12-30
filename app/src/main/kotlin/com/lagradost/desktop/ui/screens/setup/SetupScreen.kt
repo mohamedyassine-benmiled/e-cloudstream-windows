@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import com.lagradost.desktop.ui.fluent.TouchLazyColumn as LazyColumn
+import com.lagradost.desktop.ui.fluent.scrollIndicator
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -73,6 +74,7 @@ import com.lagradost.desktop.ui.fluent.ProgressBar
 import com.lagradost.desktop.ui.fluent.ProgressRing
 import com.lagradost.desktop.ui.fluent.TextBox
 import com.lagradost.desktop.ui.fluent.fluentClickable
+import com.lagradost.desktop.ui.fluent.fluentShadow
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 
 /** True once the wizard ran (or was skipped) */
@@ -88,7 +90,7 @@ fun SetupScreen() {
     Box(Modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.Center) {
         Column(
             Modifier.widthIn(max = 760.dp).fillMaxWidth().fillMaxHeight(0.92f).padding(24.dp)
-                .shadow(40.dp, RoundedCornerShape(FluentShapes.overlay)).background(c.layer, RoundedCornerShape(FluentShapes.overlay)).hairBorder(c.stroke, RoundedCornerShape(FluentShapes.overlay)),
+                .fluentShadow(40.dp, RoundedCornerShape(FluentShapes.overlay)).background(c.layer, RoundedCornerShape(FluentShapes.overlay)).hairBorder(c.stroke, RoundedCornerShape(FluentShapes.overlay)),
         ) {
             // progress dots
             Row(Modifier.fillMaxWidth().padding(24.dp, 20.dp, 24.dp, 0.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -141,7 +143,7 @@ private fun WelcomeStep() {
         val langs = appLanguages.filter { filter.isBlank() || it.first.contains(filter, true) || it.second.contains(filter, true) }
         val listState = androidx.compose.foundation.lazy.rememberLazyListState()
         LaunchedEffect(Unit) { langs.indexOfFirst { it.second == selected }.takeIf { it > 2 }?.let { listState.scrollToItem(it - 2) } }
-        LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 380.dp), state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 380.dp).scrollIndicator(listState, Fluent.colors.text.copy(alpha = 0.3f)), state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             items(langs, key = { it.second }) { (name, tag) ->
                 val source = rememberInteraction()
                 val hovered by source.collectIsHoveredAsState()
@@ -181,18 +183,32 @@ private fun ExtensionsStep() {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         FText("Add extensions", style = Fluent.type.title)
         FText("Extensions provide the movies and shows. Add a repository by its address, then install the providers you want.", color = c.textSecondary)
+        val submit = {
+            if (!busy && url.isNotBlank()) addRepo(url, ext, onBusy = { busy = it }, onAdded = { url = "" })
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextBox(url, { url = it }, Modifier.weight(1f), placeholder = "Repository URL or short code", leadingIcon = Icons.Link, onSubmit = { addRepo(url, ext) { busy = it }; url = "" })
-            Button(if (busy) "Adding…" else "Add repository", { addRepo(url, ext) { busy = it }; url = "" }, kind = ButtonKind.Accent, enabled = !busy && url.isNotBlank(), icon = Icons.Add)
+            TextBox(url, { url = it }, Modifier.weight(1f), placeholder = "Repository URL or short code", leadingIcon = Icons.Link, enabled = !busy, onSubmit = submit)
+            Button(if (busy) "Adding…" else "Add repository", submit, kind = ButtonKind.Accent, enabled = !busy && url.isNotBlank(), icon = Icons.Add)
         }
         if (repoList.isNotEmpty()) FText("Repositories: " + repoList.joinToString { it.name }, style = Fluent.type.caption, color = c.textSecondary)
         val items = list?.second.orEmpty()
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        // before the first repository: what to put in the box (an empty list said only "No extensions yet")
+        if (repoList.isEmpty() && items.isEmpty()) Column(
+            Modifier.fillMaxWidth().background(c.card, RoundedCornerShape(FluentShapes.control)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            FText("Where extensions come from", style = Fluent.type.bodyStrong)
+            FText("A repository is a list of extensions published by its makers. Paste its address (a link that usually ends in .json) or the short code its page gives, then press Add repository.", style = Fluent.type.caption, color = c.textSecondary)
+            FText("A cloudstreamrepo:// link opened in your browser, or dropped on this window, adds it too. You can skip this and add repositories later in Settings > Extensions and sources.", style = Fluent.type.caption, color = c.textSecondary)
+        }
+        if (repoList.isNotEmpty() || items.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
             FText(if (items.isEmpty()) "No extensions yet" else "${items.count { it.isDownloaded }} of ${items.size} installed", Modifier.weight(1f), style = Fluent.type.bodyStrong)
             if (items.isNotEmpty()) Button("Install all", { repoList.forEach { PluginsViewModel.downloadAll(ctx, it, plugins) } }, icon = Icons.Download)
         }
-        LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 340.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(items, key = { it.pluginWrapper.plugin.url }) { item ->
+        val pluginState = androidx.compose.foundation.lazy.rememberLazyListState()
+        // plugins across multiple repos can share a plugin url; deduplicate and include repo + internalName so LazyColumn keys stay unique
+        val uniqueItems = remember(items) { items.distinctBy { "${it.pluginWrapper.repositoryData.url}|${it.pluginWrapper.plugin.internalName}|${it.pluginWrapper.plugin.url}" } }
+        LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 340.dp).scrollIndicator(pluginState, Fluent.colors.text.copy(alpha = 0.3f)), state = pluginState, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            items(uniqueItems, key = { "${it.pluginWrapper.repositoryData.url}|${it.pluginWrapper.plugin.internalName}|${it.pluginWrapper.plugin.url}" }) { item ->
                 val p = item.pluginWrapper.plugin
                 Row(
                     Modifier.fillMaxWidth().background(c.card, RoundedCornerShape(FluentShapes.control)).padding(horizontal = 12.dp, vertical = 8.dp),
@@ -210,10 +226,10 @@ private fun ExtensionsStep() {
     }
 }
 
-private fun addRepo(input: String, ext: ExtensionsViewModel, busy: (Boolean) -> Unit) {
+private fun addRepo(input: String, ext: ExtensionsViewModel, onBusy: (Boolean) -> Unit, onAdded: () -> Unit) {
     val text = input.trim()
     if (text.isEmpty()) return
-    busy(true)
+    onBusy(true)
     ioTask {
         try {
             val parsed = RepositoryManager.parseRepoUrl(text)
@@ -224,8 +240,10 @@ private fun addRepo(input: String, ext: ExtensionsViewModel, busy: (Boolean) -> 
             ext.loadRepositories()
             ext.loadStats()
             Toasts.show("Added “${repository.name}”", false)
+            // clear the input only after adding succeeds, and update Compose state back on the UI thread
+            java.awt.EventQueue.invokeLater { onAdded() }
         } finally {
-            busy(false)
+            java.awt.EventQueue.invokeLater { onBusy(false) }
         }
     }
 }
@@ -262,11 +280,13 @@ private fun ContentStep() {
         Row(Modifier.weight(1f, fill = true), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
             Column(Modifier.weight(1f)) {
                 FText("Media types", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 6.dp))
-                LazyColumn { items(types, key = { it.name }) { t -> CheckBox(t in chosenTypes, { on -> if (on) chosenTypes.add(t) else chosenTypes.remove(t); save() }, Modifier.fillMaxWidth().padding(vertical = 5.dp), label = com.lagradost.desktop.ui.fluent.tvTypeName(t)) } }
+                val typeState = androidx.compose.foundation.lazy.rememberLazyListState()
+                LazyColumn(Modifier.scrollIndicator(typeState, Fluent.colors.text.copy(alpha = 0.3f)), state = typeState) { items(types, key = { it.name }) { t -> CheckBox(t in chosenTypes, { on -> if (on) chosenTypes.add(t) else chosenTypes.remove(t); save() }, Modifier.fillMaxWidth().padding(vertical = 5.dp), label = com.lagradost.desktop.ui.fluent.tvTypeName(t)) } }
             }
             Column(Modifier.weight(1f)) {
                 FText("Provider languages", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 6.dp))
-                LazyColumn { items(languages, key = { it.first }) { (tag, name) -> CheckBox(tag in chosenLangs, { on -> if (on) chosenLangs.add(tag) else chosenLangs.remove(tag); save() }, Modifier.fillMaxWidth().padding(vertical = 5.dp), label = name) } }
+                val langState = androidx.compose.foundation.lazy.rememberLazyListState()
+                LazyColumn(Modifier.scrollIndicator(langState, Fluent.colors.text.copy(alpha = 0.3f)), state = langState) { items(languages, key = { it.first }) { (tag, name) -> CheckBox(tag in chosenLangs, { on -> if (on) chosenLangs.add(tag) else chosenLangs.remove(tag); save() }, Modifier.fillMaxWidth().padding(vertical = 5.dp), label = name) } }
             }
         }
     }

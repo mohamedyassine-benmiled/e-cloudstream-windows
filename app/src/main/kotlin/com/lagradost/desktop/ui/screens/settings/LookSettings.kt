@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.screens.settings
 
+import com.lagradost.desktop.ui.fluent.cardSurface
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import androidx.compose.animation.animateColorAsState
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -25,7 +27,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,11 +50,13 @@ import com.lagradost.desktop.ui.fluent.ComboBox
 import com.lagradost.desktop.ui.fluent.Density
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.lightShadow
 import com.lagradost.desktop.ui.fluent.FluentMotion
 import com.lagradost.desktop.ui.fluent.FluentSettings
 import com.lagradost.desktop.ui.fluent.FluentShapes
 import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.Icons
+import com.lagradost.desktop.ui.fluent.LowEndOverridePolicy
 import com.lagradost.desktop.ui.fluent.Motion
 import com.lagradost.desktop.ui.fluent.NavPosition
 import com.lagradost.desktop.ui.fluent.NavStyle
@@ -67,6 +75,119 @@ import com.lagradost.desktop.ui.fluent.contrastText
 import com.lagradost.desktop.ui.fluent.fluentClickable
 import com.lagradost.desktop.ui.fluent.rememberInteraction
 
+internal var upscalerLiveDispatchOverride: (() -> Unit)? = null
+
+internal fun applyUpscalerChoice(mode: Upscaler) {
+    Appearance.upscaler = mode
+    Appearance.save()
+    val override = upscalerLiveDispatchOverride
+    if (override != null) {
+        override()
+    } else {
+        com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyUpscaler() }
+    }
+}
+
+@Composable
+private fun LowEndOverrideBelow(note: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        CautionNote(note)
+        Button(
+            "Open Performance settings",
+            { SettingsNav.page = "general" },
+            kind = ButtonKind.Standard,
+            height = 30.dp,
+        )
+    }
+}
+
+private fun GroupBuilder.lowEndCard(
+    title: String,
+    about: String,
+    keywords: String,
+    isOverridden: () -> Boolean,
+    badgeText: String,
+    noteText: String,
+    control: @Composable () -> Unit,
+) {
+    items += SettingItem(title, title, about, keywords) {
+        val overridden = isOverridden()
+        val quick = LocalQuickSettings.current
+        SettingsCard(
+            title = title,
+            subtitle = if (quick && overridden) noteText else about,
+            titleBadge = if (overridden) {
+                { CautionBadge(badgeText) }
+            } else null,
+            below = if (overridden && !quick) {
+                { LowEndOverrideBelow(noteText) }
+            } else null,
+            trailing = control,
+        )
+    }
+}
+
+// Shared by the overview and the full pages. Build only the requested rows.
+internal fun GroupBuilder.motionItems() {
+    lowEndCard(
+        title = "Animations",
+        about = "Page transitions and hover effects.",
+        keywords = "motion transitions reduce",
+        isOverridden = { LowEndOverridePolicy.current().animationsOverridden },
+        badgeText = "Reduced (Low-end PC)",
+        noteText = "Low-end PC mode is active: animations are reduced even while Full is selected.",
+    ) {
+        ComboBox(Motion.entries.toList(), Appearance.motionChoice, { it.label }, { Appearance.motion = it; Appearance.save() }, minWidth = 230.dp)
+    }
+    lowEndCard(
+        title = "Zoom on hover",
+        about = "Posters and dock items grow a little under the pointer.",
+        keywords = "hover",
+        isOverridden = { LowEndOverridePolicy.current().hoverZoomOverridden },
+        badgeText = "Off (Low-end PC)",
+        noteText = "Low-end PC mode is active: zoom on hover is paused while this preference stays saved.",
+    ) {
+        ToggleSwitch(Appearance.hoverZoom, { Appearance.hoverZoom = it; Appearance.save() })
+    }
+}
+
+internal fun GroupBuilder.posterSizeItem() {
+    card("Poster size", "Size of the posters in shelves and grids.", "cards thumbnails") {
+        ComboBox(PosterSize.entries.toList(), Appearance.posterSize, { it.label }, { Appearance.posterSize = it; Appearance.save() }, minWidth = 230.dp)
+    }
+}
+
+internal fun GroupBuilder.smoothMotionItem() {
+    lowEndCard(
+        title = "Smooth motion",
+        about = "Stops 24 and 25 fps video from juddering on a 60 Hz screen",
+        keywords = "interpolation judder fps",
+        isOverridden = { LowEndOverridePolicy.current().smoothMotionOverridden },
+        badgeText = "Off (Low-end PC)",
+        noteText = "Low-end PC mode is active: smooth motion is paused while this preference stays saved.",
+    ) {
+        ToggleSwitch(Appearance.smoothMotion, { Appearance.smoothMotion = it; Appearance.save() })
+    }
+}
+
+internal fun GroupBuilder.spoilerItem() {
+    card("Hide spoilers in episode lists", "Blurs episodes you have not reached yet", "blur episode thumbnails description") {
+        ToggleSwitch(Appearance.hideSpoilers, { Appearance.hideSpoilers = it; Appearance.save() })
+    }
+}
+
+internal fun GroupBuilder.appModeItem() {
+    card("App mode", "Follow Windows, or always use light or dark surfaces.") {
+        ComboBox(
+            ThemeMode.entries.toList(),
+            FluentSettings.themeMode,
+            { when (it) { ThemeMode.System -> "Use system setting"; ThemeMode.Light -> "Light"; ThemeMode.Dark -> "Dark" } },
+            { FluentSettings.chooseMode(it) },
+            minWidth = 230.dp,
+        )
+    }
+}
+
 /** Settings > Appearance > Layout: where the navigation sits, corners, sizes, motion */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -78,12 +199,12 @@ fun GroupBuilder.layoutItems() {
     // navigation position: small windows to pick from
     block(
         "Navigation position",
-        "Where the page list sits: a capsule floating at the top of the page, a pill of icons at the left, a rail at either side, tabs in the title bar, or a dock at the bottom.",
+        "Where the page tabs sit",
         "menu bar dock rail tabs top bottom left right capsule sidebar",
     ) {
-        Column(Modifier.fillMaxWidth().clip(shape).background(c.card, shape).hairBorder(c.stroke, shape).padding(16.dp)) {
+        Column(Modifier.fillMaxWidth().lightShadow(shape).clip(shape).cardSurface(shape).padding(16.dp)) {
             FText("Navigation position", style = Fluent.type.body)
-            FText("Where the page list sits: a capsule floating at the top of the page, a pill of icons at the left, a rail at either side, tabs in the title bar, or a dock at the bottom.", style = Fluent.type.caption, color = c.textSecondary)
+            FText("Where the page tabs sit", style = Fluent.type.caption, color = c.textSecondary)
             Box(Modifier.height(14.dp))
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 for (p in NavPosition.entries) NavPreview(p, Appearance.navPosition == p) { Appearance.navPosition = p; changed() }
@@ -91,18 +212,18 @@ fun GroupBuilder.layoutItems() {
         }
     }
     if (Appearance.navPosition == NavPosition.Bottom) {
-        card("Hide the dock while scrolling", "The dock slides away when you scroll a page down and comes back when you scroll up or move the pointer to the bottom edge.") {
+        card("Hide the dock while scrolling", "Hides the dock while you scroll down") {
             ToggleSwitch(Appearance.dockAutoHide, { Appearance.dockAutoHide = it; if (!it) com.lagradost.desktop.ui.shell.ShellState.dockHidden = false; changed() })
         }
     }
     if (Appearance.navPosition == NavPosition.Left || Appearance.navPosition == NavPosition.Right) {
         card("Side rail", "Show the page names when the pointer is on the rail, never, or all the time.") {
-            ComboBox(NavStyle.entries.toList(), Appearance.navStyle, { it.label }, { Appearance.navStyle = it; changed() }, minWidth = 190.dp)
+            ComboBox(NavStyle.entries.toList(), Appearance.navStyle, { it.label }, { Appearance.navStyle = it; changed() }, minWidth = 230.dp)
         }
     }
     // corner radius with a live sample
     block("Corner radius", "Roundness of cards, posters, dialogs and buttons: ${Appearance.cornerRadius} px", "round rounded corners") {
-        Column(Modifier.fillMaxWidth().clip(shape).background(c.card, shape).hairBorder(c.stroke, shape).padding(16.dp)) {
+        Column(Modifier.fillMaxWidth().lightShadow(shape).clip(shape).cardSurface(shape).padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     FText("Corner radius", style = Fluent.type.body)
@@ -126,26 +247,27 @@ fun GroupBuilder.layoutItems() {
             }
         }
     }
-    card("Interface size", "Makes everything larger or smaller than the Windows scale: ${(Appearance.uiScale * 100).toInt()} %", "zoom scale text size dpi") {
-        Slider(Appearance.uiScale, { Appearance.uiScale = (Math.round(it * 20f) / 20f) }, Modifier.width(220.dp), valueRange = 0.8f..1.3f, onValueChangeFinished = { changed() })
+    // the new size applies when the slider is let go: applied at every step it rescaled the window under the pointer and the slider jumped back and forth
+    var scaleDraft by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Float?>(null) }
+    card("Interface size", "Makes everything larger or smaller than the Windows scale: ${((scaleDraft ?: Appearance.uiScale) * 100).toInt()} %", "zoom scale text size dpi") {
+        Slider(scaleDraft ?: Appearance.uiScale, { scaleDraft = (Math.round(it * 20f) / 20f) }, Modifier.width(220.dp), valueRange = 0.8f..1.3f, onValueChangeFinished = { scaleDraft?.let { Appearance.uiScale = it }; scaleDraft = null; changed() })
+    }
+    card("Screen dimmer", "Darker than your screen's lowest brightness", "brightness dim dark night low filter") {
+        Slider(Appearance.dimmer, { Appearance.dimmer = (Math.round(it * 20f) / 20f) }, Modifier.width(220.dp), valueRange = 0f..0.8f, onValueChangeFinished = { changed() })
     }
     card("Spacing", "Room between and around items.", "density compact") {
-        ComboBox(Density.entries.toList(), Appearance.density, { it.label }, { Appearance.density = it; changed() }, minWidth = 150.dp)
+        ComboBox(Density.entries.toList(), Appearance.density, { it.label }, { Appearance.density = it; changed() }, minWidth = 230.dp)
     }
-    card("Touchscreen swipes", "Auto recognizes Windows finger input. Swipe pages vertically and shelves horizontally; tap to open. On also enables mouse drag-to-scroll; Off keeps standard desktop scrolling.", "touch tablet swipe finger drag") {
-        ComboBox(com.lagradost.desktop.ui.fluent.TouchSwipes.entries.toList(), Appearance.touchSwipes, { it.label }, { Appearance.touchSwipes = it; changed() }, minWidth = 150.dp)
+    card("Touchscreen swipes", "Auto detects a touchscreen. Choose On if yours is not detected.", "touch finger swipe tablet scroll") {
+        ComboBox(com.lagradost.desktop.ui.fluent.TouchSwipes.entries.toList(), Appearance.touchSwipes, { it.label }, { Appearance.touchSwipes = it; changed() }, minWidth = 230.dp)
     }
-    card("Animations", "Page transitions and hover effects.", "motion transitions reduce") {
-        ComboBox(Motion.entries.toList(), Appearance.motion, { it.label }, { Appearance.motion = it; changed() }, minWidth = 150.dp)
-    }
-    card("Zoom on hover", "Posters and dock items grow a little under the pointer.", "hover") {
-        ToggleSwitch(Appearance.hoverZoom, { Appearance.hoverZoom = it; changed() })
-    }
+    motionItems()
 }
 
 /** Settings > Appearance > Background: what is behind the pages */
 @Composable
 fun GroupBuilder.backgroundItems() {
+    val scope = rememberCoroutineScope()
     fun changed() = Appearance.save()
     card(
         "Backdrop",
@@ -153,7 +275,7 @@ fun GroupBuilder.backgroundItems() {
             if (Appearance.theme != "classic" && Appearance.backdrop == Backdrop.Black) " Pure black is the look of the Classic theme: a colour theme brings its own page colour." else "",
         "ambient black background",
     ) {
-        ComboBox(Backdrop.entries.toList(), Appearance.backdrop, { it.label }, { Appearance.backdrop = it; changed() }, minWidth = 220.dp)
+        ComboBox(Backdrop.entries.toList(), Appearance.backdrop, { it.label }, { Appearance.backdrop = it; changed() }, minWidth = 230.dp)
     }
     card("See-through bars", "Bars, the dock and the open rail let the page show through a little.", "glass transparent blur acrylic") {
         ToggleSwitch(Appearance.glass, { Appearance.glass = it; changed() })
@@ -161,7 +283,7 @@ fun GroupBuilder.backgroundItems() {
     card("Wallpaper", if (Appearance.wallpaper.isBlank()) "A picture of your own behind every page, dimmed so the text stays readable." else java.io.File(Appearance.wallpaper).name, "picture image background") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (Appearance.wallpaper.isNotBlank()) Button("Remove", { Appearance.wallpaper = ""; changed() }, kind = ButtonKind.Subtle)
-            Button("Choose picture…", { pickWallpaper()?.let { Appearance.wallpaper = it; changed() } }, kind = ButtonKind.Standard, icon = Icons.Folder)
+            Button("Choose picture…", { scope.launch { pickWallpaper()?.let { Appearance.wallpaper = it; changed() } } }, kind = ButtonKind.Standard, icon = Icons.Folder)
         }
     }
     if (Appearance.wallpaper.isNotBlank()) card("Wallpaper dimming", "How much of the page colour covers the picture: ${(Appearance.wallpaperDim * 100).toInt()} %") {
@@ -179,19 +301,17 @@ fun GroupBuilder.homeItems() {
     card("Continue watching on Home", "The row of titles you started (the full list is under See all, in History).", "resume history") {
         ToggleSwitch(Appearance.homeContinue, { Appearance.homeContinue = it; changed() })
     }
-    card("Poster size", "Size of the posters in shelves and grids.", "cards thumbnails") {
-        ComboBox(PosterSize.entries.toList(), Appearance.posterSize, { it.label }, { Appearance.posterSize = it; changed() }, minWidth = 150.dp)
-    }
+    posterSizeItem()
 }
 
 /** Settings > General > Window: the title bar and several windows */
 @Composable
 fun GroupBuilder.windowItems() {
     fun changed() = Appearance.save()
-    card("Hide the title bar when maximized", "A maximized window shows only the app: the title bar slides in when the pointer touches the top edge of the screen. Full screen always works this way.", "maximise fullscreen") {
+    card("Hide the title bar when maximized", "A maximized window hides the title bar until you point at the top edge", "maximise fullscreen") {
         ToggleSwitch(Appearance.hideTitleBar, { Appearance.hideTitleBar = it; changed() })
     }
-    card("Several windows", "Starting the app again while it runs opens another window with its own player, so two things can play side by side. All windows share the same data and settings. Off: a second start only brings the first window to the front.", "multiple instances second") {
+    card("Several windows", "Starting the app again opens a second window. Off: it brings the first one to the front", "multiple instances second") {
         var multi by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(com.lagradost.desktop.platform.MultiInstance.enabled()) }
         ToggleSwitch(multi, { multi = it; com.lagradost.desktop.platform.MultiInstance.setEnabled(it) })
     }
@@ -201,23 +321,118 @@ fun GroupBuilder.windowItems() {
 @Composable
 fun GroupBuilder.videoItems() {
     fun changed() = Appearance.save()
-    card("Native GPU player (beta)", "mpv draws the video with its own GPU renderer, in step with your screen's refresh: the smoothest motion and the least CPU. Still being tested: if the picture or the controls misbehave, switch it off. Applies to the next video.", "mpv renderer hardware") {
+    val isWindows = com.lagradost.desktop.DesktopPlatform.isWindows
+    val gpuAllowed = com.lagradost.desktop.platform.Graphics.gpuVideoAllowed
+    val nativeBroken = com.lagradost.desktop.ui.screens.player.NativeVideo.broken
+    val upscalerStatus = com.lagradost.desktop.ui.fluent.UpscalerStatus.current(activeSessionNative = null)
+    val gpuNote = when {
+        !isWindows ->
+            "\nOnly available on Windows."
+        !gpuAllowed ->
+            "\nOverridden by safe graphics mode for this run (switch Graphics renderer in Settings > General > Performance and restart to use it)."
+        nativeBroken ->
+            "\nFailed for this run; using the standard player until you restart the app."
+        else -> ""
+    }
+    val hwdecNote = if (!com.lagradost.desktop.platform.Graphics.hwdecAllowed) {
+        "\nOverridden by safe graphics mode for this run: software decoding (hwdec=no) is used until you switch back to a hardware renderer and restart."
+    } else ""
+    card("Native GPU player (experimental)", "Smoothest playback and least CPU. Still in testing; applies to the next video$gpuNote", "mpv renderer hardware") {
         ToggleSwitch(Appearance.nativePlayer, { Appearance.nativePlayer = it; changed() })
     }
-    card("Upscaling", "How the picture is enlarged when it is shown larger than it is: mpv's filters, FSR, or Anime4K for anime (modes A, B, C; they ask a lot of the graphics card). Native GPU player only; also in the player's menu. Anime4K by bloc97, FSR and CAS by AMD, ported by agyild (MIT).", "anime4k fsr scaler sharpen") {
-        ComboBox(Upscaler.entries.toList(), Appearance.upscaler, { it.label }, { Appearance.upscaler = it; changed() }, minWidth = 240.dp)
+    val upscalerBadge: String? = when {
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.UnsupportedPlatform -> "Windows only"
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedBySafeGraphics -> "Paused (safe graphics)"
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedByNativeFailure -> "Paused (GPU player failed)"
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff -> "Inactive"
+        upscalerStatus.heavyOnLowEnd -> "Heavy GPU load"
+        else -> null
     }
-    card("Smooth motion", "Blends the frames of 24 and 25 frames per second video so pans and scrolling credits do not judder on a 60 Hz screen. Turn it off if you prefer the pure frames.", "interpolation judder fps") {
-        ToggleSwitch(Appearance.smoothMotion, { Appearance.smoothMotion = it; changed() })
+    val showUpscalerBelow = upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.UnsupportedPlatform ||
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedBySafeGraphics ||
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedByNativeFailure ||
+        upscalerStatus.state == com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff ||
+        upscalerStatus.heavyOnLowEnd
+    card(
+        "Upscaling",
+        "How small videos are enlarged (GPU player only). Anime4K by bloc97; FSR and CAS by AMD, ported by agyild (MIT).",
+        "anime4k fsr scaler sharpen",
+        titleBadge = upscalerBadge?.let { label -> { CautionBadge(label) } },
+        below = if (showUpscalerBelow) {
+            {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when (upscalerStatus.state) {
+                        com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.UnsupportedPlatform -> {
+                            CautionNote("GPU upscaling is only available on Windows.")
+                        }
+                        com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedBySafeGraphics -> {
+                            CautionNote("Paused by safe graphics mode for this run. Switch Graphics renderer in Settings > General > Performance and restart to use GPU upscaling.")
+                            Button(
+                                "Open Performance settings",
+                                { SettingsNav.page = "general" },
+                                kind = ButtonKind.Standard,
+                                height = 30.dp,
+                            )
+                        }
+                        com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.BlockedByNativeFailure -> {
+                            CautionNote("Native GPU player failed for this run, so GPU upscaling is paused until you restart the app.")
+                        }
+                        com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.InactiveNativePlayerOff -> {
+                            CautionNote("Native GPU player is off, so ${upscalerStatus.shortModeLabel} will not run until you enable it.")
+                            Button(
+                                "Enable Native GPU player",
+                                {
+                                    if (isWindows && gpuAllowed && !nativeBroken) {
+                                        Appearance.nativePlayer = true
+                                        changed()
+                                    }
+                                },
+                                kind = ButtonKind.Standard,
+                                height = 30.dp,
+                            )
+                        }
+                        else -> Unit
+                    }
+                    if (upscalerStatus.heavyOnLowEnd && upscalerStatus.state != com.lagradost.desktop.ui.fluent.UpscalerEffectiveState.UnsupportedPlatform) {
+                        CautionNote("Low-end PC mode is active: ${Appearance.upscaler.label} has a heavy GPU load and may drop frames.")
+                    }
+                }
+            }
+        } else null,
+    ) {
+        ComboBox(Upscaler.entries.toList(), Appearance.upscaler, { it.label }, { applyUpscalerChoice(it) }, minWidth = 230.dp)
     }
+    card("Hardware decoding", "${Appearance.videoDecoder.detail}$hwdecNote", "green flicker glitch decoder hwdec gpu intel dxva") {
+        ComboBox(com.lagradost.desktop.ui.fluent.VideoDecoder.entries.toList(), Appearance.videoDecoder, { it.label }, {
+            Appearance.videoDecoder = it; changed()
+            com.lagradost.desktop.core.ioTask { com.lagradost.desktop.player.MpvPlayer.active?.applyVideoDecoder() }
+        }, minWidth = 230.dp)
+    }
+    smoothMotionItem()
 }
 
 /** Settings > Player > Sources: how the sources of a title are ordered */
 @Composable
 fun GroupBuilder.smoothSourcesItem() {
     fun changed() = Appearance.save()
-    card("Prefer smooth sources", "4K, REMUX and very large files are tried after the lighter ones: they stall on slow hosts and drop frames on a weak graphics card. All of them stay in the Sources list. Off: the highest quality is tried first.", "4k remux buffering stall quality") {
+    card("Prefer smooth sources", "Tries lighter sources before 4K and REMUX, which often stall", "4k remux buffering stall quality", glyph = Icons.Speed) {
         ToggleSwitch(Appearance.smoothSources, { Appearance.smoothSources = it; changed() })
+    }
+}
+
+/** Settings > General > Downloads: which source a download takes by itself */
+@Composable
+fun GroupBuilder.downloadQualityItem() {
+    card("Download quality", "Which file a download picks by itself. Larger ones are only taken when nothing else is there.", "download quality resolution size 1080p 720p smallest gb remux", glyph = Icons.Video) {
+        ComboBox(com.lagradost.desktop.net.DownloadQuality.entries.toList(), Appearance.downloadQuality, { it.label }, { Appearance.downloadQuality = it; Appearance.save() }, minWidth = 230.dp)
+    }
+}
+
+/** Settings > General > Downloads: how fast downloads may go together (a video that plays at the same time keeps its share) */
+@Composable
+fun GroupBuilder.downloadSpeedItem() {
+    card("Download speed limit", "All downloads together stay under it, so a video you watch meanwhile does not stall", "download speed limit bandwidth mb throttle slow", glyph = Icons.Speed) {
+        ComboBox(listOf(0, 1, 2, 5, 10, 20), Appearance.downloadSpeedMb, { if (it == 0) "No limit" else "$it MB/s" }, { Appearance.downloadSpeedMb = it; Appearance.save() }, minWidth = 230.dp)
     }
 }
 
@@ -226,13 +441,26 @@ fun GroupBuilder.smoothSourcesItem() {
 fun GroupBuilder.controlItems() {
     fun changed() = Appearance.save()
     card("Player controls", "Modern: a floating bar over the picture. Classic: a full-width bar at the bottom.", "style bar") {
-        ComboBox(PlayerStyle.entries.toList(), Appearance.playerStyle, { it.label }, { Appearance.playerStyle = it; changed() }, minWidth = 210.dp)
+        ComboBox(PlayerStyle.entries.toList(), Appearance.playerStyle, { it.label }, { Appearance.playerStyle = it; changed() }, minWidth = 230.dp)
     }
-    card("Hide the player controls", "How long after the last mouse movement the controls go away. They stay while the pointer is on them, a button is held or a menu is open. The keyboard shortcuts work either way.", "auto hide timeout cursor") {
-        ComboBox(listOf(2, 4, 8, 15, 0), Appearance.controlsHideSeconds, { if (it == 0) "Never" else "After $it s" }, { Appearance.controlsHideSeconds = it; changed() }, minWidth = 150.dp)
+    card("Hide the player controls", "How long until the controls hide after the mouse stops", "auto hide timeout cursor") {
+        ComboBox(listOf(2, 4, 8, 15, 0), Appearance.controlsHideSeconds, { if (it == 0) "Never" else "After $it s" }, { Appearance.controlsHideSeconds = it; changed() }, minWidth = 230.dp)
     }
-    card("Seek preview", "A picture of the scene above the time when you point at the seek bar, read by a second, light player in the background. Turn it off to save bandwidth on a slow connection.", "thumbnail scrub bar") {
+    card("Controls safety net", "Shows the controls when they fail to appear on some PCs", "controls missing not visible hidden stuck black fail-safe fallback") {
+        ToggleSwitch(Appearance.controlsGuard, { Appearance.controlsGuard = it; changed() })
+    }
+    lowEndCard(
+        title = "Seek preview",
+        about = "A picture of the scene when you point at the seek bar",
+        keywords = "thumbnail scrub bar",
+        isOverridden = { LowEndOverridePolicy.current().seekPreviewsOverridden },
+        badgeText = "Off (Low-end PC)",
+        noteText = "Low-end PC mode is active: seek preview is paused while this preference stays saved.",
+    ) {
         ToggleSwitch(Appearance.seekPreviews, { Appearance.seekPreviews = it; changed() })
+    }
+    card("Live TV window", "Shows how far behind live you are on the seek bar", "live tv channel rewind timeshift dvr seek bar") {
+        ToggleSwitch(Appearance.liveWindow, { Appearance.liveWindow = it; changed() })
     }
 }
 
@@ -310,12 +538,19 @@ private fun NavPreview(p: NavPosition, selected: Boolean, onClick: () -> Unit) {
 @Composable
 fun GroupBuilder.titleInfoItems() {
     fun changed() = Appearance.save()
-    card("Title information from TMDB", "Logos, backdrops, cast, ratings, reviews, trailers, where a title streams and the Explore lists; anime also get prequels and sequels from AniList. Off: the app never contacts TMDB or AniList for this. This product uses the TMDB API but is not endorsed or certified by TMDB.", "tmdb anilist cast logos ratings reviews privacy") {
+    card("Title information from TMDB", "Artwork, cast, ratings and trailers from TMDB and AniList. This product uses the TMDB API but is not endorsed or certified by TMDB.", "tmdb anilist cast logos ratings reviews privacy") {
         ToggleSwitch(Appearance.tmdbEnabled, { Appearance.tmdbEnabled = it; changed() })
     }
     if (Appearance.tmdbEnabled) card("Country", "Decides the age rating and the streaming services shown on title pages and in the Explore filters.", "region") {
         val codes = listOf("") + com.lagradost.desktop.tmdb.Tmdb.regions.keys
         ComboBox(codes, Appearance.tmdbRegion, { if (it.isEmpty()) "Windows region (${com.lagradost.desktop.tmdb.Tmdb.region})" else com.lagradost.desktop.tmdb.Tmdb.regions[it] ?: it }, { Appearance.tmdbRegion = it; changed() }, minWidth = 230.dp)
+    }
+    card(
+        "Show raw extension titles",
+        "Keep the full extension title text visible on banners, cards and title pages instead of replacing it with a logo.",
+        "raw title extension logo full name wrap original text tmdb",
+    ) {
+        ToggleSwitch(Appearance.showRawTitles, { Appearance.showRawTitles = it; changed() })
     }
 }
 
@@ -323,9 +558,7 @@ fun GroupBuilder.titleInfoItems() {
 @Composable
 fun GroupBuilder.spoilerItems() {
     fun changed() = Appearance.save()
-    card("Hide spoilers in episode lists", "Blurs the still and hides the description of every episode after the one you watch next. The eye on a covered episode shows it.", "blur episode thumbnails description") {
-        ToggleSwitch(Appearance.hideSpoilers, { Appearance.hideSpoilers = it; changed() })
-    }
+    spoilerItem()
     if (Appearance.hideSpoilers) card("Hide the titles as well", "A covered episode is called just \"Episode 12\" until you reach it.", "episode names") {
         ToggleSwitch(Appearance.hideSpoilerTitles, { Appearance.hideSpoilerTitles = it; changed() })
     }
@@ -382,29 +615,21 @@ private fun pickTheme(p: com.lagradost.desktop.ui.fluent.ThemePreset) {
 fun GroupBuilder.themeItems() {
     val c = Fluent.colors
     val shape = RoundedCornerShape(FluentShapes.card)
-    card("App mode", "Follow Windows, or always use light or dark surfaces.") {
-        ComboBox(
-            ThemeMode.entries.toList(),
-            FluentSettings.themeMode,
-            { when (it) { ThemeMode.System -> "Use system setting"; ThemeMode.Light -> "Light"; ThemeMode.Dark -> "Dark" } },
-            { FluentSettings.chooseMode(it) },
-            minWidth = 190.dp,
-        )
-    }
+    appModeItem()
 
-    block("Themes", "Default is this app's own look, in the colours of Settings > Colors. Netflix brings a whole interface: its navigation, billboard, rows, cards, profile screen and button shapes, with its colours. Every feature of the app stays where it is. No name or logo of the service is drawn.", "default netflix streaming interface layout red special profile billboard my list") {
-        Column(Modifier.fillMaxWidth().clip(shape).background(c.card, shape).hairBorder(c.stroke, shape).padding(16.dp)) {
+    block("Themes", "The app's own look, or Netflix's layout. Every feature stays.", "default netflix streaming interface layout red special profile billboard my list") {
+        Column(Modifier.fillMaxWidth().lightShadow(shape).clip(shape).cardSurface(shape).padding(16.dp)) {
             val active = Themes.byId(Appearance.theme)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     FText("Themes", style = Fluent.type.bodyStrong)
-                    FText("Default is this app's own look, in the colours of Settings > Colors. Netflix brings a whole interface: its navigation, billboard, rows, cards, profile screen and button shapes, with its colours. Every feature of the app stays where it is. No name or logo of the service is drawn.", style = Fluent.type.caption, color = c.textSecondary)
+                    FText("The app's own look, or Netflix's layout. Every feature stays.", style = Fluent.type.caption, color = c.textSecondary)
                 }
                 Badge(if (active.special) active.name else "Default", accent = true)
             }
             Box(Modifier.height(14.dp))
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val cols = (maxWidth / 168.dp).toInt().coerceIn(2, 5)
+                val cols = ((maxWidth + 12.dp) / 180.dp).toInt().coerceIn(1, 5)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     val palette = Themes.byId(Appearance.palette)
                     ThemeTile(
@@ -418,7 +643,7 @@ fun GroupBuilder.themeItems() {
         }
     }
 
-    card("Full interface", "A special theme brings its whole interface: its navigation, billboard, rows, cards, profile screen and button shapes (always on a dark page). Off: only its colours are used, the layout stays yours.") {
+    card("Full interface", "Off: only its colours are used, your layout stays") {
         ToggleSwitch(Appearance.skinLayout, { Appearance.skinLayout = it; Appearance.save() })
     }
 
@@ -453,13 +678,13 @@ fun GroupBuilder.colorItems() {
     val shape = RoundedCornerShape(FluentShapes.card)
 
     // 1. Clean Flat Colour Gallery (grid of all the palettes)
-    block("Colour palette", "Classic keeps the default OLED black surfaces untouched. Pick any other palette for flat dark surfaces and a matching accent colour.", "theme palette preset catppuccin nord dracula gruvbox slate graphite") {
-        Column(Modifier.fillMaxWidth().clip(shape).background(c.card, shape).hairBorder(c.stroke, shape).padding(16.dp)) {
+    block("Colour palette", "Classic keeps the pure black look", "theme palette preset catppuccin nord dracula gruvbox slate graphite") {
+        Column(Modifier.fillMaxWidth().lightShadow(shape).clip(shape).cardSurface(shape).padding(16.dp)) {
             val special = Themes.byId(Appearance.theme).special
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     FText("Colour palette", style = Fluent.type.bodyStrong)
-                    FText("Classic keeps the default OLED black surfaces untouched. Pick any other palette for flat dark surfaces and a matching accent colour.", style = Fluent.type.caption, color = c.textSecondary)
+                    FText("Classic keeps the pure black look", style = Fluent.type.caption, color = c.textSecondary)
                 }
                 Badge(Themes.byId(Appearance.palette).name, accent = true)
             }
@@ -487,7 +712,7 @@ fun GroupBuilder.colorItems() {
 
     // 2. Accent Colour Picker (Swatches + Custom Hex)
     block("Accent colour", "Tints switches, sliders, active tabs, focus rings and links. Override the theme's accent or enter any hex colour.", "color hex swatch highlight") {
-        Column(Modifier.fillMaxWidth().clip(shape).background(c.card, shape).hairBorder(c.stroke, shape).padding(16.dp)) {
+        Column(Modifier.fillMaxWidth().lightShadow(shape).clip(shape).cardSurface(shape).padding(16.dp)) {
             var customHex by remember(FluentSettings.accentOverride) {
                 mutableStateOf(FluentSettings.accentOverride?.let { colorToHex(it) } ?: "")
             }
@@ -520,8 +745,8 @@ fun GroupBuilder.colorItems() {
     }
 
     // 3. Independent Button, Chip & Pill Colour Picker (Swatches + Custom Hex)
-    block("Button, chip & pill colour", "Keep the default crisp white buttons and pills, match the accent colour, or pick any solid colour for primary buttons (Watch now, Play), selected chips and active pills.", "color hex swatch primary") {
-        Column(Modifier.fillMaxWidth().clip(shape).background(c.card, shape).hairBorder(c.stroke, shape).padding(16.dp)) {
+    block("Button, chip & pill colour", "Colour of the main buttons, such as Play", "color hex swatch primary") {
+        Column(Modifier.fillMaxWidth().lightShadow(shape).clip(shape).cardSurface(shape).padding(16.dp)) {
             val isDefaultWhite = FluentSettings.buttonColorOverride == null && Appearance.buttonStyle == ButtonStyle.White
             val isMatchAccent = FluentSettings.buttonColorOverride == null && Appearance.buttonStyle != ButtonStyle.White
             var buttonHex by remember(FluentSettings.buttonColorOverride) {
@@ -530,7 +755,7 @@ fun GroupBuilder.colorItems() {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     FText("Button, chip & pill colour", style = Fluent.type.bodyStrong)
-                    FText("Keep the default crisp white buttons and pills, match the accent colour, or pick any solid colour for primary buttons (Watch now, Play), selected chips and active pills.", style = Fluent.type.caption, color = c.textSecondary)
+                    FText("Colour of the main buttons, such as Play", style = Fluent.type.caption, color = c.textSecondary)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     val previewDot = if (isDefaultWhite) c.text else c.button
@@ -568,14 +793,14 @@ fun GroupBuilder.colorItems() {
             )
 
             Box(Modifier.height(14.dp))
-            // Live interactive preview bar
-            Row(
+            FlowRow(
                 Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(FluentShapes.control))
-                    .background(c.layer, RoundedCornerShape(FluentShapes.control))
-                    .hairBorder(c.stroke, RoundedCornerShape(FluentShapes.control))
+                    .clip(FluentShapes.rowShape)
+                    .background(c.layer, FluentShapes.rowShape)
+                    .hairBorder(c.stroke, FluentShapes.rowShape)
                     .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                itemVerticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 FText("Live preview", style = Fluent.type.caption, color = c.textSecondary, modifier = Modifier.padding(end = 4.dp))
@@ -584,21 +809,20 @@ fun GroupBuilder.colorItems() {
                 Button("Trailer", onClick = {}, kind = ButtonKind.Standard, icon = Icons.Video)
                 Chip("Movies", selected = true, onClick = {})
                 Chip("Series", selected = false, onClick = {})
-                Spacer(Modifier.weight(1f))
                 Badge("4K HDR", accent = true)
             }
         }
     }
 
     // 4. Button & Surface Style Controls
-    card("Button & pill style", "White (default) keeps primary buttons and pills crisp white unless a custom button colour is chosen. Solid colour and Tinted glass use the button or accent colour.") {
-        ComboBox(ButtonStyle.entries.toList(), Appearance.buttonStyle, { it.label }, { Appearance.buttonStyle = it; changed() }, minWidth = 190.dp)
+    card("Button & pill style", "White keeps the main buttons white") {
+        ComboBox(ButtonStyle.entries.toList(), Appearance.buttonStyle, { it.label }, { Appearance.buttonStyle = it; changed() }, minWidth = 230.dp)
     }
     card("Coloured navigation highlight", "Fill the active tab in the floating bar, side rail and dock with your button colour instead of neutral dark glass.") {
         ToggleSwitch(Appearance.navAccentPill, { Appearance.navAccentPill = it; changed() })
     }
     card("Surface & border tint", "How strongly cards, menus, controls and borders absorb the theme or accent colour.") {
-        ComboBox(SurfaceTint.entries.toList(), Appearance.surfaceTint, { it.label }, { Appearance.surfaceTint = it; changed() }, minWidth = 190.dp)
+        ComboBox(SurfaceTint.entries.toList(), Appearance.surfaceTint, { it.label }, { Appearance.surfaceTint = it; changed() }, minWidth = 230.dp)
     }
 }
 
@@ -696,7 +920,8 @@ private fun ThemeTile(p: com.lagradost.desktop.ui.fluent.ThemePreset, selected: 
             FText(name, style = if (selected) Fluent.type.bodyStrong else Fluent.type.caption, color = if (selected) c.text else c.textSecondary, maxLines = 1)
         }
         if (subtitle.isNotBlank()) {
-            FText(subtitle, style = Fluent.type.caption, color = c.textTertiary, maxLines = 1, modifier = Modifier.padding(start = 14.dp))
+            // two lines for every tile ("Deep midnight & warm gold" did not fit one), so the tiles of a row stay as tall as each other
+            FText(subtitle, style = Fluent.type.caption, color = c.textTertiary, maxLines = 2, minLines = 2, modifier = Modifier.padding(start = 14.dp))
         }
     }
 }
@@ -709,12 +934,13 @@ private fun ColorSwatchGrid(
     onSelect: (Color?) -> Unit,
 ) {
     val c = Fluent.colors
-    val pillShape = RoundedCornerShape(50)
+    val pillShape = FluentShapes.pill
     val defaultSelected = selectedColor == null
-    Row(
+    FlowRow(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         // Default / Auto chip
         Box(
@@ -731,34 +957,7 @@ private fun ColorSwatchGrid(
             }
         }
 
-        // Swatches
-        Row(
-            Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            richColorSwatches.forEach { (name, argb) ->
-                val swatchColor = Color(argb)
-                val isSelected = selectedColor?.value == swatchColor.value
-                Tooltip(name) {
-                    Box(
-                        Modifier.size(26.dp).clip(CircleShape)
-                            .background(swatchColor, CircleShape)
-                            .border(
-                                if (isSelected) 2.dp else 1.dp,
-                                if (isSelected) c.text else c.strokeStrong,
-                                CircleShape,
-                            )
-                            .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) { onSelect(swatchColor) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (isSelected) {
-                            Icon(Icons.Check, size = 12.dp, tint = contrastText(swatchColor))
-                        }
-                    }
-                }
-            }
-        }
+        PaletteSwatches(selectedColor, { onSelect(it) })
     }
 }
 
@@ -773,11 +972,12 @@ private fun ButtonColorSwatchGrid(
     onSelectColor: (Color) -> Unit,
 ) {
     val c = Fluent.colors
-    val pillShape = RoundedCornerShape(50)
-    Row(
+    val pillShape = FluentShapes.pill
+    FlowRow(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         // 1. White (default) chip
         Box(
@@ -809,31 +1009,30 @@ private fun ButtonColorSwatchGrid(
             }
         }
 
-        // 3. Solid color swatches
-        Row(
-            Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            richColorSwatches.forEach { (name, argb) ->
-                val swatchColor = Color(argb)
-                val isSelected = selectedColor?.value == swatchColor.value
-                Tooltip(name) {
-                    Box(
-                        Modifier.size(26.dp).clip(CircleShape)
-                            .background(swatchColor, CircleShape)
-                            .border(
-                                if (isSelected) 2.dp else 1.dp,
-                                if (isSelected) c.text else c.strokeStrong,
-                                CircleShape,
-                            )
-                            .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) { onSelectColor(swatchColor) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        if (isSelected) {
-                            Icon(Icons.Check, size = 12.dp, tint = contrastText(swatchColor))
-                        }
-                    }
+        PaletteSwatches(selectedColor, onSelectColor)
+    }
+}
+
+@Composable
+private fun PaletteSwatches(selectedColor: Color?, onSelect: (Color) -> Unit) {
+    val c = Fluent.colors
+    richColorSwatches.forEach { (name, argb) ->
+        val swatchColor = Color(argb)
+        val isSelected = selectedColor?.value == swatchColor.value
+        Tooltip(name) {
+            Box(
+                Modifier.size(26.dp).clip(CircleShape)
+                    .background(swatchColor, CircleShape)
+                    .border(
+                        if (isSelected) 2.dp else 1.dp,
+                        if (isSelected) c.text else c.strokeStrong,
+                        CircleShape,
+                    )
+                    .fluentClickable(rememberInteraction(), true, CircleShape, Role.RadioButton) { onSelect(swatchColor) },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (isSelected) {
+                    Icon(Icons.Check, size = 12.dp, tint = contrastText(swatchColor))
                 }
             }
         }
@@ -841,18 +1040,21 @@ private fun ButtonColorSwatchGrid(
 }
 
 /** A picture chosen in the Windows file dialog, copied into the data folder (the original may move); null when cancelled */
-private fun pickWallpaper(): String? {
+private suspend fun pickWallpaper(): String? {
     val dialog = java.awt.FileDialog(com.lagradost.desktop.ui.DesktopUiHost.window, "Choose a wallpaper", java.awt.FileDialog.LOAD)
     dialog.setFilenameFilter { _, n -> n.lowercase().substringAfterLast('.') in setOf("png", "jpg", "jpeg", "webp", "bmp") }
     dialog.isVisible = true
     val file = dialog.file?.let { java.io.File(dialog.directory, it) }?.takeIf { it.isFile } ?: return null
-    return runCatching {
-        val dir = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files").also { it.mkdirs() }
-        // the picture that is already the wallpaper (a copy in this folder) is kept as it is
-        if (file.absoluteFile.parentFile == dir.absoluteFile && file.name.startsWith("wallpaper.")) return@runCatching file.absolutePath
-        val copy = java.io.File(dir, "wallpaper." + file.extension.lowercase().ifBlank { "png" })
-        file.copyTo(copy, overwrite = true)
-        dir.listFiles { f -> f.name.startsWith("wallpaper.") && f != copy }?.forEach { it.delete() }
-        copy.absolutePath
-    }.getOrElse { file.absolutePath }
+    // copy the chosen image off the UI thread so large files or slow drives do not freeze the window
+    return withContext(Dispatchers.IO) {
+        runCatching {
+            val dir = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "files").also { it.mkdirs() }
+            // the picture that is already the wallpaper (a copy in this folder) is kept as it is
+            if (file.absoluteFile.parentFile == dir.absoluteFile && file.name.startsWith("wallpaper.")) return@runCatching file.absolutePath
+            val copy = java.io.File(dir, "wallpaper." + file.extension.lowercase().ifBlank { "png" })
+            file.copyTo(copy, overwrite = true)
+            dir.listFiles { f -> f.name.startsWith("wallpaper.") && f != copy }?.forEach { it.delete() }
+            copy.absolutePath
+        }.getOrElse { file.absolutePath }
+    }
 }

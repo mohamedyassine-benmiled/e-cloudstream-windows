@@ -4,9 +4,10 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
-import android.os.Message
 import android.util.Log
 import android.view.MotionEvent
+import com.lagradost.desktop.runtime.web.BrowserIdentity
+import com.lagradost.desktop.runtime.web.WebViewUrlKey
 import com.lagradost.desktop.runtime.web.wv2.Com
 import com.lagradost.desktop.runtime.web.wv2.WebView2Runtime
 import com.lagradost.desktop.runtime.web.wv2.Wv2Browser
@@ -19,13 +20,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.awt.EventQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /**
  * One android.webkit.WebView on Edge WebView2, with Android's threading: page callbacks on the main (UI) thread, shouldInterceptRequest
@@ -38,8 +39,17 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         private const val DEFAULT_WIDTH = 1280
         private const val DEFAULT_HEIGHT = 720
         private val serial = AtomicInteger()
-        private val bridgeExecutor = Executors.newCachedThreadPool { r -> Thread(r, "JavaBridge").also { it.isDaemon = true } }
-        private val interceptExecutor = Executors.newCachedThreadPool { r -> Thread(r, "webview-intercept").also { it.isDaemon = true } }
+        private val bridgeExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 8,
+            name = "JavaBridge",
+            queueCapacity = 128,
+        )
+        private val BRIDGE_SATURATED_BODY = """{"e":"JavaBridge executor saturated"}""".toByteArray(Charsets.UTF_8)
+        private val interceptExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 12,
+            name = "webview-intercept",
+            queueCapacity = 256,
+        )
     }
 
     private val id = "w" + serial.incrementAndGet()
@@ -60,8 +70,16 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
 
     private val programmatic = ConcurrentHashMap.newKeySet<String>()
     private val pendingData = ConcurrentHashMap<String, Triple<String, String, String>>()
+    @Volatile private var inlinePage: InlineHtmlPage? = null
     private val jsInterfaces = ConcurrentHashMap<String, Any>()
     private var bridgeScriptId: String? = null
+    private val docScriptSerial = java.util.concurrent.atomic.AtomicInteger()
+    private val docScripts = ConcurrentHashMap<Int, String>()
+    private val docScriptNativeIds = ConcurrentHashMap<Int, String>()
+    @Volatile private var audioMuted = true
+    private var mobileMetricsApplied = false
+    @Volatile private var consoleListeningCore: Pointer? = null
+    internal var consoleListenerInstallerForTest: ((Pointer) -> Unit)? = null
 
     @Volatile private var overridesIntercept = false
     @Volatile private var overridesLoadResource = false
@@ -76,6 +94,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     // on screen
     @Volatile private var screenParent: WinDef.HWND? = null
     @Volatile private var wasOnScreen = false
+    private var visibilityResetFor: WinDef.HWND? = null
     private var canvas: Canvas? = null
 
     init {
@@ -95,6 +114,13 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         overridesHttpError = overridden("onReceivedHttpError", WebView::class.java, WebResourceRequest::class.java, WebResourceResponse::class.java)
         overridesOverrideUrl = overridden("shouldOverrideUrlLoading", WebView::class.java, WebResourceRequest::class.java) ||
                 overridden("shouldOverrideUrlLoading", WebView::class.java, String::class.java)
+        if (!destroyed && isReady && overridesConsole()) {
+            rt.post {
+                if (!destroyed && isReady) {
+                    core?.let { ensureConsoleListener(it) }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ page life
@@ -127,10 +153,12 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
 
     override fun parkIfForgotten(now: Long) {
         if (!isReady || destroyed || screenParent != null || (attached && !wasOnScreen) || resuming) return
-        if (now - lastActivity < (if (wasOnScreen) WebView2Runtime.PARK_AFTER_SHOWN_MS else WebView2Runtime.PARK_AFTER_MS)) return
+        if (now - lastActivity < (if (wasOnScreen) WebView2Runtime.PARK_AFTER_SHOWN_MS else WebView2Runtime.parkAfterMs())) return
         Log.i(TAG, "closing an unused page (${lastUrl ?: "blank"}), it reopens when used")
         resumeUrl = loadedUrl ?: lastUrl
         bridgeScriptId = null
+        mobileMetricsApplied = false
+        consoleListeningCore = null
         park()
     }
 
@@ -140,10 +168,18 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     override fun dropAfterCrash() {
         if (state == State.READY) resumeUrl = loadedUrl ?: lastUrl
         bridgeScriptId = null
+        mobileMetricsApplied = false
+        consoleListeningCore = null
         super.dropAfterCrash()
     }
 
+    override fun onProcessFailed(kind: Int) {
+        if (kind == 0 || kind == 1) main.post { view.client.onRenderProcessGone(view, RenderProcessGoneDetail()) }
+    }
+
     override fun setup(core: Pointer) {
+        mobileMetricsApplied = false
+        consoleListeningCore = null
         Com.getPtr(core, 3)?.let { settings ->
             // Read the engine default before an extension's per-WebView override is applied.
             Com.query(settings, IID_SETTINGS2)?.let { s2 ->
@@ -155,7 +191,8 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             Com.putBool(settings, 18, false) // no Ctrl+wheel zoom
             Com.release(settings)
         }
-        view.jcefSettings().userAgent?.let { applyUserAgentNow(core, it) }
+        val customUa = view.jcefSettings().userAgent
+        if (customUa != null) applyUserAgentNow(core, customUa)
         Com.call(core, 57, WString("*"), CONTEXT_ALL)
         on(core, 7, IID_NAVIGATION_STARTING) { _, a -> if (a != null) onNavigationStarting(a) }
         on(core, 9, IID_CONTENT_LOADING) { _, _ -> onContentLoading(core) }
@@ -163,20 +200,21 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             val url = source(core) ?: return@on
             if (url == "about:blank") return@on
             lastUrl = url
-            main.post { view.client.doUpdateVisitedHistory(view, url, false) }
+            val displayUrl = publicUrl(url)
+            main.post { view.client.doUpdateVisitedHistory(view, displayUrl, false) }
         }
         on(core, 15, IID_NAVIGATION_COMPLETED) { _, a -> if (a != null) onNavigationCompleted(core, a) }
         on(core, 21, IID_SCRIPT_DIALOG) { _, a -> if (a != null) onScriptDialog(a) }
-        on(core, 25, IID_PROCESS_FAILED) { _, a ->
-            val kind = a?.let { Com.getInt(it, 3) } ?: -1
-            if (kind == 0) rt.post { rt.onBrowserProcessExited() }
-            if (kind == 0 || kind == 1) main.post { view.client.onRenderProcessGone(view, RenderProcessGoneDetail()) }
-        }
+        // camera, microphone, location, notifications, clipboard...: a page in the app (an extension's page, a check, an advert inside one) never gets them,
+        // and nobody is asked (Windows asked the user whether CloudStream may use the camera). PermissionRequested args: put_State(7) = DENY (2)
+        on(core, 23, IID_PERMISSION_REQUESTED) { _, a -> if (a != null) { Com.call(a, 7, 2); Log.i(TAG, "a page asked for permission ${Com.getInt(a, 4) ?: -1}: denied") } }
         on(core, 44, IID_NEW_WINDOW) { _, a ->
             if (a == null) return@on
             val url = Com.getString(a, 3)
             Com.putBool(a, 6, true)
-            if (!url.isNullOrEmpty()) main.post { handlePopup(url) }
+            val gesture = Com.getBool(a, 8)
+            if (!url.isNullOrEmpty() && (gesture || view.jcefSettings().jsOpenWindows) &&
+                view.networkGuard?.invoke(url) != false) main.post { handlePopup(url, gesture) }
         }
         on(core, 46, IID_TITLE_CHANGED) { _, _ ->
             val t = Com.getString(core, 48)
@@ -193,44 +231,68 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             on(c14, 106, IID_CERTIFICATE_ERROR) { _, a -> if (a != null) onCertificateError(a) }
             Com.release(c14)
         }
-        if (overridesConsole()) listenToConsole(core)
+        ensureConsoleListener(core)
         installBridgeScript(core)
+        installDocumentStartScripts(core)
         devTools(core, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")
-        val ua = view.jcefSettings().getUserAgentString()
-        if (ua.contains("Mobile") || ua.contains("Android")) {
-            val (w, h) = hiddenSize()
-            val scale = screenScale()
-            devTools(
-                core, "Emulation.setDeviceMetricsOverride",
-                JSONObject().put("width", max(1, (w / scale).roundToInt())).put("height", max(1, (h / scale).roundToInt()))
-                    .put("deviceScaleFactor", scale).put("mobile", true).toString(),
-            )
+        if (customUa == null) {
+            syncDeviceMetrics(core, view.jcefSettings().getUserAgentString())
         }
     }
 
     // ------------------------------------------------------------------ navigation
 
-    override fun currentUrl(): String? = lastUrl
+    override fun currentUrl(): String? = lastUrl?.let(::publicUrl)
+
+    private fun publicUrl(url: String): String = inlinePage?.takeIf { it.documentUrl == url }?.dataUrl ?: url
+
+    /** Give inline HTML a fresh, intercepted origin for synchronous calls to its own Java bridge. */
+    private fun inlineHtml(url: String): InlineHtmlPage? = InlineHtmlPage.parse(url)
+
+    override fun pageBackground(argb: Int) = setPageBackground(argb)
+
+    internal fun recordProgrammatic(url: String) {
+        programmatic.add(WebViewUrlKey.canonicalize(url))
+    }
+
+    internal fun consumeProgrammatic(url: String): Boolean =
+        programmatic.remove(WebViewUrlKey.canonicalize(url))
+
+    internal fun recordPendingData(baseUrl: String, data: String, mime: String, encoding: String) {
+        pendingData[WebViewUrlKey.canonicalize(baseUrl)] = Triple(data, mime, encoding)
+    }
+
+    internal fun consumePendingData(url: String): Triple<String, String, String>? =
+        pendingData.remove(WebViewUrlKey.canonicalize(url))
 
     override fun load(url: String, headers: Map<String, String>, postData: ByteArray?) {
         if (destroyed) return
         if (debug) Log.i(TAG, "$id load $url (state $state)")
         if (originalUrl == null) originalUrl = url
-        loadedUrl = url
-        programmatic.add(url)
+        val inline = if (postData == null) inlineHtml(url) else null
+        val target = inline?.documentUrl ?: url
         withCore { core ->
             // a new page replaces the one a closed page would have reopened
             resumeUrl = null
-            navigate(core, url, headers, postData)
+            if (inline != null) inlinePage = inline
+            loadedUrl = target
+            recordProgrammatic(target)
+            navigate(core, target, headers, postData)
         }
     }
 
     override fun loadDataAt(baseUrl: String, data: String, mime: String, encoding: String) {
-        pendingData[baseUrl] = Triple(data, mime, encoding)
+        recordPendingData(baseUrl, data, mime, encoding)
         load(baseUrl, emptyMap(), null)
     }
 
-    override fun reload() = withPage { Com.call(it, 31) }
+    override fun reload() = withPage { core ->
+        screenParent?.let { parent ->
+            visibilityResetFor = null
+            fitInto(parent)
+        }
+        Com.call(core, 31)
+    }
     override fun stopLoading() {
         rt.post { if (isReady) core?.let { Com.call(it, 43) } }
     }
@@ -247,18 +309,50 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (o != null) devTools(core, "Storage.clearDataForOrigin", JSONObject().put("origin", o).put("storageTypes", "all").toString())
     }
 
-    override fun find(text: String) {}
+    override fun find(text: String) {
+        withPage { core ->
+            execute(core, WebViewFind.findScript(text)) { raw ->
+                val (active, count) = WebViewFind.parseResult(raw)
+                main.post { view.reportFind(active, count) }
+            }
+        }
+    }
+
+    override fun findNext(forward: Boolean) {
+        withPage { core ->
+            execute(core, WebViewFind.findNextScript(forward)) { raw ->
+                val (active, count) = WebViewFind.parseResult(raw)
+                main.post { view.reportFind(active, count) }
+            }
+        }
+    }
+
+    override fun clearMatches() {
+        withPage { core ->
+            execute(core, WebViewFind.clearMatchesScript()) { raw ->
+                val (active, count) = WebViewFind.parseResult(raw)
+                main.post { view.reportFind(active, count) }
+            }
+        }
+    }
 
     private fun onNavigationStarting(a: Pointer) {
         val url = Com.getString(a, 3) ?: return
         if (debug) Log.i(TAG, "$id navigation starting $url")
         if (url == "about:blank") return
+        view.networkGuard?.let { guard ->
+            if (url != inlinePage?.documentUrl && !guard(url)) {
+                Log.w(TAG, "$id navigation refused (an address of this PC or its network): ${url.take(120)}")
+                Com.putBool(a, 8, true)
+                return
+            }
+        }
         navigating = url
         val redirect = Com.getBool(a, 5)
-        if (!redirect && programmatic.remove(url)) return
-        if (!overridesOverrideUrl) return
+        if (!redirect && consumeProgrammatic(url)) return
+        if (destroyed || !overridesOverrideUrl) return
         val req = WebResourceRequestImpl(Uri.parse(url), "GET", emptyMap(), true, redirect, Com.getBool(a, 4))
-        if (onMainSync(5000, false) { view.client.shouldOverrideUrlLoading(view, req) }) Com.putBool(a, 8, true)
+        if (onMainSync(1500, false) { view.client.shouldOverrideUrlLoading(view, req) }) Com.putBool(a, 8, true)
     }
 
     private fun onContentLoading(core: Pointer) {
@@ -267,8 +361,9 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (url == "about:blank" && lastUrl == null) return
         lastUrl = url
         progress = 10
+        val displayUrl = publicUrl(url)
         main.post {
-            view.client.onPageStarted(view, url, null)
+            view.client.onPageStarted(view, displayUrl, null)
             view.chromeClient?.onProgressChanged(view, 10)
         }
     }
@@ -294,32 +389,21 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (url == "about:blank" && lastUrl == null) return
         lastUrl = url
         progress = 100
+        val displayUrl = publicUrl(url)
         // the cookies the page has just set are in the jar before onPageFinished: logins look for their cookie there (FebBox `ui` in
         // StreamPlay / CineStream)
         rt.pullCookies {
             main.post {
                 view.chromeClient?.onProgressChanged(view, 100)
-                view.client.onPageCommitVisible(view, url)
-                view.client.onPageFinished(view, url)
+                view.client.onPageCommitVisible(view, displayUrl)
+                view.client.onPageFinished(view, displayUrl)
             }
         }
         execute(core, "document.documentElement.scrollHeight") { v -> contentHeight = v.toDoubleOrNull()?.toInt() ?: 0 }
     }
 
-    private fun handlePopup(targetUrl: String) {
-        val settings = view.jcefSettings()
-        val chrome = view.chromeClient
-        if (settings.multipleWindows && chrome != null) {
-            val transport = view.WebViewTransport()
-            val handler = object : Handler(Looper.getMainLooper()) {
-                override fun handleMessage(msg: Message) {
-                    val newView = transport.getWebView() ?: return
-                    newView.loadUrl(targetUrl)
-                }
-            }
-            val msg = handler.obtainMessage(0, transport)
-            if (chrome.onCreateWindow(view, false, true, msg)) return
-        }
+    private fun handlePopup(targetUrl: String, gesture: Boolean) {
+        if (view.dispatchPopup(targetUrl, gesture)) return
         // the page opened it (window.open): it replaces the page, as on Android (shouldOverrideUrlLoading is asked), but is not a page the
         // extension asked for
         withCore { core -> navigate(core, targetUrl, emptyMap(), null) }
@@ -340,9 +424,25 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         val request = Com.getPtr(a, 3) ?: return
         try {
             val url = Com.getString(request, 3) ?: return
-            if (url.startsWith(JsBridge.ORIGIN)) {
+            val inline = inlinePage
+            if (inline != null && url == inline.documentUrl) {
+                respond(a, 200, "OK", mapOf("Content-Type" to inline.contentType), inline.bytes)
+                return
+            }
+            if (inline != null && (lastUrl == inline.documentUrl || navigating == inline.documentUrl) && inline.isBridgeRequest(url, id)) {
+                bridgeCall(a, request, inline.toCanonicalBridgeUrl(url))
+                return
+            }
+            if (url.startsWith("${JsBridge.ORIGIN}/$id/")) {
                 bridgeCall(a, request, url)
                 return
+            }
+            view.networkGuard?.let { guard ->
+                if (!guard(url)) {
+                    Log.w(TAG, "$id request refused (an address of this PC or its network): ${url.take(120)}")
+                    respond(a, 403, "Blocked", emptyMap(), null)
+                    return
+                }
             }
             val context = Com.getInt(a, 7) ?: CONTEXT_ALL
             val settings = view.jcefSettings()
@@ -351,44 +451,65 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
                 return
             }
             if (context == CONTEXT_DOCUMENT) {
-                pendingData.remove(url)?.let { (data, mime, enc) ->
-                    respond(a, 200, "OK", mapOf("Content-Type" to "$mime; charset=$enc"), data.toByteArray(charset(enc)))
+                consumePendingData(url)?.let { (data, mime, enc) ->
+                    val decoded = WebViewDataPayload.decode(data, mime, enc)
+                    respond(a, 200, "OK", mapOf("Content-Type" to decoded.contentType), decoded.bytes)
                     return
                 }
             }
             if (overridesLoadResource) main.post { view.client.onLoadResource(view, url) }
-            if (!overridesIntercept) return
+            val swClient = ServiceWorkerController.currentClient()
+            if (!overridesIntercept && swClient == null) return
             val req = WebResourceRequestImpl(
                 Uri.parse(url), Com.getString(request, 5) ?: "GET", requestHeaders(request), context == CONTEXT_DOCUMENT && url == navigating, false, false,
             )
             val deferral = Com.getPtr(a, 6) ?: return
             Com.addRef(a)
-            interceptExecutor.execute {
-                val response = try {
-                    view.client.shouldInterceptRequest(view, req)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
-                    null
-                }
-                val body = response?.let { r -> runCatching { r.getData()?.use { it.readBytes() } }.getOrNull() }
-                rt.post {
-                    try {
-                        if (response != null) {
-                            val headers = LinkedHashMap(response.getResponseHeaders() ?: emptyMap())
-                            val mime = response.getMimeType() ?: "text/plain"
-                            if (headers.keys.none { it.equals("Content-Type", true) }) {
-                                headers["Content-Type"] = response.getEncoding()?.let { "$mime; charset=$it" } ?: mime
-                            }
-                            if (headers.keys.none { it.equals("Access-Control-Allow-Origin", true) }) headers["Access-Control-Allow-Origin"] = "*"
-                            val status = response.getStatusCode().takeIf { it in 100..599 } ?: 200
-                            respond(a, status, response.getReasonPhrase() ?: "OK", headers, body ?: ByteArray(0))
+            val dispatched = runCatching {
+                interceptExecutor.execute {
+                    val clientResponse = if (overridesIntercept) {
+                        try {
+                            view.client.shouldInterceptRequest(view, req)
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                            null
                         }
-                    } finally {
-                        Com.call(deferral, 3)
-                        Com.release(deferral)
-                        Com.release(a)
+                    } else {
+                        null
+                    }
+                    val response = clientResponse ?: swClient?.let { sw ->
+                        try {
+                            sw.shouldInterceptRequest(req)
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "ServiceWorkerClient.shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                            null
+                        }
+                    }
+                    val body = response?.let { r -> runCatching { r.getData()?.use { it.readBytes() } }.getOrNull() }
+                    rt.post {
+                        try {
+                            if (response != null) {
+                                val headers = LinkedHashMap(response.getResponseHeaders() ?: emptyMap())
+                                val mime = response.getMimeType() ?: "text/plain"
+                                if (headers.keys.none { it.equals("Content-Type", true) }) {
+                                    headers["Content-Type"] = response.getEncoding()?.let { "$mime; charset=$it" } ?: mime
+                                }
+                                if (headers.keys.none { it.equals("Access-Control-Allow-Origin", true) }) headers["Access-Control-Allow-Origin"] = "*"
+                                val status = response.getStatusCode().takeIf { it in 100..599 } ?: 200
+                                respond(a, status, response.getReasonPhrase() ?: "OK", headers, body ?: ByteArray(0))
+                            }
+                        } finally {
+                            Com.call(deferral, 3)
+                            Com.release(deferral)
+                            Com.release(a)
+                        }
                     }
                 }
+            }.isSuccess
+            if (!dispatched) {
+                Com.call(deferral, 3)
+                Com.release(deferral)
+                Com.release(a)
             }
         } finally {
             Com.release(request)
@@ -485,13 +606,13 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         }
     }
 
-    private fun overridesConsole(): Boolean {
-        val c = view.chromeClient ?: return false
-        return try {
-            c.javaClass.getMethod("onConsoleMessage", ConsoleMessage::class.java).declaringClass != WebChromeClient::class.java
-        } catch (_: NoSuchMethodException) {
-            false
-        }
+    internal fun overridesConsole(): Boolean = WebChromeClientCompat.overridesConsoleMessage(view.chromeClient)
+
+    internal fun ensureConsoleListener(core: Pointer) {
+        if (consoleListeningCore === core || !overridesConsole()) return
+        consoleListeningCore = core
+        consoleListenerInstallerForTest?.let { it(core); return }
+        listenToConsole(core)
     }
 
     private fun listenToConsole(core: Pointer) {
@@ -539,10 +660,53 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         if (state != State.NONE) withCore { installBridgeScript(it) }
     }
 
+    override fun addDocumentStartScript(script: String, allowedOriginRules: Set<String>): () -> Unit {
+        val key = docScriptSerial.incrementAndGet()
+        val wrapped = WebViewBackend.wrapDocumentStartScript(script, allowedOriginRules)
+        docScripts[key] = wrapped
+        if (state != State.NONE) withCore { registerDocumentStartScript(it, key, wrapped) }
+        return {
+            docScripts.remove(key)
+            val nativeId = docScriptNativeIds.remove(key)
+            if (nativeId != null && state != State.NONE) {
+                withCore { core -> Com.call(core, 28, WString(nativeId)) }
+            }
+        }
+    }
+
+    override fun setAudioMuted(muted: Boolean) {
+        audioMuted = muted
+    }
+
+    override fun isAudioMuted(): Boolean = audioMuted
+
+    private fun installDocumentStartScripts(core: Pointer) {
+        docScriptNativeIds.clear()
+        for ((key, wrapped) in docScripts) {
+            registerDocumentStartScript(core, key, wrapped)
+        }
+    }
+
+    private fun registerDocumentStartScript(core: Pointer, key: Int, wrapped: String) {
+        if (!docScripts.containsKey(key)) return
+        val handler = com.lagradost.desktop.runtime.web.wv2.ComObject.completed(IID_ADD_SCRIPT_DONE) { hr, result ->
+            if (Com.ok(hr)) {
+                val nativeId = result?.getWideString(0) ?: return@completed
+                if (docScripts.containsKey(key)) {
+                    docScriptNativeIds[key] = nativeId
+                } else {
+                    Com.call(core, 28, WString(nativeId))
+                }
+            }
+        }
+        Com.call(core, 27, WString(wrapped), handler.pointer)
+        handler.releaseOwn()
+    }
+
     private fun installBridgeScript(core: Pointer) {
         bridgeScriptId?.let { Com.call(core, 28, WString(it)) }
         bridgeScriptId = null
-        val script = JsBridge.script(id, jsInterfaces) ?: return
+        val script = JsBridge.script(id, jsInterfaces, InlineHtmlPage.HOST_SUFFIX) ?: return
         val handler = com.lagradost.desktop.runtime.web.wv2.ComObject.completed(IID_ADD_SCRIPT_DONE) { hr, result ->
             if (Com.ok(hr)) bridgeScriptId = result?.getWideString(0)
         }
@@ -550,7 +714,7 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         handler.releaseOwn()
     }
 
-    private fun bridgeCall(a: Pointer, request: Pointer, url: String) {
+    internal fun bridgeCall(a: Pointer, request: Pointer, url: String, executor: Executor = bridgeExecutor) {
         lastActivity = System.currentTimeMillis()
         val (name, method) = JsBridge.target(url)
         val body = Com.getPtr(request, 7)?.let { stream ->
@@ -562,10 +726,32 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         } ?: ""
         val deferral = Com.getPtr(a, 6) ?: return
         Com.addRef(a)
-        bridgeExecutor.execute {
-            val answer = JsBridge.invoke(jsInterfaces, name, method, body).toByteArray(Charsets.UTF_8)
-            rt.post {
-                respond(a, 200, "OK", mapOf("Content-Type" to "application/json; charset=utf-8", "Access-Control-Allow-Origin" to "*"), answer)
+        val dispatchResult = runCatching {
+            executor.execute {
+                val answer = JsBridge.invoke(jsInterfaces, name, method, body).toByteArray(Charsets.UTF_8)
+                rt.post {
+                    try {
+                        respond(a, 200, "OK", mapOf("Content-Type" to "application/json; charset=utf-8", "Access-Control-Allow-Origin" to "*"), answer)
+                    } finally {
+                        Com.call(deferral, 3)
+                        Com.release(deferral)
+                        Com.release(a)
+                    }
+                }
+            }
+        }
+        if (dispatchResult.isFailure) {
+            val err = dispatchResult.exceptionOrNull()
+            Log.w(TAG, "$id bridgeExecutor rejected $name.$method: ${err?.message ?: err?.javaClass?.simpleName}")
+            try {
+                respond(
+                    a,
+                    503,
+                    "Service Unavailable",
+                    mapOf("Content-Type" to "application/json; charset=utf-8", "Access-Control-Allow-Origin" to "*"),
+                    BRIDGE_SATURATED_BODY,
+                )
+            } finally {
                 Com.call(deferral, 3)
                 Com.release(deferral)
                 Com.release(a)
@@ -607,21 +793,42 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         rt.post { if (isReady) core?.let { applyUserAgentNow(it, ua) } }
     }
 
-    private fun applyUserAgentNow(core: Pointer, ua: String) {
-        val settings = Com.getPtr(core, 3) ?: return
-        Com.query(settings, IID_SETTINGS2)?.let { s2 ->
-            Com.call(s2, 22, WString(ua))
-            Com.release(s2)
+    internal fun applyUserAgentNow(core: Pointer, ua: String) {
+        Com.getPtr(core, 3)?.let { settings ->
+            Com.query(settings, IID_SETTINGS2)?.let { s2 ->
+                Com.call(s2, 22, WString(ua))
+                Com.release(s2)
+            }
+            Com.release(settings)
         }
-        Com.release(settings)
+        devTools(core, "Emulation.setUserAgentOverride", BrowserIdentity.userAgentOverrideParams(ua).toString())
+        syncDeviceMetrics(core, ua)
+    }
+
+    private fun syncDeviceMetrics(core: Pointer, ua: String) {
+        if (BrowserIdentity.isMobileUserAgent(ua)) {
+            val (w, h) = hiddenSize()
+            val scale = screenScale()
+            devTools(
+                core,
+                "Emulation.setDeviceMetricsOverride",
+                BrowserIdentity.deviceMetricsOverrideParams(w, h, scale, mobile = true).toString(),
+            )
+            mobileMetricsApplied = true
+        } else if (mobileMetricsApplied) {
+            devTools(core, "Emulation.clearDeviceMetricsOverride")
+            mobileMetricsApplied = false
+        }
     }
 
     override fun layoutChanged() {
-        if (screenParent != null) return
+        if (destroyed || screenParent != null) return
         rt.post {
+            if (destroyed || screenParent != null) return@post
             val window = host ?: return@post
+            if (!rt.isWindow(window)) return@post
             val (w, h) = hiddenSize()
-            User32.INSTANCE.MoveWindow(window, 0, 0, max(1, w), max(1, h), false)
+            rt.moveWindow(window, 0, 0, max(1, w), max(1, h), false)
         }
     }
 
@@ -640,8 +847,14 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
     override fun destroy() {
         if (destroyed) return
         destroyed = true
+        programmatic.clear()
+        pendingData.clear()
+        inlinePage = null
+        consoleListeningCore = null
         screenParent = null
-        host?.let { rt.park(it) }
+        visibilityResetFor = null
+        // Never call SetParent synchronously on the caller's thread (can deadlock with the webview2 STA):
+        // close() runs on the webview2 thread and destroys the host window safely there.
         close()
     }
 
@@ -650,9 +863,64 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
         val window = host ?: return
         val r = WinDef.RECT()
         User32.INSTANCE.GetClientRect(parent, r)
-        User32.INSTANCE.MoveWindow(window, 0, 0, max(1, r.right - r.left), max(1, r.bottom - r.top), true)
-        controller?.let { Com.call(it, 23) }
+        val w = max(1, r.right - r.left)
+        val h = max(1, r.bottom - r.top)
+        User32.INSTANCE.MoveWindow(window, 0, 0, w, h, true)
+        onHostResized()
+        controller?.let { c ->
+            // Moving a WebView2 host out of the off-screen parking window can leave Chromium's
+            // DirectComposition surface stuck on DefaultBackgroundColor until visibility toggles
+            // at a real non-zero size.
+            if (w > 1 && h > 1 && visibilityResetFor != parent) {
+                visibilityResetFor = parent
+                Com.putBool(c, 4, false)
+                Com.putBool(c, 4, true)
+            }
+            Com.call(c, 23)
+        }
     }
+
+    private fun attachToScreen(parent: WinDef.HWND) {
+        val window = host ?: return
+        if (destroyed || screenParent != parent) return
+        visibilityResetFor = null
+        User32.INSTANCE.SetParent(window, parent)
+        User32.INSTANCE.ShowWindow(window, 4) // SW_SHOWNOACTIVATE
+        fitInto(parent)
+        // Follow-up sync in case SwingPanel laid out the Canvas right after addNotify()
+        rt.postDelayed(150) { if (!destroyed && screenParent == parent) fitInto(parent) }
+    }
+
+    /** Moves [window] back to the hidden parking window on the WebView2 STA thread, or recovers if the parent Canvas already destroyed it */
+    internal fun detachHost(window: WinDef.HWND) {
+        if (destroyed || screenParent != null || host !== window) return
+        if (rt.park(window)) {
+            val (w, h) = hiddenSize()
+            rt.moveWindow(window, 0, 0, max(1, w), max(1, h), false)
+            return
+        }
+        if (!destroyed && !rt.isWindow(window)) {
+            Log.i(TAG, "$id host window destroyed during detach; will reopen on next use")
+            resumeUrl = loadedUrl ?: lastUrl
+            resuming = false
+            afterResume.clear()
+            bridgeScriptId = null
+            mobileMetricsApplied = false
+            consoleListeningCore = null
+            rt.forgetHost(window)
+            host = null
+            park()
+        }
+    }
+
+    internal fun setHostForTest(hwnd: WinDef.HWND?) { host = hwnd }
+    internal fun hostForTest(): WinDef.HWND? = host
+    internal fun setScreenParentForTest(parent: WinDef.HWND?) { screenParent = parent }
+    internal fun setUrlsForTest(loaded: String?, last: String?) { loadedUrl = loaded; lastUrl = last }
+    internal fun resumeUrlForTest(): String? = resumeUrl
+    internal fun setPageFlagsForTest(bridgeId: String?, mobileMetrics: Boolean) { bridgeScriptId = bridgeId; mobileMetricsApplied = mobileMetrics }
+    internal fun bridgeScriptIdForTest(): String? = bridgeScriptId
+    internal fun mobileMetricsAppliedForTest(): Boolean = mobileMetricsApplied
 
     /** The AWT component that shows the page: a heavyweight canvas whose window becomes the parent of the page's window */
     private inner class Canvas : java.awt.Canvas() {
@@ -666,19 +934,18 @@ internal class WebView2Engine(private val view: WebView) : Wv2Browser(), WebView
             screenParent = parent
             wasOnScreen = true
             lastActivity = System.currentTimeMillis()
-            withPage { _ ->
-                val window = host ?: return@withPage
-                if (screenParent != parent) return@withPage
-                User32.INSTANCE.SetParent(window, parent)
-                fitInto(parent)
-            }
+            withPage { _ -> attachToScreen(parent) }
         }
 
         override fun removeNotify() {
             screenParent = null
-            // back into the hidden window before this canvas' window is destroyed (that would destroy the page's window with it)
-            host?.let { rt.park(it) }
-            layoutChanged()
+            visibilityResetFor = null
+            // Never call SetParent synchronously on the AWT EDT (can deadlock with the webview2 STA):
+            // park asynchronously on the webview2 thread and recover via resumeUrl if Windows destroyed the host first.
+            val window = host
+            if (!destroyed && window != null) {
+                rt.post { detachHost(window) }
+            }
             super.removeNotify()
         }
 

@@ -61,6 +61,8 @@ internal object Com {
         return if (ok(call(p, index, *args, ref))) ref.value else null
     }
 
+    @Volatile internal var freeCoTaskMemForTest: ((Pointer) -> Unit)? = null
+
     /** A method with one LPWSTR out parameter after [args] (freed here) */
     fun getString(p: Pointer, index: Int, vararg args: Any?): String? {
         val ref = PointerByReference()
@@ -69,7 +71,7 @@ internal object Com {
         return try {
             s.getWideString(0)
         } finally {
-            Ole32.INSTANCE.CoTaskMemFree(s)
+            freeCoTaskMemForTest?.invoke(s) ?: Ole32.INSTANCE.CoTaskMemFree(s)
         }
     }
 
@@ -117,10 +119,12 @@ internal object Com {
         val buffer = Memory(65536)
         val read = IntByReference()
         while (out.size() < limit) {
+            val toRead = minOf(65536, limit - out.size())
             read.value = 0
-            val hr = call(stream, 3, buffer, 65536, read)
+            val hr = call(stream, 3, buffer, toRead, read)
             if (hr < 0 || read.value <= 0) break
-            out.write(buffer.getByteArray(0, read.value))
+            val count = minOf(read.value, toRead)
+            out.write(buffer.getByteArray(0, count))
             if (hr == 1) break // S_FALSE: end of the stream
         }
         return out.toByteArray()
@@ -159,6 +163,8 @@ internal class ComObject private constructor(private val iid: Guid.GUID) {
         private const val TAG = "WebView2"
         private val live = ConcurrentHashMap.newKeySet<ComObject>()
         private val IUNKNOWN = Com.iid("00000000-0000-0000-C000-000000000046")
+
+        internal fun liveCountForTest(): Int = live.size
 
         /** An event handler: [block] gets (sender, args), both only valid during the call */
         fun event(iid: Guid.GUID, block: (sender: Pointer?, args: Pointer?) -> Unit): ComObject = ComObject(iid).apply {

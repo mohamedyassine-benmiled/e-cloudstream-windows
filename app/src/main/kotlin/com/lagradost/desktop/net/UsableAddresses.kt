@@ -13,13 +13,15 @@ import java.net.NetworkInterface
  * So: when the machine has no globally routable IPv6 address, the IPv6 addresses of a host that also has IPv4 ones are left out.
  */
 object UsableAddresses {
-    private const val CHECK_EVERY_MS = 15_000L
+    private const val CHECK_EVERY_MS = 60_000L
 
     @Volatile
     private var checkedAt = 0L
 
     @Volatile
     private var hasIpv6 = true
+
+    private val ipv6Checking = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** A chosen DNS-over-HTTPS service that failed this many names in a row (and the system DNS knew them) is taken for down */
     private const val DOH_MISSES_TO_DOWN = 2
@@ -57,42 +59,72 @@ object UsableAddresses {
     }
 
     /**
-     * [resolve], and when the resolvers say nothing useful (no such host, or the "unspecified" address 0.0.0.0 / `::` that filtering DNS services give for
-     * a host they block) a second opinion from public resolvers, see [PublicDns]. A name that nobody knows still fails with the first error.
+     * [resolve], and when the resolvers say nothing useful (no such host, the "unspecified" address 0.0.0.0 / `::`, or every
+     * returned address is quarantined / a detected ISP DNS sinkhole) asks public resolvers for a second opinion, see [PublicDns].
+     * A name that nobody knows still fails with the first error.
      */
+    internal var publicLookup: (String) -> List<InetAddress> = { PublicDns.lookup(it) }
+    internal var publicDnsEnabled: () -> Boolean = { PublicDns.enabled }
+
     private fun resolveOrAskPublic(delegate: Dns, hostname: String): List<InetAddress> {
         val plainName = hostname != "localhost" && ':' !in hostname && !IPV4_LITERAL.matches(hostname) && '.' in hostname
         val found = try {
             resolve(delegate, hostname)
         } catch (e: java.net.UnknownHostException) {
-            if (!plainName || !PublicDns.enabled) throw e
-            return PublicDns.lookup(hostname).ifEmpty { throw e }
+            if (!plainName || !publicDnsEnabled()) throw e
+            return publicLookup(hostname).ifEmpty { throw e }
         }
-        if (plainName && found.isNotEmpty() && found.all { it.isAnyLocalAddress } && PublicDns.enabled) {
-            PublicDns.lookup(hostname).let { if (it.isNotEmpty()) return it }
+        val effective = if (found.any { it is Inet6Address } && found.any { it is Inet4Address } && !ipv6Usable()) {
+            found.filter { it is Inet4Address }
+        } else {
+            found
         }
-        return found
+        val poisonedOrBlocked = effective.all { it.isAnyLocalAddress } ||
+            Quarantine.allBad(hostname, effective) ||
+            effective.any { Quarantine.isSinkhole(it) } ||
+            (Quarantine.hasRecentConnectFailure(hostname) && effective.any { Quarantine.isBad(hostname, it) })
+        if (plainName && effective.isNotEmpty() && publicDnsEnabled() && poisonedOrBlocked) {
+            val alt = publicLookup(hostname)
+            val cleanAlt = alt.filterNot { Quarantine.isBadOrSinkhole(hostname, it) }
+            if (cleanAlt.isNotEmpty()) {
+                val foundIps = effective.mapTo(HashSet()) { it.hostAddress }
+                val freshAlt = cleanAlt.filterNot { it.hostAddress in foundIps }
+                if (freshAlt.isNotEmpty()) {
+                    android.util.Log.i("UsableAddresses", "$hostname: system DNS returned unreachable/sinkholed ${effective.joinToString { it.hostAddress ?: "?" }}, using public DNS ${freshAlt.joinToString { it.hostAddress ?: "?" }}")
+                    return freshAlt + effective.filterNot { Quarantine.isBadOrSinkhole(hostname, it) }
+                }
+            }
+        }
+        return effective
     }
 
     fun wrap(delegate: Dns): Dns = object : Dns {
         override fun lookup(hostname: String): List<InetAddress> {
-            var all = resolveOrAskPublic(delegate, hostname)
-            if (all.any { it is Inet6Address } && all.any { it is Inet4Address } && !ipv6Usable()) all = all.filter { it is Inet4Address }
+            // a name that is no host name ("*.m4uplay.*": an extractor's address pattern used as an address) makes the SecurityManager's permission check
+            // throw IllegalArgumentException, which is no IOException: OkHttp rethrew it on its dispatcher thread and it ended in crash.log
+            val all = try { resolveOrAskPublic(delegate, hostname) } catch (e: IllegalArgumentException) { throw java.net.UnknownHostException("$hostname is not a host name") }
             // addresses that just failed (see Quarantine) are tried last
-            return if (all.size > 1) all.sortedBy { if (Quarantine.isBad(hostname, it)) 1 else 0 } else all
+            return if (all.size > 1) all.sortedBy { if (Quarantine.isBadOrSinkhole(hostname, it)) 1 else 0 } else all
         }
     }
 
     private fun ipv6Usable(): Boolean {
         val now = System.currentTimeMillis()
         if (now - checkedAt < CHECK_EVERY_MS) return hasIpv6
-        hasIpv6 = runCatching {
-            NetworkInterface.getNetworkInterfaces().asSequence()
-                .filter { it.isUp && !it.isLoopback }
-                .flatMap { it.inetAddresses.asSequence() }
-                .any { a -> a is Inet6Address && isGlobal(a) }
-        }.getOrDefault(true)
-        checkedAt = now
+        // Coalesce concurrent checks during Home/Search bursts so we don't spawn a thundering herd of GetAdaptersAddresses calls.
+        if (!ipv6Checking.compareAndSet(false, true)) return hasIpv6
+        try {
+            if (System.currentTimeMillis() - checkedAt < CHECK_EVERY_MS) return hasIpv6
+            hasIpv6 = runCatching {
+                NetworkInterface.getNetworkInterfaces().asSequence()
+                    .filter { it.isUp && !it.isLoopback }
+                    .flatMap { it.inetAddresses.asSequence() }
+                    .any { a -> a is Inet6Address && isGlobal(a) }
+            }.getOrDefault(true)
+            checkedAt = System.currentTimeMillis()
+        } finally {
+            ipv6Checking.set(false)
+        }
         return hasIpv6
     }
 

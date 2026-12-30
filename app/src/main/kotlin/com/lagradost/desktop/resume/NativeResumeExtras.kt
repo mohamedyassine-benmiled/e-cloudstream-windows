@@ -14,23 +14,35 @@ object NativeResumeExtras {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val state = MutableStateFlow<List<NativeResumeShelf>>(emptyList())
     val shelves = state.asStateFlow()
+    /** Finding new episodes reads the whole account list: coming back to Home does not repeat it more often than this. */
+    private const val REFRESH_EVERY_MS = 10 * 60_000L
+    private var fetchedAt: Long? = null
+    private var shownFor: Pair<Long, String>? = null
     private val loading = ConcurrentHashMap.newKeySet<ResumeSourceKey>()
 
     init {
         scope.launch {
-            combine(NativeResumeBridge.changes, DataStoreHelper.selectedAccountNumberFlow) { revision, profile -> revision to profile }
-                .collectLatest { (revision, _) ->
-                    state.value = emptyList()
+            combine(NativeResumeBridge.changes, DataStoreHelper.selectedAccountNumberFlow, NativeContinueWatching.refreshes) { revision, _, _ -> revision }
+                .collectLatest { revision ->
                     val profile = DataStoreHelper.currentAccount
+                    val target = revision to profile
+                    val fresh = fetchedAt?.let { System.nanoTime() - it < REFRESH_EVERY_MS * 1_000_000 } == true
+                    if (shownFor == target && fresh && state.value.none { it.error != null }) return@collectLatest
+                    // Another account, profile or extension: its rows go at once. A plain refresh, also one that is called off, keeps them.
+                    if (shownFor != target) state.value = emptyList()
+                    shownFor = target
+                    fetchedAt = null
                     val owners = NativeResumeBridge.registeredSources().filter {
                         loaded(it) && NativeResumeBridge.supports(it, ResumeCapability.NEW_EPISODES)
                     }
                     // Bound concurrency without allowing one provider to suppress another provider's row.
                     for (owner in owners) {
-                        val shelf = fetch(owner, profile, revision)
+                        val shelf = fetch(owner, profile, revision).copy(revision = revision)
                         if (revision == NativeResumeBridge.changes.value && profile == DataStoreHelper.currentAccount)
-                            state.update { it + shelf }
+                            state.update { old -> old.filterNot { it.owner == owner } + refreshedShelf(old.firstOrNull { it.owner == owner }, shelf) }
                     }
+                    state.update { old -> old.filter { it.owner in owners } }
+                    fetchedAt = System.nanoTime()
                 }
         }
     }
@@ -70,7 +82,7 @@ object NativeResumeExtras {
             val revision = NativeResumeBridge.changes.value
             val profile = DataStoreHelper.currentAccount
             if (old.context?.profileId != profile) return
-            val next = fetch(owner, profile, revision, old)
+            val next = fetch(owner, profile, revision, old).copy(revision = revision)
             if (revision == NativeResumeBridge.changes.value && profile == DataStoreHelper.currentAccount)
                 state.update { shelves -> shelves.map { if (it === old) next else it } }
         } finally { loading.remove(owner) }
@@ -78,11 +90,18 @@ object NativeResumeExtras {
 
     fun hide(card: RemoteResumeCard) { state.update { shelves -> shelves.map { it.copy(cards = it.cards.filterNot { c -> c.request == card.request }) } } }
 
-    suspend fun titleProgress(provider: String, detailUrl: String): RemoteTitleProgress? {
+    private fun titleSource(provider: String): ResumeSourceKey? {
         val plugin = APIHolder.getApiFromNameNull(provider)?.sourcePlugin ?: return null
-        val owner = NativeResumeBridge.registeredSources().singleOrNull {
+        return NativeResumeBridge.registeredSources().singleOrNull {
             it.providerId == provider && it.pluginId == plugin && NativeResumeBridge.supports(it, ResumeCapability.TITLE_PROGRESS)
-        } ?: return null
+        }
+    }
+
+    /** False for ordinary extensions: their title pages have nothing to ask for. */
+    fun offersTitleProgress(provider: String): Boolean = titleSource(provider) != null
+
+    suspend fun titleProgress(provider: String, detailUrl: String): RemoteTitleProgress? {
+        val owner = titleSource(provider) ?: return null
         val profile = DataStoreHelper.currentAccount
         val revision = NativeResumeBridge.changes.value
         val id = account(owner, profile) ?: return null

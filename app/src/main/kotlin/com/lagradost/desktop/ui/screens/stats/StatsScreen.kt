@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.screens.stats
 
+import com.lagradost.desktop.ui.fluent.cardSurface
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import androidx.compose.foundation.Canvas
@@ -8,6 +9,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -24,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +45,7 @@ import com.lagradost.desktop.ui.fluent.ButtonKind
 import com.lagradost.desktop.ui.fluent.EmptyState
 import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
+import com.lagradost.desktop.ui.fluent.lightShadow
 import com.lagradost.desktop.ui.fluent.FluentScrollbar
 import com.lagradost.desktop.ui.fluent.FluentShapes
 import com.lagradost.desktop.ui.fluent.Icons
@@ -49,6 +53,10 @@ import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.fluent.PageHeader
 import com.lagradost.desktop.ui.fluent.smoothWheel
 import com.lagradost.desktop.ui.shell.TopBarHeight
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
@@ -110,7 +118,7 @@ private fun compute(): Totals {
     return Totals(
         allMs = maxOf(logged, legacy), loggedMs = logged, todayMs = perDay[today] ?: 0L, weekMs = inLast(7), monthMs = inLast(30),
         activeDays = perDay.count { it.value > 0 }, streak = streak, titles = perTitle.size,
-        byType = weighted { listOf(it.type) }, genres = weighted { it.genres }, studios = weighted { it.studios }, people = weighted { it.people },
+        byType = weighted { listOf(typeShown(it.type, plural = true)) }, genres = weighted { it.genres }, studios = weighted { it.studios }, people = weighted { it.people },
         providers = weighted { listOf(it.api) },
         audio = weighted { listOfNotNull(langName(it.audioLang)) }, subs = weighted { listOfNotNull(langName(it.subLang)) },
         top = perTitle.entries.sortedByDescending { it.value }.mapNotNull { e -> snap.titles[e.key]?.let { it to e.value } }.take(10),
@@ -119,14 +127,41 @@ private fun compute(): Totals {
     )
 }
 
+internal fun formatStatsSummary(
+    allMs: Long,
+    weekMs: Long,
+    streakDays: Int,
+    titlesCount: Int,
+    topGenre: String?,
+    topTitle: String?,
+): String = buildString {
+    append("CloudStream Watch Stats\n")
+    append("All time: ").append(duration(allMs))
+    append(" · Last 7 days: ").append(duration(weekMs)).append('\n')
+    append("Streak: ").append(streakDays).append(if (streakDays == 1) " day" else " days")
+    append(" · Titles: ").append(titlesCount)
+    if (!topGenre.isNullOrBlank()) append("\nTop genre: ").append(topGenre)
+    if (!topTitle.isNullOrBlank()) append("\nMost watched: ").append(topTitle)
+}
+
 @Composable
 fun StatsScreen() {
+    val scope = rememberCoroutineScope()
     var version by remember { mutableStateOf(0) }
-    val t by produceState<Totals?>(null, version) { value = runCatching { compute() }.getOrNull() }
+    val t by produceState<Totals?>(null, version) {
+        // WatchLog.snapshot() and DataStoreHelper.getAllViewPositions() read disk/DataStore: keep them off the UI thread
+        value = try {
+            withContext(Dispatchers.IO) { compute() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
     val state = rememberLazyListState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        FluentScrollbar(state, TopBarHeight)
         val data = t
+        FluentScrollbar(state, TopBarHeight)
         LazyColumn(
             state = state, modifier = Modifier.fillMaxSize().smoothWheel(state),
             contentPadding = PaddingValues(start = 36.dp, end = 36.dp, top = TopBarHeight + 20.dp, bottom = 40.dp + com.lagradost.desktop.ui.shell.LocalDockInset.current),
@@ -134,11 +169,31 @@ fun StatsScreen() {
         ) {
             item(key = "head") {
                 PageHeader(
-                    "Stats", subtitle = "What you watched, in this app",
+                    "Stats", icon = Icons.Chart, tint = androidx.compose.ui.graphics.Color(0xFFFFA24C),
                     trailing = {
-                        if (data != null && data.loggedMs > 0) Button("Reset", {
-                            Overlays.message("Reset the stats?", "The diary of what you watched (this page) is cleared. Your library, history and tracker lists stay.", primary = "Reset", onPrimary = { WatchLog.reset(); version++ })
-                        }, kind = ButtonKind.Standard, icon = Icons.Delete, height = 34.dp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (data != null && data.allMs > 0) Button("Copy summary", {
+                                val text = formatStatsSummary(
+                                    allMs = data.allMs,
+                                    weekMs = data.weekMs,
+                                    streakDays = data.streak,
+                                    titlesCount = data.titles,
+                                    topGenre = data.genres.firstOrNull()?.first,
+                                    topTitle = data.top.firstOrNull()?.first?.name,
+                                )
+                                if (com.lagradost.desktop.DesktopPlatform.copyToClipboard(text)) {
+                                    com.lagradost.desktop.ui.Toasts.show("Stats summary copied", false)
+                                }
+                            }, kind = ButtonKind.Standard, icon = Icons.Copy, height = 34.dp)
+                            if (data != null && data.loggedMs > 0) Button("Reset", {
+                                Overlays.message("Reset the stats?", "The diary of what you watched (this page) is cleared. Your library, history and tracker lists stay.", primary = "Reset", onPrimary = {
+                                    scope.launch {
+                                        WatchLog.resetAsync()
+                                        version++
+                                    }
+                                })
+                            }, kind = ButtonKind.Standard, icon = Icons.Delete, height = 34.dp)
+                        }
                     },
                 )
             }
@@ -149,14 +204,16 @@ fun StatsScreen() {
             }
             item(key = "tiles") {
                 val wide = maxWidth >= 760.dp
+                val pageW = maxWidth
                 val tiles = listOf(
                     Triple("All time", duration(data.allMs), if (data.loggedMs < data.allMs) "includes what you watched before the diary" else "of video"),
                     Triple("Last 7 days", duration(data.weekMs), "${duration(data.todayMs)} today"),
-                    Triple("Last 30 days", duration(data.monthMs), "${data.activeDays} days watched"),
-                    Triple("Streak", "${data.streak} ${if (data.streak == 1) "day" else "days"}", "${data.titles} titles in the diary"),
+                    Triple("Last 30 days", duration(data.monthMs), "${data.activeDays} ${if (data.activeDays == 1) "day" else "days"} watched"),
+                    Triple("Streak", "${data.streak} ${if (data.streak == 1) "day" else "days"}", "${data.titles} ${if (data.titles == 1) "title" else "titles"} in the diary"),
                 )
-                if (wide) Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) { tiles.forEach { (a, b, c) -> Box(Modifier.weight(1f)) { Tile(a, b, c) } } }
-                else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { tiles.chunked(2).forEach { r -> Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) { r.forEach { (a, b, c) -> Box(Modifier.weight(1f)) { Tile(a, b, c) } } } } }
+                // the tiles are as tall as the tallest (a caption on two lines made the first one stick out)
+                if (wide) Row(Modifier.height(androidx.compose.foundation.layout.IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(14.dp)) { tiles.forEach { (a, b, c) -> Box(Modifier.weight(1f).fillMaxHeight()) { Tile(a, b, c, (pageW - 72.dp - 42.dp) / 4 - 36.dp) } } }
+                else Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { tiles.chunked(2).forEach { r -> Row(Modifier.height(androidx.compose.foundation.layout.IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) { r.forEach { (a, b, c) -> Box(Modifier.weight(1f).fillMaxHeight()) { Tile(a, b, c, (pageW - 72.dp - 12.dp) / 2 - 36.dp) } } } } }
             }
             item(key = "heat") { Card("Activity") { Heatmap(data.perDay, data.weekdays) } }
             item(key = "split") {
@@ -186,15 +243,19 @@ fun StatsScreen() {
 }
 
 @Composable
-private fun Tile(label: String, value: String, sub: String) {
+private fun Tile(label: String, value: String, sub: String, room: androidx.compose.ui.unit.Dp) {
     val c = Fluent.colors
     val shape = RoundedCornerShape(FluentShapes.card)
     Column(
-        Modifier.fillMaxWidth().clip(shape).background(c.card, shape).hairBorder(c.stroke, shape).padding(18.dp),
+        Modifier.fillMaxSize().lightShadow(shape).clip(shape).cardSurface(shape).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         FText(label, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1)
-        FText(value, style = Fluent.type.title, maxLines = 1)
+        // a long value ("24 Std. 46 Min.") is set smaller instead of being cut in a narrow card; in a wide card it keeps the size of the others
+        // ("37 h 48 min" was the one small number in a row of four at any width). [room] is the text width of the card, worked out by the
+        // page: the cards sit in a row of intrinsic height, which a BoxWithConstraints here cannot be measured in (the page came up empty)
+        val fits = value.length <= 10 || room >= 16.dp * value.length
+        FText(value, style = if (fits) Fluent.type.title else Fluent.type.subtitle, maxLines = 2)
         FText(sub, style = Fluent.type.caption, color = c.textTertiary, maxLines = 2)
     }
 }
@@ -204,7 +265,7 @@ private fun Card(title: String, content: @Composable () -> Unit) {
     val c = Fluent.colors
     val shape = RoundedCornerShape(FluentShapes.card)
     Column(
-        Modifier.fillMaxWidth().clip(shape).background(c.card, shape).hairBorder(c.stroke, shape).padding(18.dp),
+        Modifier.fillMaxWidth().lightShadow(shape).clip(shape).cardSurface(shape).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         FText(title, style = Fluent.type.bodyStrong, maxLines = 1)
@@ -242,7 +303,7 @@ private fun TitleRow(rank: Int?, t: WatchLog.Title, detail: String) {
         }
         Column(Modifier.weight(1f)) {
             FText(t.name, maxLines = 1)
-            FText(listOfNotNull(t.type.takeIf { it.isNotBlank() }, t.api.takeIf { it.isNotBlank() }).joinToString("  ·  "), style = Fluent.type.caption, color = c.textTertiary, maxLines = 1)
+            FText(listOfNotNull(typeShown(t.type, plural = false).takeIf { it.isNotBlank() }, t.api.takeIf { it.isNotBlank() }).joinToString("  ·  "), style = Fluent.type.caption, color = c.textTertiary, maxLines = 1)
         }
         FText(detail, style = Fluent.type.caption, color = c.textSecondary, maxLines = 1, softWrap = false)
     }
@@ -255,21 +316,41 @@ private fun Heatmap(perDay: Map<LocalDate, Long>, weekdays: LongArray) {
     val today = LocalDate.now(ZoneId.systemDefault())
     val max = (perDay.values.maxOrNull() ?: 1L).coerceAtLeast(1L)
     val accent = c.accent
-    val empty = c.control
+    // a day without watching: a faint tint of the text colour (the control colour is white on the white card of Light mode: the empty grid vanished)
+    val empty = c.text.copy(alpha = 0.08f)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
     // as many weeks as fit (a year at most)
     val weeks = ((maxWidth + 3.dp) / (15.dp + 3.dp)).toInt().coerceIn(12, 53)
-    val start = today.minusDays((today.dayOfWeek.value - 1).toLong()).minusWeeks((weeks - 1).toLong())
-    Canvas(Modifier.fillMaxWidth().height((15 + 3).dp * 7)) {
-        val gap = 3.dp.toPx()
-        val cell = 15.dp.toPx()
-        for (w in 0 until weeks) for (d in 0 until 7) {
+    // Precompute cell alpha intensities once outside Canvas draw so scrolling never allocates 371 LocalDate objects per frame.
+    val alphas = remember(perDay, weeks, today, max) {
+        val start = today.minusDays((today.dayOfWeek.value - 1).toLong()).minusWeeks((weeks - 1).toLong())
+        FloatArray(weeks * 7) { idx ->
+            val w = idx / 7
+            val d = idx % 7
             val day = start.plusWeeks(w.toLong()).plusDays(d.toLong())
-            if (day.isAfter(today)) continue
-            val ms = perDay[day] ?: 0L
-            val k = if (ms <= 0) 0f else 0.25f + 0.75f * (ms.toFloat() / max).coerceIn(0f, 1f)
-            val color = if (ms <= 0) empty else accent.copy(alpha = k)
-            drawRoundRect(color, Offset(w * (cell + gap), d * (cell + gap)), Size(cell, cell), CornerRadius(3.dp.toPx()))
+            if (day.isAfter(today)) -1f
+            else {
+                val ms = perDay[day] ?: 0L
+                if (ms <= 0L) 0f else 0.25f + 0.75f * (ms.toFloat() / max).coerceIn(0f, 1f)
+            }
+        }
+    }
+    // a wide window holds more than a year: the cells grow to fill the card (up to 22 dp) instead of stopping short of its right edge
+    val cellDp = ((maxWidth + 3.dp) / weeks - 3.dp).coerceIn(15.dp, 22.dp)
+    Canvas(Modifier.fillMaxWidth().height((cellDp + 3.dp) * 7)) {
+        val gap = 3.dp.toPx()
+        val cell = cellDp.toPx()
+        val corner = CornerRadius(gap)
+        val stride = cell + gap
+        for (w in 0 until weeks) {
+            val base = w * 7
+            val x = w * stride
+            for (d in 0 until 7) {
+                val k = alphas[base + d]
+                if (k < 0f) continue
+                val color = if (k == 0f) empty else accent.copy(alpha = k)
+                drawRoundRect(color, Offset(x, d * stride), Size(cell, cell), corner)
+            }
         }
     }
     }
@@ -277,4 +358,10 @@ private fun Heatmap(perDay: Map<LocalDate, Long>, weekdays: LongArray) {
     if (best != null) {
         FText("You watch the most on ${DayOfWeek.of(best + 1).getDisplayName(TextStyle.FULL, Locale.getDefault())}s", style = Fluent.type.caption, color = c.textSecondary, modifier = Modifier.padding(top = 4.dp))
     }
+}
+
+/** The diary keeps the type as the engine names it ("TvSeries", "AnimeMovie"): shown as the app names it elsewhere ("TV series", "Anime movie") */
+private fun typeShown(raw: String, plural: Boolean): String {
+    val t = runCatching { com.lagradost.cloudstream3.TvType.valueOf(raw) }.getOrNull() ?: return raw
+    return (if (plural) com.lagradost.desktop.ui.fluent.tvTypeName(t) else com.lagradost.desktop.ui.fluent.typeLabel(t)) ?: raw
 }

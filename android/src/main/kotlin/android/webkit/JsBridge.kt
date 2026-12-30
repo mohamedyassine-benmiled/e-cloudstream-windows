@@ -13,13 +13,17 @@ internal object JsBridge {
     const val ORIGIN = "https://cloudstream-bridge.invalid"
 
     private fun exposedMethods(obj: Any): List<String> =
-        obj.javaClass.methods.filter { it.isAnnotationPresent(JavascriptInterface::class.java) }.map { it.name }.distinct()
+        if (obj is RemoteBridge) obj.methods.keys.toList()
+        else obj.javaClass.methods.filter { it.isAnnotationPresent(JavascriptInterface::class.java) }.map { it.name }.distinct()
 
     /** The document-creation script for [interfaces] of the browser [browserId], null when there are none */
-    fun script(browserId: Any, interfaces: Map<String, Any>): String? {
+    fun script(browserId: Any, interfaces: Map<String, Any>, inlineHostSuffix: String? = InlineHtmlPage.HOST_SUFFIX): String? {
         if (interfaces.isEmpty()) return null
         val sb = StringBuilder("(function(){function __csCall(n,m,a){var x=new XMLHttpRequest();")
-        sb.append("x.open('POST','$ORIGIN/$browserId/'+encodeURIComponent(n)+'/'+encodeURIComponent(m),false);")
+        val origin = inlineHostSuffix?.let {
+            "(location.hostname.endsWith(${JSONObject.quote(it)})?location.origin+'/__cs_bridge':'$ORIGIN')"
+        } ?: "'$ORIGIN'"
+        sb.append("x.open('POST',$origin+'/$browserId/'+encodeURIComponent(n)+'/'+encodeURIComponent(m),false);")
         sb.append("x.send(JSON.stringify(Array.prototype.slice.call(a)));var r=JSON.parse(x.responseText||'{}');")
         sb.append("if(r.e)throw new Error(r.e);return r.v;}")
         for ((name, obj) in interfaces) {
@@ -40,6 +44,12 @@ internal object JsBridge {
     /** Invokes a @JavascriptInterface method, returns the JSON answer for the page */
     fun invoke(interfaces: Map<String, Any>, name: String, method: String, argsJson: String): String {
         val obj = interfaces[name] ?: return JSONObject().put("e", "No interface $name").toString()
+        // an object that lives in the extension sandbox: the call goes there, the answer comes back as the same JSON
+        if (obj is RemoteBridge) {
+            val count = runCatching { JSONArray(argsJson.ifBlank { "[]" }).length() }.getOrDefault(0)
+            if (obj.methods[method]?.contains(count) != true) return JSONObject().put("e", "Method not found").toString()
+            return runCatching { obj.call(method, argsJson) }.getOrElse { JSONObject().put("e", it.toString()).toString() }
+        }
         return try {
             val args = JSONArray(argsJson.ifBlank { "[]" })
             val candidates = obj.javaClass.methods.filter {

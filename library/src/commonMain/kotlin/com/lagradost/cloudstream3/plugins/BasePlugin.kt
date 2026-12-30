@@ -18,6 +18,11 @@ abstract class BasePlugin {
         provider: MainAPI,
         source: com.lagradost.cloudstream3.resume.ContinueWatchingSource,
     ): com.lagradost.cloudstream3.resume.ResumeRegistration {
+        // a copy made only for its settings page: the real registration is in the sandbox, but a login on that page still has to reach the rows
+        if (registrationSuppressed) return object : com.lagradost.cloudstream3.resume.ResumeRegistration {
+            override fun close() {}
+            override fun invalidate() { com.lagradost.cloudstream3.resume.NativeResumeBridge.invalidate() }
+        }
         val owner = requireNotNull(filename) { "Plugin must be loaded before registering resume support" }
         require(provider.sourcePlugin == owner && APIHolder.allProviders.any { it === provider }) {
             "Resume handlers must belong to this plugin's registered provider"
@@ -31,6 +36,7 @@ abstract class BasePlugin {
      * @param element MainAPI provider you want to register
      */
     fun registerMainAPI(element: MainAPI) {
+        if (registrationSuppressed) return
         Log.i(PLUGIN_TAG, "Adding ${element.name} (${element.mainUrl}) MainAPI")
         element.sourcePlugin = this.filename
         APIHolder.allProviders.add(element)
@@ -42,6 +48,7 @@ abstract class BasePlugin {
      * @param element ExtractorApi provider you want to register
      */
     fun registerExtractorAPI(element: ExtractorApi) {
+        if (registrationSuppressed) return
         Log.i(PLUGIN_TAG, "Adding ${element.name} (${element.mainUrl}) ExtractorApi")
         element.sourcePlugin = this.filename
         extractorApis.add(element)
@@ -73,6 +80,13 @@ abstract class BasePlugin {
             filename = value
         }
     var filename: String? = null
+
+    companion object {
+        /** True on the current thread while the app makes a copy of an extension only to show its settings page (the extension itself runs in the sandbox): nothing it registers counts */
+        var registrationSuppressed: Boolean
+            get() = isRegistrationSuppressedForCurrentThread()
+            set(value) = setRegistrationSuppressedForCurrentThread(value)
+    }
 
     @Serializable
     class Manifest {

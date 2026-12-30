@@ -76,6 +76,8 @@ class AccountViewModel : ViewModel() {
 
         currentAccounts.removeIf { it.keyIndex == account.keyIndex }
 
+        // the built-in Default profile is added to the list again unless it is marked as deleted (and something else is left to open)
+        if (account.keyIndex == 0 && currentAccounts.isNotEmpty()) DataStoreHelper.defaultAccountRemoved = true
         DataStoreHelper.accounts = currentAccounts.toTypedArray()
 
         if (account.keyIndex == DataStoreHelper.selectedKeyIndex) {
@@ -113,6 +115,8 @@ class AccountViewModel : ViewModel() {
             ) { pin ->
                 if (pin == null) return@showPinInputDialog
                 // Pin is correct, proceed
+                // desktop: the PIN was typed, the lock cover goes
+                com.lagradost.desktop.ui.shell.PinLock.covered = false
                 _isAllowedLogin.postValue(true)
                 _selectedKeyIndex.postValue(getAccounts(context).indexOf(account))
                 setAccount(account)
@@ -120,6 +124,8 @@ class AccountViewModel : ViewModel() {
             }
         } else {
             // No PIN set for the selected account, proceed
+            // desktop: a profile without a PIN, nothing to hide
+            com.lagradost.desktop.ui.shell.PinLock.covered = false
             _isAllowedLogin.postValue(true)
             _selectedKeyIndex.postValue(getAccounts(context).indexOf(account))
             setAccount(account)

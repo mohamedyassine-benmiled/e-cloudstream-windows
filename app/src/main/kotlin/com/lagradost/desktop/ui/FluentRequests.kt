@@ -86,12 +86,28 @@ private fun showText(r: DesktopDialogs.Request.Text) {
 private fun showTextInput(r: DesktopDialogs.Request.TextInput) {
     var text by mutableStateOf(r.value)
     var applied = false
+    fun apply() {
+        if (applied) return
+        applied = true
+        r.callback(text)
+        r.dismissCallback()
+    }
     Overlays.show(
         Overlays.Dialog(
             title = r.name, primary = label(R.string.sort_apply), close = label(R.string.sort_cancel), width = 460.dp,
-            onPrimary = { applied = true; r.callback(text); r.dismissCallback() },
+            onPrimary = { apply() },
             onClose = { if (!applied) r.dismissCallback() },
-        ) { TextBox(text, { text = it }, Modifier.fillMaxWidth(), focusRequester = remember { FocusRequester() }) },
+        ) { dismiss ->
+            val focus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+            TextBox(
+                text,
+                { text = it },
+                Modifier.fillMaxWidth(),
+                focusRequester = focus,
+                onSubmit = { try { apply() } finally { dismiss() } },
+            )
+        },
     )
 }
 
@@ -114,7 +130,7 @@ private fun showSelection(r: DesktopDialogs.Request.Selection) {
                     Box(Modifier.height(8.dp))
                 }
                 LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                    itemsIndexed(r.items) { index, item ->
+                    itemsIndexed(r.items, key = { index, item -> "$index:$item" }) { index, item ->
                         val source = rememberInteraction()
                         val hovered by source.collectIsHoveredAsState()
                         val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.row)
@@ -191,10 +207,12 @@ private fun showPin(r: DesktopDialogs.Request.PinInput) {
         },
         onClose = { if (!finished) { finished = true; r.callback(null) } },
     ) {
+        val focus = remember { FocusRequester() }
+        LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             TextBox(
                 pin, ::onChange, Modifier.fillMaxWidth(), placeholder = "••••", leadingIcon = Icons.Lock,
-                visualTransformation = PasswordVisualTransformation(), focusRequester = remember { FocusRequester() },
+                visualTransformation = PasswordVisualTransformation(), focusRequester = focus,
                 onSubmit = { if (valid) finish(pin) },
             )
             error?.let { FText(it, color = Fluent.colors.critical, style = Fluent.type.caption) }

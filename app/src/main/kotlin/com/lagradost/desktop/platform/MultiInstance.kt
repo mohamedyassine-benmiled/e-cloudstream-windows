@@ -2,6 +2,10 @@ package com.lagradost.desktop.platform
 
 import android.util.Log
 import com.lagradost.desktop.runtime.AndroidRuntime
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.runBlocking
 import java.io.File
 
 /**
@@ -23,10 +27,22 @@ object MultiInstance {
 
     /** 1 for the first window, 2.. for the others */
     @JvmStatic
+    @Volatile
     var number: Int = 1
         private set
 
-    private fun portOf(n: Int) = if (n <= 1) FIRST_PORT else OTHER_PORT_BASE + n - 2
+    internal fun portOf(n: Int) = if (n <= 1) FIRST_PORT else OTHER_PORT_BASE + n - 2
+
+    internal fun resetForTest() {
+        number = 1
+    }
+
+    internal fun claimSlot(slots: IntRange, claim: (Int) -> Boolean): Int? {
+        for (slot in slots) {
+            if (claim(slot)) return slot
+        }
+        return null
+    }
 
     private fun baseDir(): File = System.getProperty("cloudstream.data")?.let { File(it) } ?: AndroidRuntime.defaultDataDir()
 
@@ -38,19 +54,32 @@ object MultiInstance {
         runCatching { if (on) f.delete() else { f.parentFile?.mkdirs(); f.writeText("A second start of the app only brings the first window to the front. Delete this file to open new windows.") } }
     }
 
-    private fun isDeepLink(args: Array<String>) = args.any { it.contains("://") || it.startsWith("cloudstream", ignoreCase = true) }
+    internal fun probePortsConcurrently(ports: List<Int>, probe: (Int) -> Boolean): Boolean {
+        if (ports.isEmpty()) return false
+        return runBlocking(Dispatchers.IO) {
+            ports.map { port -> async { probe(port) } }.awaitAll().any { it }
+        }
+    }
+
+    /** Is a window of the app other than this one running? (a reset needs the data folder to itself) */
+    fun otherWindowsRunning(): Boolean {
+        val ports = (1..11).filter { it != number }.map(::portOf)
+        return probePortsConcurrently(ports, SingleInstanceIpc::isRunning)
+    }
+
+    internal fun isDeepLink(args: Array<String>) = args.any {
+        it.contains("://") || it.startsWith("cloudstream", ignoreCase = true) || ShareLinks.isShareOrRedirect(it)
+    }
 
     /**
-     * Called by the start-up when a first window answers on the IPC port. True: this process is another window now (its IPC port system
+     * Called by the start-up when the primary IPC port is already bound. Claims slots 2..11 by atomically
+     * binding ports 52527..52536. True: this process is another window now (its IPC port is bound and system
      * property is set, the data folder is the same) and must go on starting; false: the arguments belong to the first window.
      */
     fun becomeSecondWindow(args: Array<String>): Boolean {
         if (isDeepLink(args) || !enabled()) return false
         return runCatching {
-            // the lowest number whose window is not running
-            var n = 2
-            while (n < 12 && SingleInstanceIpc.isRunning(portOf(n))) n++
-            if (n >= 12) return false
+            val n = claimSlot(2..11) { slot -> SingleInstanceIpc.startServer(portOf(slot)) } ?: return false
             System.setProperty("cloudstream.ipcport", portOf(n).toString())
             number = n
             Log.i(TAG, "window $n on the shared data folder, IPC port ${portOf(n)}")

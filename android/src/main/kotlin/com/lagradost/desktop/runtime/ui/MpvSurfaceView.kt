@@ -5,12 +5,14 @@ import android.util.AttributeSet
 import android.view.View
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.Data
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
 import java.awt.EventQueue
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -37,13 +39,13 @@ open class MpvSurfaceView @JvmOverloads constructor(
     var renderer: VideoFrameRenderer? = null
         set(value) {
             field = value
-            if (value == null) clearFrame() else requestRender()
+            if (value == null) clearFrame() else if (!disposed.get()) requestRender()
         }
 
     val stats = VideoFrameStats()
 
     /** A finished frame and the time mpv wants it on screen (System.nanoTime units, 0 = unknown) */
-    class Stamped(val image: Image, val targetNs: Long)
+    class Stamped(val image: Image, val targetNs: Long, val buffer: Data? = null)
 
     /** What a refresh shows: [first], and over it [second] with the weight [alpha] when the video changes frame inside that refresh */
     class Blend {
@@ -55,6 +57,21 @@ open class MpvSurfaceView @JvmOverloads constructor(
     /** Smooth motion: the newest frames are kept and a refresh that falls between two of them shows a mix (see [pick]) */
     @Volatile
     var smoothMotion = false
+        set(value) {
+            val prev = field
+            field = value
+            if (prev && !value) {
+                trimFreeBuffers(freeBufferLimit(false))
+                val trimUi: () -> Unit = {
+                    if (!smoothMotion) {
+                        while (recent.size > 1) release(recent.removeFirst())
+                        if (blendUseful) blendUseful = false
+                        trimFreeBuffers(freeBufferLimit(false))
+                    }
+                }
+                if (EventQueue.isDispatchThread()) trimUi() else EventQueue.invokeLater(trimUi)
+            }
+        }
 
     /** True while the video's frame rate does not divide the screen's (24 or 25 fps on 60 Hz): then a mix of frames is worth drawing on every refresh */
     var blendUseful by androidx.compose.runtime.mutableStateOf(false)
@@ -101,8 +118,7 @@ open class MpvSurfaceView @JvmOverloads constructor(
     var qualityCapPixels = 0L
 
     /** False when the governor has switched smooth motion off for this PC (mixing frames makes the window draw on every refresh) */
-    @Volatile
-    var smoothAllowed = true
+    var smoothAllowed by mutableStateOf(true)
 
     @Volatile
     private var targetWidth = 0
@@ -110,49 +126,155 @@ open class MpvSurfaceView @JvmOverloads constructor(
     @Volatile
     private var targetHeight = 0
     private val pending = AtomicBoolean(false)
-    private var bitmap: Bitmap? = null
+    private val disposed = AtomicBoolean(false)
+
+    internal val freeBufferCount: Int get() = freeBuffers.size
+    internal val recentFrameCount: Int get() = recent.size
+    internal val isDisposed: Boolean get() = disposed.get()
+    internal val isExecutorShutdown: Boolean get() = executor.isShutdown
+    internal fun awaitExecutorTermination(timeoutMs: Long): Boolean =
+        executor.awaitTermination(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+    /**
+     * Frame memory the player renders into. A frame's image is made over its buffer without a copy; the buffer comes back here when the UI is done with
+     * the image ([release]) and is reused, so a frame costs neither a copy nor fresh memory (fresh memory costs the same as a copy: Windows clears
+     * every new page). Skia keeps the memory alive itself while anything still draws from it.
+     */
+    private val freeBuffers = ConcurrentLinkedQueue<Data>()
+
+    @Volatile
+    private var bufferBytes = 0
+
+    /** Set by the host while nothing can show the video (the window is minimised): frames are rendered small and not published */
+    @Volatile
+    var offScreen = false
+
+    private var offScreenBuffer: Data? = null // render thread only
+
+    /** Render thread: a buffer of [bytes] bytes, a reused one when one is free */
+    private fun takeBuffer(bytes: Int): Data {
+        if (bytes != bufferBytes) {
+            bufferBytes = bytes
+            while (true) (freeBuffers.poll() ?: break).close()
+        }
+        while (true) {
+            val free = freeBuffers.poll() ?: break
+            if (free.size == bytes) return free
+            free.close()
+        }
+        return Data.makeUninitialized(bytes)
+    }
+
+    private fun freeBufferLimit(smooth: Boolean = smoothMotion): Int =
+        if (smooth) KEPT_BUFFERS_SMOOTH else KEPT_BUFFERS_STANDARD
+
+    private fun trimFreeBuffers(limit: Int) {
+        while (freeBuffers.size > limit) {
+            (freeBuffers.poll() ?: break).close()
+        }
+    }
+
+    private fun drainFreeBuffers() {
+        while (true) (freeBuffers.poll() ?: break).close()
+    }
+
+    private fun closeStamped(s: Stamped) {
+        s.image.close()
+        s.buffer?.close()
+    }
+
+    /** A buffer the UI no longer draws from: kept for the next frame unless the size changed or enough are kept already */
+    private fun giveBack(buffer: Data) {
+        val limit = freeBufferLimit()
+        if (!disposed.get() && buffer.size == bufferBytes && freeBuffers.size < limit) {
+            freeBuffers.add(buffer)
+            if (disposed.get()) drainFreeBuffers()
+            else trimFreeBuffers(freeBufferLimit())
+        } else {
+            buffer.close()
+        }
+    }
+
+    /** UI thread: a frame the UI will not draw again */
+    private fun release(s: Stamped) {
+        s.image.close()
+        s.buffer?.let { giveBack(it) }
+    }
+
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "VideoSurface-Render").apply { isDaemon = true; priority = Thread.NORM_PRIORITY + 3 }
     }
 
     /** A new frame is available (called from any thread); rendering is coalesced */
     fun requestRender() {
+        if (disposed.get()) return
         if (!pending.compareAndSet(false, true)) return
-        executor.execute {
+        if (disposed.get()) {
             pending.set(false)
-            try {
-                renderNow()
-            } catch (t: Throwable) {
-                android.util.Log.e("MpvSurfaceView", "render failed", t)
+            return
+        }
+        try {
+            executor.execute {
+                pending.set(false)
+                if (disposed.get()) return@execute
+                try {
+                    renderNow()
+                } catch (t: Throwable) {
+                    android.util.Log.e("MpvSurfaceView", "render failed", t)
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            pending.set(false)
         }
     }
 
     private fun renderNow() {
+        if (disposed.get()) return
         val r = renderer ?: return
         val w = targetWidth
         val h = targetHeight
         if (w <= 0 || h <= 0) return
+        if (offScreen) {
+            // nothing shows the frame: it is still taken from the player (which waits for each one, so its pace and its clock stay as they are), at
+            // a small size, and not handed to the UI
+            val small = offScreenBuffer ?: Data.makeUninitialized(OFF_SCREEN_W * OFF_SCREEN_H * 4).also { offScreenBuffer = it }
+            r.renderFrame(OFF_SCREEN_W, OFF_SCREEN_H, OFF_SCREEN_W * 4, small.writableData())
+            return
+        }
         val started = System.nanoTime()
         val cpu = threadBean.currentThreadCpuTime
         val (rw, rh) = renderSize(w, h)
-        val bmp = bitmap?.takeIf { it.width == rw && it.height == rh } ?: Bitmap().also {
-            it.allocPixels(ImageInfo.makeN32(rw, rh, ColorAlphaType.OPAQUE))
-            bitmap?.close()
-            bitmap = it
+        val stride = rw * 4
+        val buffer = takeBuffer(stride * rh)
+        val image = try {
+            if (disposed.get() || !r.renderFrame(rw, rh, stride, buffer.writableData())) null
+            // the image shares the buffer (no copy: copying a 1080p frame into a new image took 2.5 ms of this thread for every frame)
+            else Image.makeRaster(ImageInfo.makeN32(rw, rh, ColorAlphaType.OPAQUE), buffer, stride)
+        } catch (t: Throwable) {
+            giveBack(buffer)
+            throw t
         }
-        val pixels = bmp.peekPixels() ?: return
-        if (!r.renderFrame(rw, rh, bmp.rowBytes, pixels.addr)) return
-        bmp.notifyPixelsChanged()
-        val image = Image.makeFromBitmap(bmp)
+        if (image == null) { giveBack(buffer); return }
+        if (disposed.get()) {
+            image.close()
+            buffer.close()
+            drainFreeBuffers()
+            return
+        }
         stats.frame(System.nanoTime() - started, threadBean.currentThreadCpuTime - cpu, rw, rh)
         val target = lastTargetNs
         EventQueue.invokeLater {
+            if (disposed.get()) {
+                image.close()
+                buffer.close()
+                drainFreeBuffers()
+                return@invokeLater
+            }
             frame = image
-            recent.addLast(Stamped(image, target))
+            recent.addLast(Stamped(image, target, buffer))
             // normally only the newest frame is kept; smooth motion mixes two neighbours and keeps one more in reserve
             val keep = if (smoothMotion) 3 else 1
-            while (recent.size > keep) recent.removeFirst().image.close()
+            while (recent.size > keep) release(recent.removeFirst())
             if (smoothMotion) updateBlendUseful() else if (blendUseful) blendUseful = false
             frameVersion.intValue++
             present.published(frameVersion.intValue)
@@ -224,16 +346,44 @@ open class MpvSurfaceView @JvmOverloads constructor(
     }
 
     fun clearFrame() {
-        EventQueue.invokeLater {
-            while (recent.isNotEmpty()) recent.removeFirst().image.close()
+        drainFreeBuffers()
+        val clearUi: () -> Unit = {
+            while (recent.isNotEmpty()) closeStamped(recent.removeFirst())
+            drainFreeBuffers()
             frame = null
             frameVersion.intValue++
         }
+        if (EventQueue.isDispatchThread()) clearUi() else EventQueue.invokeLater(clearUi)
+    }
+
+    /** Permanently stops rendering and releases all Skia frame buffers and the render thread. Idempotent. */
+    fun dispose() {
+        if (!disposed.compareAndSet(false, true)) return
+        renderer = null
+        try {
+            executor.execute {
+                offScreenBuffer?.close()
+                offScreenBuffer = null
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        }
+        executor.shutdown()
+        clearFrame()
     }
 
     companion object {
         /** 2560 x 1440 by default; -Dcloudstream.rendercap=<pixels> changes it, 0 switches the limit off */
         val maxRenderPixels: Long = System.getProperty("cloudstream.rendercap")?.toLongOrNull() ?: 3_700_000L
+
+        /** Free frame buffers kept for reuse without smooth motion: 1 frame in UI, 1 being rendered */
+        private const val KEPT_BUFFERS_STANDARD = 1
+
+        /** Free frame buffers kept for reuse with smooth motion: 3 frames in UI, 1 being rendered, 1 may wait for the UI */
+        private const val KEPT_BUFFERS_SMOOTH = 4
+
+        /** The size a frame is rendered at while [offScreen] */
+        private const val OFF_SCREEN_W = 160
+        private const val OFF_SCREEN_H = 90
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {

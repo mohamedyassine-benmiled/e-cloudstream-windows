@@ -4,14 +4,17 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
-import android.os.Message
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
+import com.lagradost.desktop.runtime.web.BrowserIdentity
 import com.lagradost.desktop.runtime.web.JcefRuntime
+import com.lagradost.desktop.runtime.web.WebRuntime
+import com.lagradost.desktop.runtime.web.WebViewUrlKey
 import org.cef.CefClient
 import org.cef.CefSettings
 import org.cef.browser.CefBrowser
+import org.cef.browser.CefBrowserHeadlessOsr
 import org.cef.browser.CefFrame
 import org.cef.callback.CefBeforeDownloadCallback
 import org.cef.callback.CefCallback
@@ -36,13 +39,13 @@ import org.cef.network.CefPostData
 import org.cef.network.CefPostDataElement
 import org.cef.network.CefRequest
 import org.cef.network.CefResponse
-import org.json.JSONArray
 import org.json.JSONObject
 import java.awt.EventQueue
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -55,12 +58,13 @@ import kotlin.math.roundToInt
  * [MAX_WAIT_MS] starts anyway, so an extension that never destroys its WebView cannot block every later one.
  */
 internal object BrowserGate {
-    private const val LIMIT = 5
     private const val MAX_WAIT_MS = 20_000L
     private val lock = Any()
     private var active = 0
     private val waiting = ArrayDeque<Ticket>()
     private val timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "webview-gate").also { it.isDaemon = true } }
+
+    internal fun limit(): Int = WebRuntime.policy.jcefBrowserGateLimit
 
     private class Ticket(val start: () -> Unit) {
         val started = AtomicBoolean(false)
@@ -69,7 +73,7 @@ internal object BrowserGate {
     fun enter(start: () -> Unit) {
         val ticket = Ticket(start)
         val now = synchronized(lock) {
-            if (active < LIMIT) { active++; true } else { waiting.addLast(ticket); false }
+            if (active < limit()) { active++; true } else { waiting.addLast(ticket); false }
         }
         if (now) {
             ticket.started.set(true)
@@ -89,13 +93,22 @@ internal object BrowserGate {
     fun leave() {
         var next: Ticket? = null
         synchronized(lock) {
-            while (waiting.isNotEmpty()) {
-                val candidate = waiting.removeFirst()
-                if (candidate.started.compareAndSet(false, true)) { next = candidate; break }
+            if (active - 1 < limit()) {
+                while (waiting.isNotEmpty()) {
+                    val candidate = waiting.removeFirst()
+                    if (candidate.started.compareAndSet(false, true)) { next = candidate; break }
+                }
             }
-            if (next == null) active--
+            if (next == null) active = (active - 1).coerceAtLeast(0)
         }
         next?.start?.invoke()
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            active = 0
+            waiting.clear()
+        }
     }
 }
 
@@ -109,13 +122,23 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         private const val TAG = "WebView"
         private const val DEFAULT_WIDTH = 1280
         private const val DEFAULT_HEIGHT = 720
-        private val bridgeExecutor = Executors.newCachedThreadPool { r -> Thread(r, "JavaBridge").also { it.isDaemon = true } }
-        private val setupExecutor = Executors.newCachedThreadPool { r -> Thread(r, "webview-setup").also { it.isDaemon = true } }
-        private val blockedImageExt = Regex("\\.(png|jpe?g|gif|webp|bmp|ico|svg)(\\?|$)", RegexOption.IGNORE_CASE)
+        private val bridgeExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 8,
+            name = "JavaBridge",
+            queueCapacity = 128,
+        )
+        private val setupExecutor = com.lagradost.desktop.runtime.BoundedExecutors.newBoundedPool(
+            maxThreads = 4,
+            name = "webview-setup",
+            queueCapacity = 128,
+        )
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val browserLock = Object()
+    private val serialLock = Any()
+    private val serialQueue = ArrayDeque<() -> Unit>()
+    private var serialRunning = false
     @Volatile private var client: CefClient? = null
     @Volatile private var browser: CefBrowser? = null
     @Volatile private var created = false
@@ -128,15 +151,22 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     @Volatile override var originalUrl: String? = null
     @Volatile override var contentHeight: Int = 0
     @Volatile private var lastUrl: String? = null
+    @Volatile private var navigating: String? = null
     @Volatile private var attached = false
+    internal var bridgeExecutorForTest: Executor? = null
 
     /** URLs whose next main frame navigation is initiated by loadUrl (no shouldOverrideUrlLoading) */
     private val programmatic = ConcurrentHashMap.newKeySet<String>()
     private val pendingHeaders = ConcurrentHashMap<String, Map<String, String>>()
     private val pendingPost = ConcurrentHashMap<String, ByteArray>()
     private val pendingData = ConcurrentHashMap<String, Triple<String, String, String>>()
+    @Volatile private var inlinePage: InlineHtmlPage? = null
     private val jsInterfaces = ConcurrentHashMap<String, Any>()
     private var bridgeScriptId: String? = null
+    private val docScriptSerial = java.util.concurrent.atomic.AtomicInteger()
+    private val docScripts = ConcurrentHashMap<Int, String>()
+    private val docScriptNativeIds = ConcurrentHashMap<Int, String>()
+    @Volatile private var audioMuted = true
 
     @Volatile private var overridesIntercept = false
     @Volatile private var overridesLoadResource = false
@@ -164,6 +194,38 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
 
     // ------------------------------------------------------------------ browser lifecycle
 
+    internal fun runSerialized(task: () -> Unit) {
+        val shouldStart = synchronized(serialLock) {
+            serialQueue.addLast(task)
+            if (serialRunning) {
+                false
+            } else {
+                serialRunning = true
+                true
+            }
+        }
+        if (shouldStart) {
+            setupExecutor.execute { drainSerialQueue() }
+        }
+    }
+
+    private fun drainSerialQueue() {
+        while (true) {
+            val next = synchronized(serialLock) {
+                if (serialQueue.isEmpty()) {
+                    serialRunning = false
+                    return
+                }
+                serialQueue.removeFirst()
+            }
+            try {
+                next()
+            } catch (t: Throwable) {
+                if (!destroyed) Log.w(TAG, "Browser task failed: ${t.message}")
+            }
+        }
+    }
+
     private fun withBrowser(action: (CefBrowser) -> Unit) {
         if (destroyed) return
         val b = browser
@@ -185,22 +247,53 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 releasePermit()
                 return@enter
             }
-            setupExecutor.execute {
+            runSerialized {
+                if (destroyed) {
+                    releasePermit()
+                    return@runSerialized
+                }
+                var c: CefClient? = null
+                var b: CefBrowser? = null
                 try {
-                    val c = JcefRuntime.createClient()
-                    client = c
+                    c = JcefRuntime.createClient()
                     installHandlers(c)
-                    val b = c.createBrowser("about:blank", true, false)
-                    synchronized(browserLock) { browser = b }
+                    b = createBrowser(c)
+                    val aborted = synchronized(browserLock) {
+                        if (destroyed) {
+                            true
+                        } else {
+                            client = c
+                            browser = b
+                            JcefRuntime.registerActivePage(this)
+                            false
+                        }
+                    }
+                    if (aborted) {
+                        JcefRuntime.unregisterActivePage(this)
+                        runCatching { b.close(true) }
+                        runCatching { c.dispose() }
+                        releasePermit()
+                        return@runSerialized
+                    }
                     b.createImmediately()
                 } catch (t: Throwable) {
-                    Log.e(TAG, "Failed to create browser: ${Log.getStackTraceString(t)}")
+                    if (!destroyed) Log.e(TAG, "Failed to create browser: ${Log.getStackTraceString(t)}")
+                    JcefRuntime.unregisterActivePage(this)
+                    synchronized(browserLock) {
+                        if (browser === b) browser = null
+                        if (client === c) client = null
+                    }
+                    runCatching { b?.close(true) }
+                    runCatching { c?.dispose() }
                     pending.clear()
                     releasePermit()
                 }
             }
         }
     }
+
+    internal fun createBrowser(c: CefClient, headless: Boolean = java.awt.GraphicsEnvironment.isHeadless()): CefBrowser =
+        if (headless) CefBrowserHeadlessOsr(c, "about:blank") else c.createBrowser("about:blank", true, false)
 
     private val hasPermit = AtomicBoolean(false)
 
@@ -209,21 +302,31 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     }
 
     private fun onBrowserCreated(b: CefBrowser) {
-        setupExecutor.execute {
+        runSerialized {
+            if (destroyed || browser !== b) return@runSerialized
             try {
                 applyViewport(b)
+                if (destroyed || browser !== b) return@runSerialized
                 devTools(b, "Browser.getVersion")?.let { response ->
                     runCatching { JcefRuntime.observeDefaultUserAgent(JSONObject(response).optString("userAgent")) }
                 }
+                if (destroyed || browser !== b) return@runSerialized
                 applyUserAgentInternal(b, view.jcefSettings().getUserAgentString())
+                if (destroyed || browser !== b) return@runSerialized
                 installBridgeScript(b)
+                installDocumentStartScripts(b)
             } catch (t: Throwable) {
-                Log.w(TAG, "Browser setup failed: ${t.message}")
+                if (!destroyed && browser === b) Log.w(TAG, "Browser setup failed: ${t.message}")
+            }
+            if (destroyed || browser !== b) {
+                pending.clear()
+                return@runSerialized
             }
             created = true
             val actions = pending.toList()
             pending.clear()
             for (a in actions) {
+                if (destroyed || browser !== b) break
                 try {
                     a(b)
                 } catch (t: Throwable) {
@@ -233,11 +336,21 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         }
     }
 
-    private fun devTools(b: CefBrowser, method: String, params: JSONObject? = null): String? = try {
-        b.devToolsClient.executeDevToolsMethod(method, params?.toString()).get(15, TimeUnit.SECONDS)
-    } catch (t: Throwable) {
-        Log.w(TAG, "DevTools $method failed: ${t.message}")
-        null
+    internal fun devTools(b: CefBrowser, method: String, params: JSONObject? = null): String? {
+        if (destroyed || browser !== b) return null
+        val devToolsClient = try {
+            b.devToolsClient
+        } catch (t: Throwable) {
+            if (!destroyed && browser === b) Log.w(TAG, "DevTools $method failed: ${t.message}")
+            return null
+        } ?: return null
+        if (destroyed || browser !== b) return null
+        return try {
+            devToolsClient.executeDevToolsMethod(method, params?.toString())?.get(15, TimeUnit.SECONDS)
+        } catch (t: Throwable) {
+            if (!destroyed && browser === b) Log.w(TAG, "DevTools $method failed: ${t.message}")
+            null
+        }
     }
 
     private fun viewportSize(): Pair<Int, Int> {
@@ -251,9 +364,11 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
      * Windows screen scale (1.5 on a 150% display). Compose and Android views are in physical px;
      * the Swing surface JCEF paints into is that size divided by this scale.
      */
-    private fun screenScale(): Double {
-        val scale = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment()
-            .defaultScreenDevice.defaultConfiguration.defaultTransform.scaleX
+    internal fun screenScale(): Double {
+        val scale = runCatching {
+            java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment()
+                .defaultScreenDevice.defaultConfiguration.defaultTransform.scaleX
+        }.getOrDefault(1.0)
         return if (scale.isFinite() && scale > 0.0) scale else 1.0
     }
 
@@ -265,24 +380,25 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         val w = max(1, (pxW / scale).roundToInt())
         val h = max(1, (pxH / scale).roundToInt())
         val ua = view.jcefSettings().getUserAgentString()
-        val mobile = ua.contains("Mobile") || ua.contains("Android")
+        val mobile = BrowserIdentity.isMobileUserAgent(ua)
         devTools(b, "Emulation.setDeviceMetricsOverride", JSONObject().put("width", w).put("height", h).put("deviceScaleFactor", scale).put("mobile", mobile))
         devTools(b, "Emulation.setFocusEmulationEnabled", JSONObject().put("enabled", true))
-        // A detached WebView still behaves like a laid out view for extensions
-        if (!attached && view.getWidth() == 0) main.post { view.layout(0, 0, pxW, pxH) }
+        // A headless WebView with zero bounds still behaves like a laid out view for extensions
+        if (view.getWidth() == 0) main.post { view.layout(0, 0, pxW, pxH) }
     }
 
     override fun applyUserAgent(ua: String) {
-        withBrowser { b -> setupExecutor.execute { applyUserAgentInternal(b, ua) } }
+        withBrowser { b -> runSerialized { applyUserAgentInternal(b, ua) } }
     }
 
     private fun applyUserAgentInternal(b: CefBrowser, ua: String) {
-        devTools(b, "Emulation.setUserAgentOverride", JSONObject().put("userAgent", ua))
+        if (destroyed || browser !== b) return
+        devTools(b, "Emulation.setUserAgentOverride", BrowserIdentity.userAgentOverrideParams(ua))
     }
 
     override fun layoutChanged() {
         val b = browser ?: return
-        if (created) setupExecutor.execute { applyViewport(b) }
+        if (created && !destroyed) runSerialized { if (!destroyed && browser === b) applyViewport(b) }
     }
 
     override fun visibilityChanged() {}
@@ -294,14 +410,23 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     override fun uiComponent(): java.awt.Component? = browser?.uiComponent
 
     override fun destroy() {
-        if (destroyed) return
-        destroyed = true
+        val (b, c) = synchronized(browserLock) {
+            if (destroyed) return
+            destroyed = true
+            val pair = browser to client
+            browser = null
+            client = null
+            pair
+        }
+        JcefRuntime.unregisterActivePage(this)
         pending.clear()
-        val b = browser
-        val c = client
-        browser = null
-        client = null
-        setupExecutor.execute {
+        programmatic.clear()
+        pendingHeaders.clear()
+        pendingPost.clear()
+        pendingData.clear()
+        inlinePage = null
+        navigating = null
+        runSerialized {
             try {
                 b?.stopLoad()
                 b?.close(true)
@@ -317,18 +442,37 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
 
     // ------------------------------------------------------------------ navigation
 
-    override fun currentUrl(): String? = lastUrl ?: browser?.url?.takeIf { it != "about:blank" }
+    private fun publicUrl(url: String): String = inlinePage?.takeIf { it.documentUrl == url }?.dataUrl ?: url
+
+    private fun isActiveInlineBridge(b: CefBrowser?, url: String): Boolean {
+        val inline = inlinePage ?: return false
+        val activeUrl = lastUrl ?: b?.url
+        if (activeUrl != inline.documentUrl && navigating != inline.documentUrl) return false
+        val browserId = b?.identifier ?: browser?.identifier ?: return false
+        return inline.isBridgeRequest(url, browserId)
+    }
+
+    private fun isOwnBridgeUrl(b: CefBrowser?, url: String): Boolean =
+        url == JcefRuntime.BRIDGE_ORIGIN || url.startsWith("${JcefRuntime.BRIDGE_ORIGIN}/") || isActiveInlineBridge(b, url)
+
+    override fun currentUrl(): String? = (lastUrl ?: browser?.url?.takeIf { it != "about:blank" })?.let(::publicUrl)
 
     override fun load(url: String, headers: Map<String, String>, postData: ByteArray?) {
+        if (destroyed) return
         if (originalUrl == null) originalUrl = url
-        programmatic.add(url)
-        if (headers.isNotEmpty()) pendingHeaders[url] = headers
-        if (postData != null) pendingPost[url] = postData
-        withBrowser { it.loadURL(url) }
+        val inline = if (postData == null) InlineHtmlPage.parse(url) else null
+        val target = inline?.documentUrl ?: url
+        inlinePage = inline
+        navigating = target
+        val key = WebViewUrlKey.canonicalize(target)
+        programmatic.add(key)
+        if (headers.isNotEmpty()) pendingHeaders[key] = headers
+        if (postData != null) pendingPost[key] = postData
+        withBrowser { it.loadURL(target) }
     }
 
     override fun loadDataAt(baseUrl: String, data: String, mime: String, encoding: String) {
-        pendingData[baseUrl] = Triple(data, mime, encoding)
+        pendingData[WebViewUrlKey.canonicalize(baseUrl)] = Triple(data, mime, encoding)
         load(baseUrl, emptyMap(), null)
     }
 
@@ -342,22 +486,42 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     override fun goBack() = withBrowser { it.goBack() }
     override fun goForward() = withBrowser { it.goForward() }
 
-    override fun clearCache() = withBrowser { b -> setupExecutor.execute { devTools(b, "Network.clearBrowserCache") } }
+    override fun clearCache() = withBrowser { b -> runSerialized { devTools(b, "Network.clearBrowserCache") } }
 
     override fun clearStorage(origin: String?) = withBrowser { b ->
-        setupExecutor.execute {
+        runSerialized {
             val o = origin ?: currentUrl()?.let { u -> try { val uri = java.net.URI(u); "${uri.scheme}://${uri.authority}" } catch (_: Exception) { null } }
             if (o != null) devTools(b, "Storage.clearDataForOrigin", JSONObject().put("origin", o).put("storageTypes", "all"))
         }
     }
 
-    override fun find(text: String) = withBrowser { b -> b.find(text, true, false, false) }
+    override fun find(text: String) {
+        evaluate(WebViewFind.findScript(text)) { raw ->
+            val (active, count) = WebViewFind.parseResult(raw)
+            view.reportFind(active, count)
+        }
+    }
+
+    override fun findNext(forward: Boolean) {
+        evaluate(WebViewFind.findNextScript(forward)) { raw ->
+            val (active, count) = WebViewFind.parseResult(raw)
+            view.reportFind(active, count)
+        }
+    }
+
+    override fun clearMatches() {
+        browser?.takeIf { created }?.let { runCatching { it.stopFinding(true) } }
+        evaluate(WebViewFind.clearMatchesScript()) { raw ->
+            val (active, count) = WebViewFind.parseResult(raw)
+            view.reportFind(active, count)
+        }
+    }
 
     // ------------------------------------------------------------------ javascript
 
     override fun evaluate(script: String, callback: ValueCallback<String>?) {
         withBrowser { b ->
-            setupExecutor.execute {
+            runSerialized {
                 val response = devTools(
                     b, "Runtime.evaluate", JSONObject()
                         .put("expression", script)
@@ -382,84 +546,79 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
 
     override fun addJavascriptInterface(obj: Any, name: String) {
         jsInterfaces[name] = obj
-        withBrowser { b -> setupExecutor.execute { installBridgeScript(b) } }
+        withBrowser { b -> runSerialized { installBridgeScript(b) } }
     }
 
     override fun removeJavascriptInterface(name: String) {
         jsInterfaces.remove(name)
-        withBrowser { b -> setupExecutor.execute { installBridgeScript(b) } }
+        withBrowser { b -> runSerialized { installBridgeScript(b) } }
     }
 
-    private fun exposedMethods(obj: Any): List<String> =
-        obj.javaClass.methods.filter { it.isAnnotationPresent(JavascriptInterface::class.java) }.map { it.name }.distinct()
+    override fun addDocumentStartScript(script: String, allowedOriginRules: Set<String>): () -> Unit {
+        val key = docScriptSerial.incrementAndGet()
+        val wrapped = WebViewBackend.wrapDocumentStartScript(script, allowedOriginRules)
+        docScripts[key] = wrapped
+        withBrowser { b -> runSerialized { registerDocumentStartScript(b, key, wrapped) } }
+        return {
+            docScripts.remove(key)
+            val nativeId = docScriptNativeIds.remove(key)
+            if (nativeId != null) {
+                withBrowser { b ->
+                    runSerialized {
+                        if (!destroyed && browser === b) {
+                            devTools(b, "Page.removeScriptToEvaluateOnNewDocument", JSONObject().put("identifier", nativeId))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun setAudioMuted(muted: Boolean) {
+        audioMuted = muted
+    }
+
+    override fun isAudioMuted(): Boolean = audioMuted
 
     @Synchronized
-    private fun installBridgeScript(b: CefBrowser) {
-        bridgeScriptId?.let { devTools(b, "Page.removeScriptToEvaluateOnNewDocument", JSONObject().put("identifier", it)) }
-        bridgeScriptId = null
-        if (jsInterfaces.isEmpty()) return
-        val id = b.identifier
-        val sb = StringBuilder("(function(){function __csCall(n,m,a){var x=new XMLHttpRequest();")
-        sb.append("x.open('POST','${JcefRuntime.BRIDGE_ORIGIN}/$id/'+encodeURIComponent(n)+'/'+encodeURIComponent(m),false);")
-        sb.append("x.send(JSON.stringify(Array.prototype.slice.call(a)));var r=JSON.parse(x.responseText||'{}');")
-        sb.append("if(r.e)throw new Error(r.e);return r.v;}")
-        for ((name, obj) in jsInterfaces) {
-            sb.append("window[").append(JSONObject.quote(name)).append("]={")
-            sb.append(exposedMethods(obj).joinToString(",") { m -> "${JSONObject.quote(m)}:function(){return __csCall(${JSONObject.quote(name)},${JSONObject.quote(m)},arguments);}" })
-            sb.append("};")
+    private fun installDocumentStartScripts(b: CefBrowser) {
+        docScriptNativeIds.clear()
+        for ((key, wrapped) in docScripts) {
+            registerDocumentStartScript(b, key, wrapped)
         }
-        sb.append("})();")
+    }
+
+    @Synchronized
+    private fun registerDocumentStartScript(b: CefBrowser, key: Int, wrapped: String) {
+        if (destroyed || browser !== b || !docScripts.containsKey(key)) return
         devTools(b, "Page.enable")
-        val resp = devTools(b, "Page.addScriptToEvaluateOnNewDocument", JSONObject().put("source", sb.toString()))
-        bridgeScriptId = try {
+        val resp = devTools(b, "Page.addScriptToEvaluateOnNewDocument", JSONObject().put("source", wrapped))
+        val nativeId = try {
             JSONObject(resp ?: "{}").optString("identifier").ifEmpty { null }
         } catch (_: Throwable) {
             null
         }
-    }
-
-    /** Invoke a @JavascriptInterface method, returns the JSON response for the page */
-    private fun invokeBridge(name: String, method: String, argsJson: String): String {
-        val obj = jsInterfaces[name] ?: return JSONObject().put("e", "No interface $name").toString()
-        return try {
-            val args = JSONArray(argsJson.ifBlank { "[]" })
-            val candidates = obj.javaClass.methods.filter {
-                it.name == method && it.isAnnotationPresent(JavascriptInterface::class.java) && it.parameterCount == args.length()
+        if (nativeId != null) {
+            if (docScripts.containsKey(key)) {
+                docScriptNativeIds[key] = nativeId
+            } else {
+                devTools(b, "Page.removeScriptToEvaluateOnNewDocument", JSONObject().put("identifier", nativeId))
             }
-            val m = candidates.firstOrNull() ?: return JSONObject().put("e", "Method not found").toString()
-            val params = m.parameterTypes.mapIndexed { i, t -> convertArg(args.opt(i), t) }.toTypedArray()
-            val result = m.invoke(obj, *params)
-            JSONObject().put("v", if (result == null || m.returnType == Void.TYPE) JSONObject.NULL else result).toString()
-        } catch (t: Throwable) {
-            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
-            Log.e(TAG, "JavascriptInterface $name.$method threw: ${Log.getStackTraceString(cause)}")
-            JSONObject().put("e", cause.toString()).toString()
         }
     }
 
-    private fun convertArg(v: Any?, t: Class<*>): Any? {
-        if (v == null || v == JSONObject.NULL) {
-            return when (t) {
-                java.lang.Integer.TYPE -> 0
-                java.lang.Long.TYPE -> 0L
-                java.lang.Double.TYPE -> 0.0
-                java.lang.Float.TYPE -> 0f
-                java.lang.Boolean.TYPE -> false
-                java.lang.Short.TYPE -> 0.toShort()
-                java.lang.Byte.TYPE -> 0.toByte()
-                java.lang.Character.TYPE -> 0.toChar()
-                String::class.java -> if (v == JSONObject.NULL) null else "undefined"
-                else -> null
-            }
-        }
-        return when (t) {
-            String::class.java -> if (v is String) v else v.toString()
-            java.lang.Integer.TYPE, java.lang.Integer::class.java -> (v as? Number)?.toInt() ?: v.toString().toIntOrNull() ?: 0
-            java.lang.Long.TYPE, java.lang.Long::class.java -> (v as? Number)?.toLong() ?: v.toString().toLongOrNull() ?: 0L
-            java.lang.Double.TYPE, java.lang.Double::class.java -> (v as? Number)?.toDouble() ?: v.toString().toDoubleOrNull() ?: 0.0
-            java.lang.Float.TYPE, java.lang.Float::class.java -> (v as? Number)?.toFloat() ?: v.toString().toFloatOrNull() ?: 0f
-            java.lang.Boolean.TYPE, java.lang.Boolean::class.java -> (v as? Boolean) ?: v.toString().toBoolean()
-            else -> v
+    @Synchronized
+    private fun installBridgeScript(b: CefBrowser) {
+        if (destroyed || browser !== b) return
+        bridgeScriptId?.let { devTools(b, "Page.removeScriptToEvaluateOnNewDocument", JSONObject().put("identifier", it)) }
+        bridgeScriptId = null
+        val source = JsBridge.script(b.identifier, jsInterfaces, InlineHtmlPage.HOST_SUFFIX) ?: return
+        devTools(b, "Page.enable")
+        val resp = devTools(b, "Page.addScriptToEvaluateOnNewDocument", JSONObject().put("source", source))
+        bridgeScriptId = try {
+            JSONObject(resp ?: "{}").optString("identifier").ifEmpty { null }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -479,7 +638,7 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         val y = event.y / scale
         val wheel = event.getAxisValue(MotionEvent.AXIS_VSCROLL).toDouble()
         withBrowser { b ->
-            setupExecutor.execute {
+            runSerialized {
                 val params = JSONObject().put("type", type).put("x", x).put("y", y)
                 if (type == "mouseWheel") params.put("deltaX", 0).put("deltaY", -wheel * 100)
                 else params.put("button", if (type == "mouseMoved") "none" else "left").put("clickCount", if (type == "mouseMoved") 0 else 1)
@@ -533,8 +692,9 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 if (url == "about:blank" && lastUrl == null) return
                 lastUrl = url
                 progress = 10
+                val displayUrl = publicUrl(url)
                 main.post {
-                    view.client.onPageStarted(view, url, null)
+                    view.client.onPageStarted(view, displayUrl, null)
                     view.chromeClient?.onProgressChanged(view, 10)
                 }
             }
@@ -545,16 +705,17 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 if (url == "about:blank" && lastUrl == null) return
                 lastUrl = url
                 progress = 100
+                val displayUrl = publicUrl(url)
                 // the cookies the page has just set are read before onPageFinished: logins look for their cookie there with
                 // CookieManager.getCookie (FebBox `ui` in StreamPlay / CineStream), and the UI thread only sees the last snapshot
                 com.lagradost.desktop.runtime.web.JcefRuntime.refreshCookiesThen {
                     main.post {
                         view.chromeClient?.onProgressChanged(view, 100)
-                        view.client.onPageCommitVisible(view, url)
-                        view.client.onPageFinished(view, url)
+                        view.client.onPageCommitVisible(view, displayUrl)
+                        view.client.onPageFinished(view, displayUrl)
                     }
                 }
-                setupExecutor.execute {
+                runSerialized {
                     try {
                         val r = devTools(b, "Runtime.evaluate", JSONObject().put("expression", "document.documentElement.scrollHeight").put("returnByValue", true))
                         contentHeight = JSONObject(r ?: "{}").optJSONObject("result")?.optInt("value") ?: 0
@@ -566,7 +727,8 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
             override fun onLoadError(b: CefBrowser, frame: CefFrame, errorCode: CefLoadHandler.ErrorCode, errorText: String?, failedUrl: String?) {
                 if (!isOurs(b) || errorCode == CefLoadHandler.ErrorCode.ERR_ABORTED) return
                 val url = failedUrl ?: return
-                val req = WebResourceRequestImpl(Uri.parse(url), "GET", emptyMap(), frame.isMain, false, false)
+                val displayUrl = publicUrl(url)
+                val req = WebResourceRequestImpl(Uri.parse(displayUrl), "GET", emptyMap(), frame.isMain, false, false)
                 val err = WebResourceErrorImpl(mapError(errorCode), errorText ?: errorCode.name)
                 main.post { view.client.onReceivedError(view, req, err) }
             }
@@ -582,7 +744,8 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
             override fun onAddressChange(b: CefBrowser, frame: CefFrame?, url: String?) {
                 if (!isOurs(b) || frame?.isMain != true || url == null || url == "about:blank") return
                 lastUrl = url
-                main.post { view.client.doUpdateVisitedHistory(view, url, false) }
+                val displayUrl = publicUrl(url)
+                main.post { view.client.doUpdateVisitedHistory(view, displayUrl, false) }
             }
 
             override fun onConsoleMessage(b: CefBrowser, level: CefSettings.LogSeverity?, message: String?, source: String?, line: Int): Boolean {
@@ -645,7 +808,10 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                 if (!isOurs(b)) return false
                 val url = request.url ?: return false
                 if (url == "about:blank") return false
-                if (!isRedirect && programmatic.remove(url)) return false
+                val isInlineDoc = inlinePage?.documentUrl == url
+                if (!isInlineDoc && isBlockedByNetworkGuard(url, "navigation")) return true
+                if (frame.isMain) navigating = url
+                if (!isRedirect && programmatic.remove(WebViewUrlKey.canonicalize(url))) return false
                 if (!overridesOverrideUrl || !frame.isMain) return false
                 val req = toRequest(request, frame.isMain, isRedirect, userGesture)
                 return onMainSync(5000, false) { view.client.shouldOverrideUrlLoading(view, req) }
@@ -675,20 +841,25 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         })
     }
 
-    private fun handlePopup(targetUrl: String) {
-        val settings = view.jcefSettings()
-        val chrome = view.chromeClient
-        if (settings.multipleWindows && chrome != null) {
-            val transport = view.WebViewTransport()
-            val handler = object : Handler(Looper.getMainLooper()) {
-                override fun handleMessage(msg: Message) {
-                    val newView = transport.getWebView() ?: return
-                    newView.loadUrl(targetUrl)
-                }
-            }
-            val msg = handler.obtainMessage(0, transport)
-            if (chrome.onCreateWindow(view, false, true, msg)) return
+    /** Returns true when [url] is refused by [WebView.networkGuard] (failing closed if the guard throws). */
+    private fun isBlockedByNetworkGuard(url: String, kind: String): Boolean {
+        val guard = view.networkGuard ?: return false
+        val allowed = try {
+            guard(url)
+        } catch (t: Throwable) {
+            Log.w(TAG, "$kind refused (networkGuard threw ${t.javaClass.simpleName}): ${url.take(120)}")
+            return true
         }
+        if (!allowed) {
+            Log.w(TAG, "$kind refused (an address of this PC or its network): ${url.take(120)}")
+            return true
+        }
+        return false
+    }
+
+    private fun handlePopup(targetUrl: String) {
+        if (isBlockedByNetworkGuard(targetUrl, "popup")) return
+        if (view.dispatchPopup(targetUrl, gesture = true)) return
         view.loadUrl(targetUrl)
     }
 
@@ -710,17 +881,21 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     private inner class ResourceHandlerForRequest(private val mainNavigation: Boolean) : CefResourceRequestHandlerAdapter() {
         override fun onBeforeResourceLoad(b: CefBrowser?, frame: CefFrame?, request: CefRequest): Boolean {
             val url = request.url ?: return false
+            val isInlineDoc = inlinePage?.documentUrl == url
+            val isBridge = isOwnBridgeUrl(b, url)
+            if (!isInlineDoc && !isBridge && isBlockedByNetworkGuard(url, "request")) return true
             val settings = view.jcefSettings()
-            if (settings.blockNetwork && !url.startsWith(JcefRuntime.BRIDGE_ORIGIN)) return true
+            if (settings.blockNetwork && !isInlineDoc && !isBridge) return true
             if ((settings.blockImages || !settings.loadImages) && request.resourceType == CefRequest.ResourceType.RT_IMAGE) return true
             if (mainNavigation) {
-                pendingHeaders.remove(url)?.let { headers ->
+                val key = WebViewUrlKey.canonicalize(url)
+                pendingHeaders.remove(key)?.let { headers ->
                     for ((k, v) in headers) {
                         if (k.equals("Referer", true)) request.setReferrer(v, CefRequest.ReferrerPolicy.REFERRER_POLICY_DEFAULT)
                         else request.setHeaderByName(k, v, true)
                     }
                 }
-                pendingPost.remove(url)?.let { body ->
+                pendingPost.remove(key)?.let { body ->
                     request.method = "POST"
                     val pd = CefPostData.create()
                     val el = CefPostDataElement.create()
@@ -740,24 +915,74 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
 
         override fun getResourceHandler(b: CefBrowser?, frame: CefFrame?, request: CefRequest): CefResourceHandler? {
             val url = request.url ?: return null
-            if (url.startsWith(JcefRuntime.BRIDGE_ORIGIN)) return BridgeResourceHandler()
+            val inline = inlinePage
+            if (inline != null && url == inline.documentUrl) {
+                return StaticResourceHandler(
+                    200,
+                    "OK",
+                    inline.mimeType,
+                    inline.charsetName,
+                    mapOf("Content-Type" to inline.contentType),
+                    ByteArrayInputStream(inline.bytes),
+                )
+            }
+            if (inline != null && isActiveInlineBridge(b, url)) {
+                return BridgeResourceHandler(inline.toCanonicalBridgeUrl(url))
+            }
+            if (url.startsWith("${JcefRuntime.BRIDGE_ORIGIN}/")) return BridgeResourceHandler()
             if (mainNavigation) {
-                pendingData.remove(url)?.let { (data, mime, enc) ->
-                    return StaticResourceHandler(200, "OK", mime, enc, emptyMap(), ByteArrayInputStream(data.toByteArray(charset(enc))))
+                pendingData.remove(WebViewUrlKey.canonicalize(url))?.let { (data, mime, enc) ->
+                    val decoded = WebViewDataPayload.decode(data, mime, enc)
+                    return StaticResourceHandler(
+                        200,
+                        "OK",
+                        decoded.mimeType,
+                        decoded.charsetName,
+                        mapOf("Content-Type" to decoded.contentType),
+                        ByteArrayInputStream(decoded.bytes),
+                    )
                 }
             }
-            if (!overridesIntercept) return null
+            val swClient = ServiceWorkerController.currentClient()
+            if (!overridesIntercept && swClient == null) return null
             val req = toRequest(request, frame?.isMain == true && mainNavigation)
-            val response = try {
-                JcefRuntime.inNativeCookieCallback { view.client.shouldInterceptRequest(view, req) }
-            } catch (t: Throwable) {
-                Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+            val clientResponse = if (overridesIntercept) {
+                try {
+                    JcefRuntime.inNativeCookieCallback { view.client.shouldInterceptRequest(view, req) }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                    null
+                }
+            } else {
                 null
+            }
+            val response = clientResponse ?: swClient?.let { sw ->
+                try {
+                    JcefRuntime.inNativeCookieCallback { sw.shouldInterceptRequest(req) }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "ServiceWorkerClient.shouldInterceptRequest threw: ${Log.getStackTraceString(t)}")
+                    null
+                }
             } ?: return null
             return StaticResourceHandler(
                 response.getStatusCode(), response.getReasonPhrase() ?: "OK", response.getMimeType() ?: "text/plain",
                 response.getEncoding(), response.getResponseHeaders() ?: emptyMap(), response.getData()
             )
+        }
+
+        override fun onResourceRedirect(
+            b: CefBrowser?,
+            frame: CefFrame?,
+            request: CefRequest?,
+            response: CefResponse?,
+            newUrl: org.cef.misc.StringRef?,
+        ) {
+            val target = newUrl?.get() ?: return
+            val isInlineDoc = inlinePage?.documentUrl == target
+            val isBridge = isOwnBridgeUrl(b, target)
+            if (!isInlineDoc && !isBridge && isBlockedByNetworkGuard(target, "redirect")) {
+                newUrl.set("")
+            }
         }
 
         override fun onResourceResponse(b: CefBrowser?, frame: CefFrame?, request: CefRequest, response: CefResponse): Boolean {
@@ -828,14 +1053,12 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
     }
 
     /** Runs a @JavascriptInterface call on the JavaBridge thread and returns its JSON result */
-    private inner class BridgeResourceHandler : CefResourceHandlerAdapter() {
+    private inner class BridgeResourceHandler(private val canonicalUrl: String? = null) : CefResourceHandlerAdapter() {
         @Volatile private var body: ByteArray = ByteArray(0)
         private var offset = 0
 
         override fun processRequest(request: CefRequest, callback: CefCallback): Boolean {
-            val path = request.url.removePrefix(JcefRuntime.BRIDGE_ORIGIN).trim('/').split('/')
-            val name = java.net.URLDecoder.decode(path.getOrNull(1) ?: "", "UTF-8")
-            val method = java.net.URLDecoder.decode(path.getOrNull(2) ?: "", "UTF-8")
+            val (name, method) = JsBridge.target(canonicalUrl ?: request.url)
             val sb = StringBuilder()
             request.postData?.let { pd ->
                 val elements = java.util.Vector<CefPostDataElement>()
@@ -846,9 +1069,25 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
                     sb.append(String(bytes, Charsets.UTF_8))
                 }
             }
-            bridgeExecutor.execute {
-                body = invokeBridge(name, method, sb.toString()).toByteArray(Charsets.UTF_8)
-                callback.Continue()
+            val executor = bridgeExecutorForTest ?: bridgeExecutor
+            val dispatchResult = runCatching {
+                executor.execute {
+                    val result = try {
+                        JsBridge.invoke(jsInterfaces, name, method, sb.toString()).toByteArray(Charsets.UTF_8)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "BridgeResourceHandler failed for $name.$method: ${t.message ?: t.javaClass.simpleName}", t)
+                        runCatching { callback.cancel() }
+                        return@execute
+                    }
+                    body = result
+                    callback.Continue()
+                }
+            }
+            if (dispatchResult.isFailure) {
+                val err = dispatchResult.exceptionOrNull()
+                Log.w(TAG, "bridgeExecutor rejected $name.$method: ${err?.message ?: err?.javaClass?.simpleName}")
+                callback.cancel()
+                return false
             }
             return true
         }
@@ -875,6 +1114,4 @@ internal class JcefWebViewEngine(private val view: WebView) : WebViewBackend {
         }
     }
 
-    @Suppress("unused")
-    private fun viewOrNull(): View = view
 }

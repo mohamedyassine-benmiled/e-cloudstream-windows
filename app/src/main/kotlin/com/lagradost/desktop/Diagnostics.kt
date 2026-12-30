@@ -16,10 +16,8 @@ import java.net.NetworkInterface
  * a token, key or password are masked, and nothing about accounts or the data folder is included.
  */
 object Diagnostics {
-    private val secret = Regex("""(?i)((?:token|key|apikey|api_key|auth|authorization|sig|signature|password|passwd|secret|cookie|session)=)[^&\s"']+""")
-
-    /** Hides the value of every query parameter that looks like a secret */
-    fun mask(text: String): String = secret.replace(text) { it.groupValues[1] + "…" }
+    /** Hides secrets (the same masking every log line gets, see LogMask) */
+    fun mask(text: String): String = com.lagradost.desktop.runtime.LogMask.mask(text)
 
     private fun run(vararg command: String, seconds: Long = 6): String = runCatching {
         val p = ProcessBuilder(*command).redirectErrorStream(true).start()
@@ -31,7 +29,7 @@ object Diagnostics {
     fun build(): String {
         val sb = StringBuilder()
         fun line(label: String, value: String?) { sb.append(label).append(": ").append(value?.takeIf { it.isNotBlank() } ?: "unknown").append('\n') }
-        line("e-cloudstream", "${AppInfo.version}${if (AppInfo.isPreRelease) " (pre-release)" else ""}, engine ${com.lagradost.cloudstream3.BuildConfig.VERSION_NAME}")
+        line(AppInfo.productName, "${AppInfo.version}${if (AppInfo.isPreRelease) " (pre-release)" else ""}, engine ${com.lagradost.cloudstream3.BuildConfig.VERSION_NAME}")
         line("Windows", System.getProperty("os.name") + " " + System.getProperty("os.version") + " " + System.getProperty("os.arch"))
         line("Java", System.getProperty("java.vendor") + " " + System.getProperty("java.version"))
         runCatching {
@@ -57,9 +55,18 @@ object Diagnostics {
             line("DNS setting", prefs.getInt(AndroidRuntime.context.getString(R.string.dns_key), 0).toString())
         }
         line("Smooth motion", com.lagradost.desktop.ui.fluent.Appearance.smoothMotion.toString())
+        line("Player controls", com.lagradost.desktop.ui.screens.player.ControlsGuard.summary())
+        line("Window renderer", com.lagradost.desktop.platform.Graphics.note)
+        line("Graphics policy", com.lagradost.desktop.platform.Graphics.policy.summary())
+        line("Look", (if (com.lagradost.desktop.ui.fluent.Appearance.light) "light" else "full") + " (low-end PC mode: ${com.lagradost.desktop.ui.fluent.Appearance.performance.label}; ${com.lagradost.desktop.platform.LowEnd.describe()})")
+        line("High performance", com.lagradost.desktop.platform.HighPerformance.note)
+        line("Extension sandbox", com.lagradost.desktop.sandbox.PluginSandbox.summary())
+        line("Wheel", com.lagradost.desktop.ui.fluent.WheelLog.text())
         val player = MpvPlayer.active
         if (player != null) {
-            line("Player", "output ${player.getMpvPropertyString("current-vo")}, decoder ${player.getMpvPropertyString("hwdec-current")}, video ${player.getMpvPropertyString("video-params/w")}x${player.getMpvPropertyString("video-params/h")} at ${player.getMpvPropertyString("container-fps")} fps, display ${player.getMpvPropertyString("display-fps")} Hz, dropped ${player.getMpvPropertyString("frame-drop-count")}/${player.getMpvPropertyString("decoder-frame-drop-count")}")
+            val vo = player.getMpvPropertyString("current-vo") ?: player.getMpvPropertyString("vo")
+            val hwdec = player.getMpvPropertyString("hwdec-current") ?: player.getMpvPropertyString("hwdec")
+            line("Player", "output $vo, decoder $hwdec, video ${player.getMpvPropertyString("video-params/w")}x${player.getMpvPropertyString("video-params/h")} at ${player.getMpvPropertyString("container-fps")} fps, display ${player.getMpvPropertyString("display-fps")} Hz, dropped ${player.getMpvPropertyString("frame-drop-count")}/${player.getMpvPropertyString("decoder-frame-drop-count")}")
         }
         sb.append("\nLatest warnings and errors:\n")
         // lines are "MM-dd HH:mm:ss.SSS pid tid L tag: text": the level letter is in the first 40 characters

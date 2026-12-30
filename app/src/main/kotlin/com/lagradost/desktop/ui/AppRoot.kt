@@ -57,17 +57,16 @@ private fun PopupLayer() {
 @Composable
 fun LegacyOverlays() {
     val top = ActivityStack.activities.lastOrNull() ?: DesktopBootstrap.activityOrNull() ?: return
-    val settings = rememberAppSettings()
-    val mode by settings.ui.theme.collectAsState()
-    val primaryColor by settings.ui.primaryColor.collectAsState()
-    val providers = buildList {
-        add(LocalContext provides top)
-        add(LocalActivity provides top)
-        (top as? ViewModelStoreOwner)?.let { add(LocalViewModelStoreOwner provides it) }
-        add(LocalBackPress provides { BackHandlers.dispatch() })
-        add(DeviceLayout.LocalLayout provides PHONE)
+    val providers = androidx.compose.runtime.remember(top) {
+        buildList {
+            add(LocalContext provides top)
+            add(LocalActivity provides top)
+            (top as? ViewModelStoreOwner)?.let { add(LocalViewModelStoreOwner provides it) }
+            add(LocalBackPress provides { BackHandlers.dispatch() })
+            add(DeviceLayout.LocalLayout provides PHONE)
+        }.toTypedArray()
     }
-    CompositionLocalProvider(*providers.toTypedArray()) {
+    CompositionLocalProvider(*providers) {
         com.lagradost.desktop.ui.fluent.FluentMaterialTheme {
             Box(Modifier.fillMaxSize()) {
                 val background = MaterialTheme.colorScheme.background
@@ -87,23 +86,32 @@ fun LegacyOverlays() {
 }
 
 /**
+ * Lightweight Android/Navigation composition locals without Material 3 theme inflation.
+ * Used by pure-Fluent Settings screens so opening Settings avoids ~100 ms MaterialTheme setup;
+ * rare legacy Material preference widgets still wrap themselves in [LegacyContent].
+ */
+@Composable
+fun LegacyContextLocals(content: @Composable () -> Unit) {
+    val top = DesktopBootstrap.activityOrNull() ?: return
+    val providers = androidx.compose.runtime.remember(top) {
+        buildList {
+            add(LocalContext provides top)
+            add(LocalActivity provides top)
+            (top as? ViewModelStoreOwner)?.let { add(LocalViewModelStoreOwner provides it) }
+            add(LocalBackPress provides { com.lagradost.desktop.core.Navigator.back() })
+            add(DeviceLayout.LocalLayout provides PHONE)
+        }.toTypedArray()
+    }
+    CompositionLocalProvider(*providers, content = content)
+}
+
+/**
  * Native UI: hosts content written for the old Compose settings/theme (Material 3 + Android Context
  * locals), such as the upstream preference screens and custom preference widgets.
  */
 @Composable
 fun LegacyContent(content: @Composable () -> Unit) {
-    val top = DesktopBootstrap.activityOrNull() ?: return
-    val settings = rememberAppSettings()
-    val mode by settings.ui.theme.collectAsState()
-    val primaryColor by settings.ui.primaryColor.collectAsState()
-    val providers = buildList {
-        add(LocalContext provides top)
-        add(LocalActivity provides top)
-        (top as? ViewModelStoreOwner)?.let { add(LocalViewModelStoreOwner provides it) }
-        add(LocalBackPress provides { com.lagradost.desktop.core.Navigator.back() })
-        add(DeviceLayout.LocalLayout provides PHONE)
-    }
-    CompositionLocalProvider(*providers.toTypedArray()) {
+    LegacyContextLocals {
         com.lagradost.desktop.ui.fluent.FluentMaterialTheme {
             Surface(Modifier, color = Color.Transparent) { content() }
         }

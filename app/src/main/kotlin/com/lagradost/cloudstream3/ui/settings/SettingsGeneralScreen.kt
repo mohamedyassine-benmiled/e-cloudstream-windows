@@ -7,6 +7,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
@@ -27,11 +28,13 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.insecureApp
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.network.initClient
+import com.lagradost.cloudstream3.ui.settings.SettingsFragmentScreen.launchSafe
 import com.lagradost.cloudstream3.ui.settings.SettingsProvidersScreen.toStringRes
 import com.lagradost.cloudstream3.utils.BatteryOptimizationChecker.isAppRestricted
 import com.lagradost.cloudstream3.utils.BatteryOptimizationChecker.showRequestIgnoreBatteryOptDialog
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.SubtitleHelper.getNameNextToFlagEmoji
+import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement
 import com.lagradost.cloudstream4.AppSettings
 import com.lagradost.cloudstream4.compose.ActionDialog
 import com.lagradost.cloudstream4.compose.PHONE
@@ -44,6 +47,8 @@ import com.mihon.presentation.settings.SearchableSettings
 import com.mihon.presentation.settings.collectAsState
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toPersistentMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 object SettingsGeneralScreen : SearchableSettings {
     @Composable
@@ -87,6 +92,12 @@ object SettingsGeneralScreen : SearchableSettings {
 
         var isBatteryShown by remember { mutableStateOf(false) }
         val context = LocalContext.current
+        // desktop: resolving the Windows default folder can start reg.exe. Keep it off the UI thread.
+        val folderLabel = downloadPathVisual.takeIf { it.isNotBlank() } ?: produceState<String?>("…", context) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { DownloadFileManagement.getDefaultDir(context)?.filePath() }.getOrNull()
+            }
+        }.value
 
         if (isBatteryShown) {
             ActionDialog(
@@ -118,11 +129,29 @@ object SettingsGeneralScreen : SearchableSettings {
             }.sortedBy { fromTagToLanguageName(it) ?: it }
         }
 
+        val appLanguageEntries = remember {
+            appLanguages.associate { (name, code) -> (code to (name to code).nameNextToFlagEmoji()) }
+        }
+        val providerLanguageEntries = remember(languages, default) {
+            mapOf(default) + languages.associateWith { lang ->
+                (getNameNextToFlagEmoji(
+                    lang
+                ) ?: lang)
+            }
+        }
+        val preferredMediaEntries = remember(context) {
+            TvType.entries.filter { it != TvType.Torrent }.associate {
+                it.ordinal.toString() to context.getString(it.toStringRes())
+            }
+                // Ok this looks strange af, but we do this to avoid double movie
+                .toPersistentMap().remove(TvType.AnimeMovie.ordinal.toString())
+        }
+
         return persistentListOf(
             Preference.PreferenceGroup(title = stringResource(R.string.extension_language), preferenceItems = persistentListOf(
                 Preference.PreferenceItem.ListPreference(
                     preference = settings.general.locale,
-                    entries = appLanguages.associate { (name, code) -> (code to (name to code).nameNextToFlagEmoji()) },
+                    entries = appLanguageEntries,
                     title = stringResource(R.string.app_language),
                     icon = painterResource(R.drawable.language_korean_latin_24px),
                     onValueChanged = { value ->
@@ -135,22 +164,14 @@ object SettingsGeneralScreen : SearchableSettings {
                 Preference.PreferenceItem.MultiSelectListPreference(
                     title = stringResource(R.string.provider_lang_settings),
                     icon = painterResource(R.drawable.plugin_lang),
-                    entries = mapOf(default) + languages.associateWith { lang ->
-                        (getNameNextToFlagEmoji(
-                            lang
-                        ) ?: lang)
-                    },
+                    entries = providerLanguageEntries,
                     preference = settings.provider.extensionLanguages
                 ),
                 Preference.PreferenceItem.MultiSelectListPreference(
                     title = stringResource(R.string.preferred_media_settings),
                     icon = painterResource(R.drawable.movie_edit_24px),
                     preference = settings.provider.preferredMedia,
-                    entries = TvType.entries.filter { it != TvType.Torrent }.associate {
-                        it.ordinal.toString() to stringResource(it.toStringRes())
-                    }
-                        // Ok this looks strange af, but we do this to avoid double movie
-                        .toPersistentMap().remove(TvType.AnimeMovie.ordinal.toString()), onValueChanged = { diff ->
+                    entries = preferredMediaEntries, onValueChanged = { diff ->
                         if(diff.contains(TvType.Movie.ordinal.toString())) {
                             settings.provider.preferredMedia.set(diff + TvType.AnimeMovie.ordinal.toString())
                         } else {
@@ -165,13 +186,13 @@ object SettingsGeneralScreen : SearchableSettings {
                 preferenceItems = persistentListOf(
                     Preference.PreferenceItem.TextPreference(
                         icon = painterResource(R.drawable.netflix_download),
-                        subtitle = downloadPathVisual,
+                        subtitle = folderLabel,
                         title = stringResource(R.string.download_path_pref),
                         onClick = {
                             // This is not a ListPreference because the old selection system is
                             // broken af. This needs to be refactored to QuickNovels download path
                             // system.
-                            selectFileSelector.launch(Uri.EMPTY)
+                            selectFileSelector.launchSafe(Uri.EMPTY)
                         },
                     ),
                     Preference.PreferenceItem.SliderPreference(
@@ -234,6 +255,7 @@ object SettingsGeneralScreen : SearchableSettings {
                                 @OptIn(UnsafeSSL::class)
                                 insecureApp.initClient(ctx, ignoreSSL = true)
                             }
+                            com.lagradost.desktop.isolate.IsolatedHost.notifySettingsChanged()
                             return@ListPreference true
                         },
                     ),
@@ -307,4 +329,4 @@ private fun SettingGeneralPreview() {
     CloudStreamPreviewTheme {
         SettingsGeneralScreen.Content()
     }
-}
+}

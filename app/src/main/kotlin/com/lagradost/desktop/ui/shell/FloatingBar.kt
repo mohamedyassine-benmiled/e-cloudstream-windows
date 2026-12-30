@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.shell
 
+import com.lagradost.desktop.ui.fluent.fluentShadow
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import androidx.compose.animation.AnimatedVisibility
@@ -35,15 +36,22 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import com.lagradost.desktop.ui.fluent.LeftToRight
 import com.lagradost.desktop.ui.fluent.visual
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import com.lagradost.desktop.ui.fluent.iconLabel
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -64,6 +72,10 @@ import com.lagradost.desktop.ui.fluent.primaryBorder
 import com.lagradost.desktop.ui.fluent.primaryContent
 import com.lagradost.desktop.ui.fluent.primaryFill
 import com.lagradost.desktop.ui.fluent.rememberInteraction
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -75,55 +87,78 @@ import kotlin.math.roundToInt
 @Composable
 internal fun FloatingTopBar() {
     val c = Fluent.colors
-    val fade by animateFloatAsState(if (ShellState.topBarSolid) 1f else 0f, FluentMotion.tweenStd(260), label = "barFade")
-    val onHome = Navigator.current.route is com.lagradost.desktop.core.Route.Home
+    val fadeState = animateFloatAsState(if (ShellState.topBarSolid) 1f else 0f, FluentMotion.tweenStd(260), label = "barFade")
+    val onHome by remember { androidx.compose.runtime.derivedStateOf { Navigator.current.route is com.lagradost.desktop.core.Route.Home } }
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
             .height(TopBarHeight)
             .drawBehind {
+                val fade = fadeState.value
                 if (fade > 0.01f) {
-                    // the page colour fading out below the bar (it reaches a little lower than the bar itself)
-                    val reach = size.height + 30.dp.toPx()
-                    drawRect(
-                        Brush.verticalGradient(0f to c.bg.copy(alpha = 0.97f * fade), 0.62f to c.bg.copy(alpha = 0.9f * fade), 1f to Color.Transparent, endY = reach),
-                        size = Size(size.width, reach),
-                    )
+                    // the page colour behind the bar while the page has scrolled under it: one flat band, no fade
+                    drawRect(c.bg.copy(alpha = 0.94f * fade), size = Size(size.width, size.height))
                 }
             },
     ) {
-        // what is at the right decides how much room the capsule has: on Home the extension chooser is wide
-        // the same on every page, so the capsule does not move or change when you go from Home to another page
-        val rightNeed = if (ShellState.homeSearchOpen && onHome) 640.dp else 404.dp
-        val wide = maxWidth / 2 >= rightNeed + 250.dp
-        val tight = maxWidth / 2 < rightNeed + 150.dp
-        val narrow = maxWidth < 760.dp
+        // Search and the provider controls share one slot. Opening it must never relocate the tabs.
+        val downloadPill = rememberDownloadPillState()
+        val downloadReserve = if (downloadPill.visible) 86.dp else 0.dp
+        val integrated = !com.lagradost.desktop.platform.WinChrome.windowedBar
+        val leading = if (integrated) 94.dp else 16.dp
+        val actions = (maxWidth - leading - 304.dp - 56.dp - downloadReserve).coerceIn(0.dp, 326.dp)
+        val trailing = actions + 56.dp + downloadReserve
+        val room = maxWidth - leading - trailing
+        val showReload = actions >= 292.dp
+        val showSearch = actions >= 196.dp
+        val editing = showSearch && ShellState.homeSearchOpen
+        // a see-through bar lies on a banner (Home, a title, a person): in Light mode its buttons were dark grey on the dark picture (the search and
+        // reload buttons and the extension chooser could hardly be seen); there they take the dark set of the theme, like the banner's own text
+        val overArt = !ShellState.topBarSolid && !Fluent.colors.dark
+        androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.fluent.LocalFluentColors provides (if (overArt) com.lagradost.desktop.ui.fluent.LocalFluentDarkColors.current ?: Fluent.colors else Fluent.colors)) {
         Row(Modifier.fillMaxSize().padding(start = 14.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             if (!com.lagradost.desktop.platform.WinChrome.windowedBar) {
-                IconButton(Icons.Back, { Navigator.back() }, Modifier.noWindowDrag("topBack"), enabled = Navigator.canGoBack, tooltip = "Back (Alt+Left)")
+                IconButton(Icons.Back, { Navigator.back() }, Modifier.noWindowDrag("topBack"), enabled = Navigator.canGoBack, tooltip = "Back (Alt+Left)", size = com.lagradost.desktop.ui.fluent.BackMetrics.bar, iconSize = com.lagradost.desktop.ui.fluent.BackMetrics.icon)
                 Box(Modifier.width(6.dp))
             }
             // a window with its title bar above the app already shows the logo there: not twice
             if (!com.lagradost.desktop.platform.WinChrome.windowedBar) brandLogo?.let { androidx.compose.foundation.Image(it, "CloudStream", Modifier.size(26.dp)) }
             Box(Modifier.weight(1f))
-            // a window of half a screen (snapped, or the smallest): the search and reload buttons would sit under the capsule; Ctrl+K and the Search page remain
             if (onHome) {
-                if (!narrow) selectedHomeProvider()?.let { ExtensionSearch(it) }
-                if (!narrow) ShellState.homeActions?.let { a ->
+                if (showSearch) ExtensionSearch(selectedHomeProvider(), actions - 46.dp)
+                if (!editing && showReload) ShellState.homeActions?.let { a ->
                     IconButton(Icons.Refresh, a.reload, Modifier.noWindowDrag("reload"), tooltip = "Reload the home page", kind = ButtonKind.Subtle, size = 36.dp)
                     Box(Modifier.width(6.dp))
                 }
-                ProviderSelector(Modifier.widthIn(max = if (narrow) 150.dp else 200.dp).noWindowDrag("provider"))
-                Box(Modifier.width(8.dp))
+                if (!editing) {
+                    val buttons = (if (showSearch) 42.dp else 0.dp) + (if (showReload) 42.dp else 0.dp)
+                    ProviderSelector(Modifier.widthIn(max = (actions - buttons - 8.dp).coerceIn(0.dp, 200.dp)).noWindowDrag("provider"))
+                    Box(Modifier.width(8.dp))
+                }
+            }
+            if (downloadPill.visible) {
+                DownloadPill(downloadPill, Modifier.noWindowDrag("downloadPill"))
+                Box(Modifier.width(6.dp))
             }
             AccountAvatar()
             Box(Modifier.width(captionInset))
         }
-        NavCapsule(
-            compact = !wide,
-            modifier = if (tight) Modifier.align(Alignment.CenterStart).padding(start = 64.dp) else Modifier.align(Alignment.Center),
-        )
+        }
+        // Place in the page direction before the capsule switches to its own LTR coordinate system.
+        val compact = maxWidth < 1308.dp
+        Box(Modifier.align(Alignment.Center).capsuleBounds(leading, trailing)) {
+            NavCapsule(compact = compact, iconsOnly = room < 420.dp, modifier = Modifier)
+        }
     }
+}
+
+/** Center in the window when possible, then constrain to the actual free span. */
+internal fun Modifier.capsuleBounds(leading: Dp, trailing: Dp): Modifier = layout { child, constraints ->
+    val start = leading.roundToPx()
+    val end = constraints.maxWidth - trailing.roundToPx()
+    val capsule = child.measure(constraints.copy(minWidth = 0, maxWidth = (end - start).coerceAtLeast(0)))
+    val x = ((constraints.maxWidth - capsule.width) / 2).coerceIn(start, maxOf(start, end - capsule.width))
+    layout(constraints.maxWidth, capsule.height) { capsule.placeRelative(x, 0) }
 }
 
 /**
@@ -131,64 +166,152 @@ internal fun FloatingTopBar() {
  * Ctrl+K opens it too, and it closes when it loses the focus.
  */
 @Composable
-internal fun ExtensionSearch(provider: String) {
+internal fun ExtensionSearch(provider: String?, fieldWidth: Dp = 280.dp) {
+    val active = !LocalWarmup.current && LocalPageActive.current
+    if (active) {
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            val unregister = ShellState.registerExtensionSearchTarget()
+            onDispose { unregister() }
+        }
+    }
     if (ShellState.homeSearchOpen) {
         androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { ShellState.searchFocus.requestFocus() } }
         // it closes with its button, Esc, a search, or by itself when it loses the focus with nothing typed
-        GlobalSearchBox(Modifier.width(280.dp).noWindowDrag("extSearch"), only = provider, onBlur = { if (ShellState.searchText.isBlank()) ShellState.homeSearchOpen = false }, onDone = { ShellState.homeSearchOpen = false })
+        val entrance = if (Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Off) Modifier else {
+            val progress = remember { androidx.compose.animation.core.Animatable(0f) }
+            androidx.compose.runtime.LaunchedEffect(progress) { progress.animateTo(1f, FluentMotion.tweenIn(180)) }
+            Modifier.graphicsLayer { alpha = 0.45f + 0.55f * progress.value }
+        }
+        GlobalSearchBox(Modifier.width(fieldWidth).then(entrance).noWindowDrag("extSearch"), only = provider, onBlur = { if (ShellState.searchText.isBlank()) ShellState.homeSearchOpen = false }, onDone = { ShellState.homeSearchOpen = false })
         Box(Modifier.width(4.dp))
         IconButton(Icons.Close, { ShellState.homeSearchOpen = false }, Modifier.noWindowDrag("extSearchClose"), tooltip = "Close the search (Esc)", kind = ButtonKind.Subtle, size = 36.dp)
     } else {
-        IconButton(Icons.Search, { ShellState.homeSearchOpen = true }, Modifier.noWindowDrag("extSearchButton"), tooltip = "Search in $provider (Ctrl+K)", kind = ButtonKind.Subtle, size = 36.dp)
+        IconButton(Icons.Search, { ShellState.homeSearchOpen = true }, Modifier.noWindowDrag("extSearchButton"), tooltip = if (provider != null) "Search in $provider (Ctrl+K)" else "Search all extensions (Ctrl+K)", kind = ButtonKind.Subtle, size = 36.dp)
     }
     Box(Modifier.width(6.dp))
 }
 
 /** The pages in one capsule: a pill glides (spring) from the page you leave to the one you open; names show beside the icons while there is room */
+private val CapsuleOuterShape = RoundedCornerShape(26.dp)
+private val CapsuleItemShape = RoundedCornerShape(19.dp)
+
 @Composable
-private fun NavCapsule(compact: Boolean, modifier: Modifier) {
+internal fun NavCapsule(
+    compact: Boolean,
+    modifier: Modifier,
+    iconsOnly: Boolean = false,
+    onCompose: (() -> Unit)? = null,
+    onItemCompose: ((String) -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val c = Fluent.colors
-    val items = navItems + footerItems
+    val items = remember(navItems, footerItems) { navItems + footerItems }
     val selected = items.indexOfFirst { it.id == Navigator.selectedTab.id() }
-    // where each item sits inside the capsule (px), so the pill can glide between them
-    val spots = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
-    val target = spots[selected]
-    val spec = com.lagradost.desktop.ui.fluent.FluentMotion.springSoft<Float>()
-    val pillX by animateFloatAsState(target?.first ?: 0f, spec, label = "pillX")
-    val pillW by animateFloatAsState(target?.second ?: 0f, spec, label = "pillW")
-    val density = LocalDensity.current
-    val shape = RoundedCornerShape(26.dp)
+    val glide = Appearance.motion != com.lagradost.desktop.ui.fluent.Motion.Off
+    // Store measured item bounds in plain arrays and push target updates through a StateFlow so
+    // neither initial layout nor compact-mode expand/shrink frames ever trigger NavCapsule recompositions.
+    val spotX = remember(items.size) { FloatArray(items.size) }
+    val spotW = remember(items.size) { FloatArray(items.size) }
+    val spotReady = remember(items.size) { BooleanArray(items.size) }
+    val targetFlow = remember(items.size) { MutableStateFlow<Pair<Float, Float>?>(null) }
+    val pillX = remember { androidx.compose.animation.core.Animatable(0f) }
+    val pillW = remember { androidx.compose.animation.core.Animatable(0f) }
+    androidx.compose.runtime.LaunchedEffect(selected, glide) {
+        if (glide && selected in items.indices && spotReady[selected]) {
+            targetFlow.value = spotX[selected] to spotW[selected]
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(glide) {
+        if (!glide) return@LaunchedEffect
+        var snapped = false
+        targetFlow.collectLatest { pair ->
+            if (pair == null) return@collectLatest
+            val (tx, tw) = pair
+            if (!snapped) {
+                snapped = true
+                pillX.snapTo(tx)
+                pillW.snapTo(tw)
+            } else {
+                val spec = if (Appearance.light || Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Reduced) {
+                    FluentMotion.tweenStd<Float>(FluentMotion.BASE)
+                } else {
+                    FluentMotion.springSoft<Float>()
+                }
+                coroutineScope {
+                    launch { pillX.animateTo(tx, spec) }
+                    launch { pillW.animateTo(tw, spec) }
+                }
+            }
+        }
+    }
+    val shape = CapsuleOuterShape
     val coloredPill = Appearance.navAccentPill
-    val isClassic = Appearance.theme == "classic"
-    val pillShape = RoundedCornerShape(19.dp)
+    // the default (classic) look is a dark glass capsule; in Light mode it is white glass with dark ink and a dark selected pill (a dark slab on a light page looked heavy)
+    val light = !c.dark
+    val isClassic = Appearance.theme == "classic" && !light
+    val pillColor = if (coloredPill) c.button else if (light) Color(0xFF16171C) else Color(0x2EFFFFFF)
     // laid out left to right in every language (the pill glides to a measured x); in Arabic the items come in the opposite order
     LeftToRight { rtl ->
     Box(
         // a maximized window has no title bar of its own: the top band answers Windows as a caption (drag, double click) unless a control says otherwise
         modifier
             .noWindowDrag("capsule")
-            .shadow(24.dp, shape, clip = false, ambientColor = Color.Black, spotColor = Color.Black)
+            .fluentShadow(
+                if (light) 14.dp else 24.dp,
+                shape,
+                clip = false,
+                ambientColor = if (light) Color(0x40000000) else Color.Black,
+                spotColor = if (light) Color(0x40000000) else Color.Black,
+            )
             .clip(shape)
-            .background(if (isClassic) Color(0xD90B0B10) else c.flyout.copy(alpha = if (Appearance.glass) 0.88f else 0.98f), shape)
-            .hairBorder(if (isClassic) Color(0x2BFFFFFF) else c.strokeStrong.copy(alpha = 0.55f), shape)
+            .background(if (isClassic) Color(0xD90B0B10) else c.flyout.copy(alpha = if (light) 0.94f else if (Appearance.glass) 0.88f else 0.98f), shape)
+            .hairBorder(if (isClassic) Color(0x2BFFFFFF) else if (light) c.stroke else c.strokeStrong.copy(alpha = 0.55f), shape)
             .padding(4.dp),
     ) {
-        if (target != null && selected >= 0) {
+        if (glide && selected >= 0) {
             Box(
                 Modifier
-                    .offset { IntOffset(pillX.roundToInt(), 0) }
-                    .width(with(density) { pillW.toDp() })
-                    .height(38.dp)
-                    .background(if (coloredPill) c.button else Color(0x2EFFFFFF), pillShape),
+                    .matchParentSize()
+                    .drawBehind {
+                        val w = pillW.value.coerceAtLeast(0f)
+                        if (w > 0f) {
+                            val h = 38.dp.toPx()
+                            val r = 19.dp.toPx()
+                            drawRoundRect(
+                                color = pillColor,
+                                topLeft = Offset(pillX.value, (size.height - h) / 2f),
+                                size = Size(w, h),
+                                cornerRadius = CornerRadius(r, r),
+                            )
+                        }
+                    },
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             visual(items.size, rtl).forEach { i ->
                 val item = items[i]
                 // the divider stands between the pages and the utility pages, whichever side they are on
-                if (!rtl && i == navItems.size) Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(18.dp).background(Color(0x26FFFFFF)))
-                CapsuleItem(item, selected = i == selected, showName = i < navItems.size && (!compact || i == selected), onPlace = { x, w -> spots[i] = x to w })
-                if (rtl && i == navItems.size) Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(18.dp).background(Color(0x26FFFFFF)))
+                if (!rtl && i == navItems.size) Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(18.dp).background(if (light) c.divider else Color(0x26FFFFFF)))
+                CapsuleItem(
+                    item,
+                    selected = i == selected,
+                    showName = !iconsOnly && i < navItems.size && (!compact || i == selected),
+                    useTooltip = compact || i >= navItems.size,
+                    staticFill = if (!glide && i == selected) pillColor else Color.Transparent,
+                    onPlace = if (!glide) null else { x, w ->
+                        val changed = !spotReady[i] || spotX[i] != x || spotW[i] != w
+                        if (changed) {
+                            spotX[i] = x
+                            spotW[i] = w
+                            spotReady[i] = true
+                            if (i == selected) {
+                                targetFlow.value = x to w
+                            }
+                        }
+                    },
+                    onCompose = onItemCompose?.let { cb -> { cb(item.id) } },
+                )
+                if (rtl && i == navItems.size) Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(18.dp).background(if (light) c.divider else Color(0x26FFFFFF)))
             }
         }
     }
@@ -196,43 +319,71 @@ private fun NavCapsule(compact: Boolean, modifier: Modifier) {
 }
 
 @Composable
-private fun CapsuleItem(item: NavItem, selected: Boolean, showName: Boolean, onPlace: (Float, Float) -> Unit) {
+private fun CapsuleItem(
+    item: NavItem,
+    selected: Boolean,
+    showName: Boolean,
+    useTooltip: Boolean,
+    staticFill: Color,
+    onPlace: ((Float, Float) -> Unit)?,
+    onCompose: (() -> Unit)? = null,
+) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val c = Fluent.colors
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(19.dp)
+    val shape = CapsuleItemShape
+    val light = !c.dark
     val activeFg = if (Appearance.navAccentPill) c.onButton else Color.White
-    val tint by androidx.compose.animation.animateColorAsState(
-        if (selected) activeFg else if (hovered) Color(0xE6FFFFFF) else Color(0x99FFFFFF),
-        FluentMotion.tweenStd(160), label = "tint",
-    )
+    val tint = if (selected) activeFg else if (light) (if (hovered) c.text else c.textSecondary) else if (hovered) Color(0xE6FFFFFF) else Color(0x99FFFFFF)
+    val tintState = if (onPlace != null) androidx.compose.animation.animateColorAsState(
+        tint, FluentMotion.tweenStd(160), label = "tint",
+    ) else null
     val body = @Composable {
         Row(
             Modifier
                 .height(38.dp)
                 .clip(shape)
-                .background(if (hovered && !selected) Color(0x14FFFFFF) else Color.Transparent, shape)
+                .background(if (hovered && !selected) (if (light) c.subtleHover else Color(0x14FFFFFF)) else staticFill, shape)
+                .iconLabel(if (showName) null else item.label)
+                .semantics { this.selected = selected }
                 .fluentClickable(source, true, shape, Role.Tab) { Navigator.goTab(tabOf(item.id)) }
                 .padding(horizontal = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NavIcon(item, size = 18.dp, tint = tint)
-            AnimatedVisibility(
-                showName,
-                enter = fadeIn(FluentMotion.tweenIn(200)) + expandHorizontally(FluentMotion.tweenIn(260)),
-                exit = fadeOut(FluentMotion.tweenOut(120)) + shrinkHorizontally(FluentMotion.tweenOut(200)),
-            ) {
-                Row {
-                    Box(Modifier.width(8.dp))
-                    FText(item.label, style = Fluent.type.bodyStrong, color = tint, maxLines = 1, softWrap = false)
-                }
+            if (tintState != null) CapsuleItemVisual(item, showName, tintState)
+            else {
+                NavIcon(item, size = 18.dp, tint = tint)
+                if (showName) FText(item.label, Modifier.padding(start = 8.dp), color = tint, style = Fluent.type.bodyStrong, maxLines = 1, softWrap = false)
             }
         }
     }
     // names that are not shown (a narrow window, the two utility pages) are in a tip
     // the place is reported by a box that is a direct child of the capsule row: inside the tooltip wrapper the position is relative to the wrapper, which put the
     // light pill at the left end (over Home) for every item that shows no name, Settings always
-    Box(Modifier.onGloballyPositioned { onPlace(it.positionInParent().x, it.size.width.toFloat()) }) {
-        if (showName) body() else Tooltip(item.label) { body() }
+    Box(if (onPlace == null) Modifier else Modifier.onGloballyPositioned { onPlace(it.positionInParent().x, it.size.width.toFloat()) }) {
+        // Keep a stable parent when selection changes, otherwise the label animation restarts at its end.
+        if (useTooltip) Tooltip(item.label) { body() } else body()
+    }
+}
+
+@Composable
+private fun CapsuleItemVisual(
+    item: NavItem,
+    showName: Boolean,
+    tintState: androidx.compose.runtime.State<Color>,
+) {
+    // Defer tintState.value reads to BasicText's ColorProducer draw phase so color fade frames never recompose.
+    val tintProvider = remember(tintState) { { tintState.value } }
+    NavIcon(item, size = 18.dp, tintProvider = tintProvider)
+    AnimatedVisibility(
+        showName,
+        enter = fadeIn(FluentMotion.tweenIn(180)) + expandHorizontally(FluentMotion.tweenStd(200), expandFrom = Alignment.Start),
+        exit = fadeOut(FluentMotion.tweenOut(100)) + shrinkHorizontally(FluentMotion.tweenStd(200), shrinkTowards = Alignment.Start),
+    ) {
+        Row {
+            Box(Modifier.width(8.dp))
+            FText(item.label, colorProvider = tintProvider, style = Fluent.type.bodyStrong, maxLines = 1, softWrap = false)
+        }
     }
 }

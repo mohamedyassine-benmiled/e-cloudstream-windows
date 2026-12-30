@@ -18,15 +18,20 @@ The executable remains `CloudStream.exe` and installed data stays under `%APPDAT
 
 Automatic/manual app updates use **this fork's release repository**, never cs3d's. The updater accepts this fork's prereleases even though version labels no longer contain `-eimon`, selects the correct EXE/MSI/portable package and verifies SHA-256 before installation. The update notification setting remains respected.
 
+### Linux
+
+Linux is experimental and has no packages here; it can be run from source (`./gradlew :app:runDev`). The bundled player library is for Windows, so the system's **libmpv** must be installed. **Extensions are not sandboxed on Linux:** the isolated extension process uses Windows AppContainer, so there extensions run inside the app with your user's rights. Install only extensions you trust.
+
 ## Fork features
 
-- Provider-owned account **Continue Watching**, with progress, pagination and episode/timestamp resume.
+- Provider-owned account **Continue Watching**, with progress, pagination and episode/timestamp resume. The row is there only while you are signed in to an extension that offers it; signed out, or with any other extension, Home looks as usual.
+- Playback positions for an extension that asks for them, so that it can keep your website account up to date.
 - Cloud series-page progress: earlier same-season/same-audio episodes are inferred watched in memory, not imported into local history; Resume uses the saved timestamp.
 - Native **Watching – New Episodes**: launches the latest eligible episode in the saved audio edition at **00:00** after revalidation.
 - Cloud-aware spoiler handling and Windows touchscreen swipe/player controls.
 - Touch double-tap seeking on the video: left half rewinds 10 seconds, right half skips 10 seconds. Mouse double-click keeps fullscreen behaviour.
 
-Account features are available to extensions that advertise the required host capabilities, such as remote-list reading, exact resume, cloud title progress, and latest-episode discovery. Other extensions continue to work normally without these optional features. Website login, episode matching and optional uploads remain extension responsibilities. Opening details/rows does not advance website progress. Existing optional uploads remain position-based, not immediate pause/exit reporting, and have no durable offline queue.
+Account features are available to extensions that advertise the required host capabilities, such as remote-list reading, exact resume, cloud title progress, and latest-episode discovery. Other extensions continue to work normally without these optional features. Website login, episode matching and optional uploads remain extension responsibilities. Opening details/rows does not advance website progress. An extension that supports progress reporting is told the position about every 20 seconds and on pause, end and exit; whether it uploads that is the extension's own setting. There is no durable offline queue.
 
 ## Development
 

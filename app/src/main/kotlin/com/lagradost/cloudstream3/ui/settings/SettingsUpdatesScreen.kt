@@ -7,8 +7,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.res.integerArrayResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringArrayResource
@@ -69,6 +72,12 @@ object SettingsUpdatesScreen : SearchableSettings {
             }
 
         val visualBackupPath by settings.backup.visualPath.collectAsState()
+        // desktop: resolve default backup dir off the UI thread
+        val backupFolderLabel = visualBackupPath.takeIf { it.isNotBlank() } ?: produceState<String?>("…") {
+            value = withContext(Dispatchers.IO) {
+                runCatching { CloudStreamApp.context?.let { BackupUtils.getDefaultBackupDir(it)?.filePath() } }.getOrNull()
+            }
+        }.value
         var showDialog by remember { mutableStateOf(false) }
 
         if (showDialog) {
@@ -113,7 +122,8 @@ object SettingsUpdatesScreen : SearchableSettings {
                     Preference.PreferenceItem.TextPreference(
                         title = stringResource(R.string.backup_path_title),
                         icon = painterResource(R.drawable.folder_24px),
-                        subtitle = visualBackupPath,
+                        // desktop: the default folder is named too (blank until a folder was chosen: nobody could see where backups go)
+                        subtitle = backupFolderLabel,
                         onClick = {
                             // This is not a ListPreference because the old selection system is
                             // broken af. This needs to be refactored to QuickNovels download path

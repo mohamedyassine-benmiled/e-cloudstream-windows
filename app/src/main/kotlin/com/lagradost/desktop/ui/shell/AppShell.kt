@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.shell
 
+import com.lagradost.desktop.ui.fluent.fluentShadow
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import androidx.compose.animation.AnimatedContent
@@ -7,6 +8,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -42,6 +44,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -54,6 +57,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import kotlinx.coroutines.launch
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -78,6 +83,7 @@ import com.lagradost.desktop.ui.fluent.FText
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentMotion
 import com.lagradost.desktop.ui.fluent.FluentShapes
+import com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy
 import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.IconButton
 import com.lagradost.desktop.ui.fluent.Icons
@@ -105,6 +111,8 @@ import com.lagradost.desktop.ui.screens.search.SearchScreen
 import com.lagradost.desktop.ui.screens.settings.SettingsScreen
 import com.lagradost.desktop.ui.screens.common.SectionPage
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Cross page UI state of the shell */
 val TopBarHeight = 52.dp
@@ -114,6 +122,33 @@ object ShellState {
     var topBarSolid by mutableStateOf(true)
 
     val searchFocus = FocusRequester()
+    val settingsSearchFocus = FocusRequester()
+
+    private val searchFocusTargets = HashSet<Any>()
+    private val extensionSearchTargets = HashSet<Any>()
+    private val openSearchSuggestionPopups = HashSet<Any>()
+
+    val hasMountedSearchFocus: Boolean get() = searchFocusTargets.isNotEmpty()
+    val hasMountedExtensionSearch: Boolean get() = extensionSearchTargets.isNotEmpty()
+    val hasOpenSearchSuggestions: Boolean get() = openSearchSuggestionPopups.isNotEmpty()
+
+    fun registerSearchFocusTarget(): () -> Unit {
+        val token = Any()
+        searchFocusTargets.add(token)
+        return { searchFocusTargets.remove(token) }
+    }
+
+    fun registerExtensionSearchTarget(): () -> Unit {
+        val token = Any()
+        extensionSearchTargets.add(token)
+        return { extensionSearchTargets.remove(token) }
+    }
+
+    fun registerOpenSearchSuggestions(): () -> Unit {
+        val token = Any()
+        openSearchSuggestionPopups.add(token)
+        return { openSearchSuggestionPopups.remove(token) }
+    }
 
     /** Home (floating bar look): the search of the extension shown there is open as a box instead of a button */
     var homeSearchOpen by mutableStateOf(false)
@@ -122,7 +157,7 @@ object ShellState {
     var dockHidden by mutableStateOf(false)
 
     /** The window title (the player shows what is playing) */
-    var windowTitle by mutableStateOf(if (com.lagradost.desktop.platform.MultiInstance.number > 1) "e-cloudstream (${com.lagradost.desktop.platform.MultiInstance.number})" else "e-cloudstream")
+    var windowTitle by mutableStateOf(if (com.lagradost.desktop.platform.MultiInstance.number > 1) "CloudStream (${com.lagradost.desktop.platform.MultiInstance.number})" else "CloudStream")
     var searchText by mutableStateOf("")
 
     /** Artwork whose colours tint the window behind the pages (Appearance > Backdrop > Ambient) */
@@ -144,6 +179,7 @@ val LocalDockStart = androidx.compose.runtime.staticCompositionLocalOf { 0.dp }
 /** Pages with a full-bleed header call this: the top bar becomes solid once [scrolled] */
 @Composable
 fun TopBarOverlay(scrolled: Boolean) {
+    if (!LocalPageActive.current) return
     // two pages are composed while one replaces the other: the one that goes must not hand the bar back to "solid" after the new one made it see-through
     val token = remember { Any() }
     LaunchedEffect(scrolled) { overlayOwner = token; ShellState.topBarSolid = scrolled }
@@ -155,6 +191,7 @@ private var overlayOwner: Any? = null
 /** A page names the artwork it shows; the ambient backdrop takes its colours */
 @Composable
 fun AmbientArtwork(url: String?, headers: Map<String, String>? = null) {
+    if (!LocalPageActive.current) return
     LaunchedEffect(url) {
         if (url.isNullOrBlank()) return@LaunchedEffect
         ShellState.ambientUrl = url
@@ -201,20 +238,40 @@ private val DockInset = 78.dp
 @Composable
 fun AppShell() {
     val c = Fluent.colors
-    // 1 = the bottom dock is shown, 0 = it has slid away; a new page always shows it
-    // (only when "Hide the dock while scrolling" is on in Settings)
-    val dockShown by animateFloatAsState(if (Appearance.dockAutoHide && ShellState.dockHidden && !com.lagradost.desktop.ui.fluent.InputMode.touchUi) 0f else 1f, FluentMotion.tweenIn(220), label = "dockShown")
-    LaunchedEffect(Navigator.current.id) { ShellState.dockHidden = false }
+    // Isolate Navigator.current reads behind derivedStateOf booleans so regular route changes
+    // (Home <-> Search <-> Library <-> Details <-> Settings) do not recompose AppShell itself.
+    val isFullWindow by remember {
+        androidx.compose.runtime.derivedStateOf {
+            val r = Navigator.current.route
+            r is Route.Player || r is Route.Setup
+        }
+    }
+    val isPlayerRoute by remember {
+        androidx.compose.runtime.derivedStateOf { Navigator.current.route is Route.Player }
+    }
+    val showNewEpisodesPopup by remember {
+        androidx.compose.runtime.derivedStateOf {
+            val r = Navigator.current.route
+            r !is Route.Player && r != Route.Schedule
+        }
+    }
+    LaunchedEffect(Unit) {
+        androidx.compose.runtime.snapshotFlow { Navigator.current.id }.collect {
+            ShellState.dockHidden = false
+            ShellState.homeSearchOpen = false
+        }
+    }
     // Arabic (and the other right-to-left languages): the screens are laid out from the right; the title bar above stays as Windows draws it
     androidx.compose.runtime.CompositionLocalProvider(
         androidx.compose.ui.platform.LocalLayoutDirection provides if (com.lagradost.desktop.i18n.Tr.rtl) androidx.compose.ui.unit.LayoutDirection.Rtl else androidx.compose.ui.unit.LayoutDirection.Ltr,
+        LocalPageStates provides rememberSaveableStateHolder(),
     ) {
     Box(Modifier.fillMaxSize().background(c.bg)) {
         ScreenWarmup()
         SupportPrompt.Effect()
-        if (Navigator.current.route is Route.Player || Navigator.current.route is Route.Setup) {
+        if (isFullWindow) {
             // the player and the setup wizard own the whole window; the player keeps the usual left-to-right order of a video player (time line, buttons)
-            if (Navigator.current.route is Route.Player) androidx.compose.runtime.CompositionLocalProvider(
+            if (isPlayerRoute) androidx.compose.runtime.CompositionLocalProvider(
                 androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr,
             ) { PageHost() } else PageHost()
         } else {
@@ -262,26 +319,47 @@ fun AppShell() {
                             }
                         },
                     )
-                    BottomDock(Modifier.align(Alignment.BottomCenter), dockShown)
+                    BottomDock(Modifier.align(Alignment.BottomCenter))
                 }
             }
         }
         ToastLayer()
+        if (showNewEpisodesPopup) NewEpisodesPopup()
         if (com.lagradost.desktop.tools.FrameStats.enabled) com.lagradost.desktop.tools.GpuBenchLayer()
         com.lagradost.desktop.ui.CloudflareSolveBar()
+        com.lagradost.desktop.update.UpdateUi.Banner()
     }
     }
 }
 
 /** Artwork colours behind everything: the page's artwork decoded tiny and stretched, under a scrim */
 @Composable
-private fun AmbientBackdrop() {
+internal fun AmbientBackdrop() {
     val c = Fluent.colors
     if (Appearance.backdrop != Backdrop.Ambient) return
-    Crossfade(ShellState.ambientUrl, animationSpec = FluentMotion.tweenStd(700), label = "ambient") { url ->
-        if (url != null) SoftImage(url, ShellState.ambientHeaders, Modifier.fillMaxSize().graphicsLayer { scaleX = 1.3f; scaleY = 1.3f }, alpha = if (c.dark) 0.5f else 0.35f, tiny = true)
+    val renderPolicy = com.lagradost.desktop.ui.fluent.LocalImageRenderPolicy.current
+    val light = renderPolicy?.light ?: LocalUiMotionPolicy.current.light
+    val softwareRenderer = renderPolicy?.softwareRenderer ?: LocalUiMotionPolicy.current.softwareRenderer
+    val crossfadeMs = renderPolicy?.imageCrossfadeMs ?: LocalUiMotionPolicy.current.imageCrossfadeMs
+    if (!light && !softwareRenderer) {
+        Crossfade(
+            ShellState.ambientUrl,
+            animationSpec = if (crossfadeMs == 0) snap() else FluentMotion.tweenStd(700),
+            label = "ambient",
+        ) { url ->
+            if (url != null) SoftImage(
+                url,
+                ShellState.ambientHeaders,
+                Modifier.fillMaxSize().testTag("ambient-soft-backdrop").graphicsLayer { scaleX = 1.3f; scaleY = 1.3f },
+                alpha = if (c.dark) 0.5f else 0.35f,
+                tiny = true,
+            )
+        }
     }
-    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(c.bg.copy(alpha = 0.5f), c.bg.copy(alpha = 0.8f), c.bg.copy(alpha = 0.92f)))))
+    val scrimBrush = remember(c.bg) {
+        Brush.verticalGradient(listOf(c.bg.copy(alpha = 0.5f), c.bg.copy(alpha = 0.8f), c.bg.copy(alpha = 0.92f)))
+    }
+    Box(Modifier.fillMaxSize().background(scrimBrush))
 }
 
 /** The page layer: rounded where it meets the navigation, see-through to the ambient backdrop */
@@ -299,8 +377,20 @@ private fun ContentArea(shape: Shape, topNav: Boolean = false, edge: Boolean = f
         // the user's own picture, dimmed with the page colour so the text stays readable
         if (Appearance.wallpaper.isNotBlank()) {
             val ctx = coil3.compose.LocalPlatformContext.current
-            val request = remember(Appearance.wallpaper) { coil3.request.ImageRequest.Builder(ctx).data(java.io.File(Appearance.wallpaper)).size(1920, 1080).build() }
-            coil3.compose.AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+            val request = remember(Appearance.wallpaper) {
+                coil3.request.ImageRequest.Builder(ctx)
+                    .data(java.io.File(Appearance.wallpaper))
+                    .size(1920, 1080)
+                    .precision(coil3.size.Precision.INEXACT)
+                    .build()
+            }
+            coil3.compose.AsyncImage(
+                request,
+                null,
+                Modifier.fillMaxSize(),
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                filterQuality = androidx.compose.ui.graphics.FilterQuality.Low,
+            )
             Box(Modifier.fillMaxSize().background(layer.copy(alpha = Appearance.wallpaperDim)))
         }
         // with the dock the page runs the whole height and scrolls under the floating dock (a page that ended above it left a flat band across the bottom);
@@ -322,7 +412,7 @@ private fun ContentArea(shape: Shape, topNav: Boolean = false, edge: Boolean = f
  * on it; Icons: never opens; Labels: always open, the page leaves room for it.
  */
 @Composable
-private fun SideRail(modifier: Modifier, end: Boolean) {
+internal fun SideRail(modifier: Modifier, end: Boolean) {
     val c = Fluent.colors
     val style = Appearance.navStyle
     var hovered by remember { mutableStateOf(false) }
@@ -363,45 +453,170 @@ private fun SideRail(modifier: Modifier, end: Boolean) {
                     }
                 }
             }
-            .shadow(if (floating) 24.dp else 0.dp, shape, clip = false)
+            .let { if (floating) it.fluentShadow(24.dp, shape, clip = false) else it }
             .background(if (floating) c.flyout else Color.Transparent, shape)
             .then(if (floating) Modifier.hairBorder(c.stroke, shape) else Modifier),
     )
 }
 
+/** What the pages in the history remember while another page is shown (where a list stands, what is open) */
+private val LocalPageStates = androidx.compose.runtime.staticCompositionLocalOf<androidx.compose.runtime.saveable.SaveableStateHolder?> { null }
+
+/** True only for the currently visible page; false for top-level tabs kept warm offstage. */
+// Tab activation changes frequently. Only observers of visibility should recompose.
+val LocalPageActive = androidx.compose.runtime.compositionLocalOf { true }
+
+private val InactiveTabMotionPolicy = com.lagradost.desktop.ui.fluent.UiMotionPolicy(
+    windowActive = false,
+    motion = com.lagradost.desktop.ui.fluent.Motion.Off,
+    light = true,
+)
+
+/**
+ * Keeps up to [MAX_WARM_TABS] visited top-level tab compositions mounted offstage (0 measure, 0 layout, 0 draw,
+ * paused animations/timers) so switching between Home, Search, Library, Schedule, Downloads, Extensions, and Settings
+ * is instantaneous (< 5 ms) instead of tearing down and rebuilding entire screens (150–300 ms stalls).
+ */
+internal object PageHostCache {
+    private const val MAX_WARM_TABS = 7
+    private val trimVersion = androidx.compose.runtime.mutableIntStateOf(0)
+
+    internal fun version(): Int = trimVersion.intValue
+
+    /** Evicts all inactive cached tab compositions (called on minimize, playback entry, or memory pressure). */
+    fun trim() {
+        if (java.awt.EventQueue.isDispatchThread()) {
+            trimVersion.intValue++
+        } else {
+            java.awt.EventQueue.invokeLater { trimVersion.intValue++ }
+        }
+    }
+
+    internal fun cacheKeyFor(route: Route): String? = when (route) {
+        Route.Home -> "tab:Home"
+        Route.Library -> "tab:Library"
+        Route.Schedule -> "tab:Schedule"
+        Route.Downloads -> "tab:Downloads"
+        Route.Extensions -> "tab:Extensions"
+        is Route.Search -> if (route.query.isNullOrBlank() && route.only == null) "tab:Search" else null
+        is Route.Settings -> if (route.page == null) "tab:Settings" else null
+        else -> null
+    }
+
+    internal fun maxSlots(): Int = when {
+        Appearance.light || lowOnMemory() -> 0
+        Appearance.limitPreloading -> 2 // Home and the foreground tab
+        else -> MAX_WARM_TABS
+    }
+}
+
+/**
+ * Skips measure, layout, draw, and pointer hit-testing completely while [hidden] is true,
+ * keeping the Compose tree and lazy list state warm in memory at zero frame cost.
+ */
+private fun Modifier.offstage(hidden: Boolean): Modifier = if (!hidden) this else layout { _, _ -> layout(0, 0) {} }
+
 @Composable
 private fun PageHost() {
-    val holder = rememberSaveableStateHolder()
+    // kept by the shell, not here: the video page is shown by another copy of this host (it owns the whole window), and with a holder of its own
+    // every page forgot where it stood once a video had played (Home back at its top, a series back above its episodes)
+    val holder = LocalPageStates.current ?: rememberSaveableStateHolder()
     val entry = Navigator.current
-    AnimatedContent(
-        targetState = entry,
-        transitionSpec = {
-            when {
-                // the video page has a window of its own (a heavyweight canvas) that no fade or slide reaches: it stood there, grey or white, while the page faded
-                // in around it. Into and out of the video there is no motion at all.
-                // Into the video: the page we leave dissolves to the black of the video page (which lies under it and takes no motion itself, so the video's
-                // window is not asked to fade); out of it nothing moves. Before it was a hard cut from a bright page to black.
-                targetState.route is Route.Player -> (androidx.compose.animation.EnterTransition.None togetherWith fadeOut(FluentMotion.tweenOut(FluentMotion.FAST + 40))).apply { targetContentZIndex = -1f }
-                initialState.route is Route.Player -> androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
-                // only what moves cheaply: a fade and a short rise (a scale of the whole page redrew it at another size on every frame), a moment late
-                Navigator.lastWasBack -> fadeIn(FluentMotion.tweenInAfter(FluentMotion.BASE, 20)) togetherWith fadeOut(FluentMotion.tweenOut(70))
-                else -> (fadeIn(FluentMotion.tweenInAfter(FluentMotion.BASE + 20, 20)) + slideInVertically(FluentMotion.tweenSoftAfter(FluentMotion.SLOW, 20)) { 16 }) togetherWith fadeOut(FluentMotion.tweenOut(70))
-            }
-        },
-        label = "page",
-    ) { e ->
-        holder.SaveableStateProvider(e.id) { Page(e) }
+    val currentRoute = entry.route
+    val isPlayer = currentRoute is Route.Player
+
+    val currentWarmKey = PageHostCache.cacheKeyFor(currentRoute)
+    val maxSlots = PageHostCache.maxSlots()
+    // Rebuild the set on every trim, even when the slot budget is unchanged.
+    // The visible tab keeps its Compose key. A zero budget must never mount it twice.
+    val trimTick = PageHostCache.version()
+    val warmSlots = remember(trimTick, isPlayer, maxSlots) { androidx.compose.runtime.mutableStateMapOf<String, Entry>() }
+    val warmOrder = remember(trimTick, isPlayer, maxSlots) { ArrayDeque<String>() }
+
+    if (currentWarmKey != null && !isPlayer && maxSlots > 0) {
+        val existing = warmSlots[currentWarmKey]
+        if (existing == null || existing.route != entry.route) {
+            warmSlots[currentWarmKey] = entry
+        }
+        warmOrder.remove(currentWarmKey)
+        warmOrder.addLast(currentWarmKey)
+        while (warmOrder.size > maxSlots) {
+            // Keep Home cached whenever possible since returning to Home is the most frequent transition
+            val evictIdx = warmOrder.indexOfFirst { it != "tab:Home" && it != currentWarmKey }
+            if (evictIdx < 0) break
+            val evictKey = warmOrder.removeAt(evictIdx)
+            warmSlots.remove(evictKey)
+        }
     }
+
+    val animatePage = !isPlayer && !com.lagradost.desktop.platform.Graphics.isSoftwareRenderer && Appearance.motion != com.lagradost.desktop.ui.fluent.Motion.Off
+    // Seed the first frame before layout. Resetting opacity from a launched effect flashed the
+    // new page at full brightness and then blanked it, especially during rapid tab switches.
+    val pageModifier = if (animatePage) {
+        val progress = remember(entry.id) { androidx.compose.animation.core.Animatable(0f) }
+        val back = remember(entry.id) { Navigator.lastWasBack }
+        val slide = !back && Appearance.motion == com.lagradost.desktop.ui.fluent.Motion.Full
+        LaunchedEffect(progress) {
+            progress.animateTo(1f, FluentMotion.tweenIn(if (back) 160 else 235))
+        }
+        Modifier.fillMaxSize().graphicsLayer {
+            val p = progress.value
+            alpha = 0.68f + 0.32f * p
+            translationY = if (slide) (1f - p) * 7.dp.toPx() else 0f
+        }
+    } else Modifier.fillMaxSize()
+
+    Box(Modifier.fillMaxSize()) {
+        // Mounted warm top-level tab slots (inactive slots run offstage at 0 layout/draw/animation cost)
+        if (!isPlayer && warmSlots.isNotEmpty()) {
+            warmSlots.entries.forEach { (slotKey, slotEntry) ->
+                val isActive = currentWarmKey == slotKey
+                androidx.compose.runtime.key(slotKey) {
+                    val slotMod = if (isActive) pageModifier else Modifier.offstage(hidden = true)
+                    Box(slotMod) {
+                        val basePolicy = com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy.current
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            com.lagradost.desktop.core.LocalNavEntry provides slotEntry,
+                            LocalPageActive provides isActive,
+                            com.lagradost.desktop.ui.fluent.LocalUiMotionPolicy provides if (isActive) basePolicy else InactiveTabMotionPolicy,
+                        ) {
+                            holder.SaveableStateProvider(slotKey) {
+                                Page(slotEntry)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active non-cached page (Details, Person, Section, Player, Setup, query Search, subpage Settings)
+        if (currentWarmKey == null || isPlayer || maxSlots <= 0) {
+            androidx.compose.runtime.key(entry.id) {
+                Box(pageModifier) {
+                    holder.SaveableStateProvider(entry.id) {
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            com.lagradost.desktop.core.LocalNavEntry provides entry,
+                            LocalPageActive provides true,
+                        ) {
+                            Page(entry)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // pages that left the stack drop their saved state
     val ids = Navigator.stack.map { it.id }
     LaunchedEffect(ids) {
         // SaveableStateHolder keeps what it has seen; popped entries are removed here
-        lastSeen.filter { it !in ids }.forEach { holder.removeState(it); com.lagradost.desktop.ui.screens.settings.SettingsNav.views.remove(it) }
+        lastSeen.filter { it !in ids }.forEach { holder.removeState(it) }
         lastSeen = ids
     }
 }
 
 private var lastSeen: List<Long> = emptyList()
+
 
 /** Scrolling a page down (some distance, so a nudge does not count) hides the bottom dock, scrolling up brings it back; nothing is consumed */
 private val dockScroll = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
@@ -419,66 +634,66 @@ private val dockScroll = object : androidx.compose.ui.input.nestedscroll.NestedS
     }
 }
 
-/**
- * The first visit of a page cost 100 to 350 ms in which the window did not move (class loading, text layout and the JIT of that page's code;
- * measured with /framestats). A few seconds after the start, once, each of those pages is composed and laid out off screen (never drawn, not
- * reachable by the pointer), one every 1.4 s, so the first real visit finds it warm. Stops when a video starts. -Dcloudstream.warmup=false turns it off.
- */
 /** Less than 1.5 GB of the PC's memory is free: the app should not take more for work nobody asked for */
 private fun lowOnMemory(): Boolean = runCatching {
     (java.lang.management.ManagementFactory.getOperatingSystemMXBean() as com.sun.management.OperatingSystemMXBean).freeMemorySize < 1_500L * 1024 * 1024
 }.getOrDefault(false)
 
-/** Returns once 60 frames in a row came within 22 ms of each other (gives up after 20 s) */
-private suspend fun awaitCalmFrames() {
-    val give = System.currentTimeMillis() + 20_000
-    var calm = 0
-    var last = androidx.compose.runtime.withFrameNanos { it }
-    while (calm < 60 && System.currentTimeMillis() < give) {
-        val now = androidx.compose.runtime.withFrameNanos { it }
-        calm = if ((now - last) / 1_000_000 <= 22) calm + 1 else 0
-        last = now
-    }
-}
-
 @Composable
 private fun ScreenWarmup() {
     if (System.getProperty("cloudstream.warmup") == "false") return
-    var step by remember { androidx.compose.runtime.mutableIntStateOf(-1) }
-    val density = androidx.compose.ui.platform.LocalDensity.current
+    // On smaller machines wait for real playback before starting proxy servers, mpv and the overlay.
+    if (Appearance.light || Appearance.limitPreloading) return
     LaunchedEffect(Unit) {
-        com.lagradost.desktop.ui.Startup.revealed.await()
-        // not while the extensions are still loading and updating (several seconds of heavy work in parallel, the pages would only add to it)
+        val startup = com.lagradost.desktop.ui.Startup
         val pm = com.lagradost.cloudstream3.plugins.PluginManager
-        val giveUp = System.currentTimeMillis() + 60_000
-        while (!(pm.loadedLocalPlugins && pm.loadedOnlinePlugins) && System.currentTimeMillis() < giveUp) delay(500)
-        delay(3000)
-        // the icons of every page, parsed on a thread of its own: cheap in memory, so also when memory is short
-        com.lagradost.desktop.ui.AndroidResourceImages.preloadVectors(density)
-        // the player's native library (a 39 MB DLL and its bindings) loads here too: the first video loaded it on the UI thread, about 100 ms of the first frame of the player
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { com.lagradost.desktop.player.Mpv.INSTANCE } }
-        // the pages are composed off screen to warm them: with little free memory that work is what makes the window stall, so it is left out
-        if (lowOnMemory()) return@LaunchedEffect
-        for (i in 0 until 5) {
-            if (Navigator.current.route is Route.Player || lowOnMemory()) break
-            // only while the window is calm: a page composed while the extensions are loading (or Chromium is starting) would add its own freeze
-            awaitCalmFrames()
-            step = i
-            delay(1400)
+        startup.revealed.await()
+        if (Appearance.light || lowOnMemory()) return@LaunchedEffect
+        withTimeoutOrNull(60_000L) {
+            pm.localPluginsReady.await()
+            pm.onlinePluginsReady.await()
         }
-        step = -1
-    }
-    if (step < 0) return
-    Box(Modifier.requiredSize(1100.dp, 700.dp).graphicsLayer { translationX = -30000f }.drawWithContent { }) {
-        when (step) {
-            0 -> LibraryScreen()
-            1 -> ExtensionsScreen()
-            2 -> SettingsScreen(Route.Settings())
-            3 -> DownloadsScreen()
-            4 -> SearchScreen(Route.Search())
+        delay(2500)
+        // Off-EDT warmup only: pre-load heavy screen & player classes + native proxies without touching the UI thread
+        // (eliminates the 60-frame awaitCalmFrames idle spin and 100–250 ms offscreen EDT composition stalls on Home).
+        if (Appearance.light || lowOnMemory() || Navigator.current.route is Route.Player) return@LaunchedEffect
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { com.lagradost.desktop.player.HlsProxy.warmUp(); com.lagradost.desktop.player.DashProxy.warmUp(); com.lagradost.desktop.player.RangeProxy.warmUp() }
+            runCatching { com.lagradost.desktop.torrent.TorrentEngine.isTorrent(null) }
+            runCatching {
+                val m = com.lagradost.desktop.player.Mpv.INSTANCE
+                m.mpv_create()?.let { core ->
+                    try {
+                        for ((k, v) in listOf("vo" to "null", "ao" to "null", "idle" to "yes", "config" to "no")) m.mpv_set_option_string(core, k, v)
+                        m.mpv_initialize(core)
+                    } finally {
+                        m.mpv_terminate_destroy(core)
+                    }
+                }
+            }
+        }
+        // Prewarm the pooled GPU overlay window once the user has been idle for 3 s without spinning withFrameNanos
+        if (com.lagradost.desktop.ui.screens.player.NativeVideo.available() && !Appearance.light && !lowOnMemory()) {
+            val deadline = System.currentTimeMillis() + 60_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (Navigator.current.route is Route.Player || Appearance.light || lowOnMemory()) return@LaunchedEffect
+                val idleMs = System.currentTimeMillis() - com.lagradost.desktop.ui.fluent.InputMode.lastInputAt
+                if (Navigator.current.route == Route.Home && idleMs >= 3_000L) {
+                    java.awt.Window.getWindows().firstOrNull { it is androidx.compose.ui.awt.ComposeWindow && it.isShowing }
+                        ?.let { runCatching { com.lagradost.desktop.ui.screens.player.OverlayPool.prewarm(it) } }
+                    break
+                }
+                delay((3_000L - idleMs).coerceIn(500L, 3_000L))
+            }
         }
     }
 }
+
+/**
+ * True for a page built off-screen by the warm-up: it must not act as the page in front. The Search page built that way took the keyboard focus
+ * into its hidden box while Home was in front (typed keys went nowhere) and cleared the search text and the remembered results.
+ */
+val LocalWarmup = androidx.compose.runtime.staticCompositionLocalOf { false }
 
 @Composable
 private fun Page(entry: Entry) {
@@ -504,7 +719,7 @@ private fun PageBody(entry: Entry) {
         Route.Stats -> com.lagradost.desktop.ui.screens.stats.StatsScreen()
         Route.Downloads -> DownloadsScreen()
         Route.Extensions -> ExtensionsScreen()
-        is Route.Settings -> SettingsScreen(r, entry.id)
+        is Route.Settings -> SettingsScreen(r)
         is Route.Details -> DetailsScreen(entry, r)
         is Route.Section -> SectionPage(r)
         is Route.Player -> PlayerScreen(entry, r)
@@ -538,30 +753,40 @@ private fun titleOf(route: Route): String? = when (route) {
  * page tabs; with the dock at the bottom it carries Back and the profile.
  */
 @Composable
-private fun TopBar(topNav: Boolean) {
+internal fun TopBar(topNav: Boolean, onCompose: (() -> Unit)? = null) {
+    if (onCompose != null) androidx.compose.runtime.SideEffect(onCompose)
     val c = Fluent.colors
     val solid = ShellState.topBarSolid
     val glass = Appearance.glass
-    val bg by androidx.compose.animation.animateColorAsState(
+    val bgState = androidx.compose.animation.animateColorAsState(
         if (solid) (if (glass && Appearance.navPosition != NavPosition.Floating) c.layer.copy(alpha = 0.86f) else (if (Appearance.navPosition == NavPosition.Floating) c.bg else c.layer).copy(alpha = 0.96f)) else Color.Transparent,
         FluentMotion.tweenStd(220), label = "topbar",
     )
     val dock = Appearance.navPosition == NavPosition.Bottom
     val floating = Appearance.navPosition == NavPosition.Dock
+    val onHome by remember { androidx.compose.runtime.derivedStateOf { Navigator.current.route is Route.Home } }
+    // the Search page has its own big box until a search is made: a second one at the top would only repeat it
+    val searchLanding by remember {
+        androidx.compose.runtime.derivedStateOf {
+            (Navigator.current.route as? Route.Search)?.let { it.query.isNullOrBlank() } == true
+        }
+    }
+    val routeTitle by remember { androidx.compose.runtime.derivedStateOf { titleOf(Navigator.current.route) } }
+    val searchOnly by remember {
+        androidx.compose.runtime.derivedStateOf { (Navigator.current.route as? Route.Search)?.only }
+    }
+    val downloadPill = rememberDownloadPillState()
     Box(
         Modifier
             .fillMaxWidth()
             .height(TopBarHeight)
-            .background(bg)
+            .drawBehind { drawRect(bgState.value) }
             .padding(horizontal = 12.dp),
     ) {
-        val onHome = Navigator.current.route is Route.Home
-        // the Search page has its own big box until a search is made: a second one at the top would only repeat it
-        val searchLanding = (Navigator.current.route as? Route.Search)?.let { it.query.isNullOrBlank() } == true
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
             // the title bar above the app has Back while the window is not maximized
             if ((topNav || dock || floating) && !com.lagradost.desktop.platform.WinChrome.windowedBar) {
-                IconButton(Icons.Back, { Navigator.back() }, Modifier.noWindowDrag("topBack"), enabled = Navigator.canGoBack, tooltip = "Back (Alt+Left)")
+                IconButton(Icons.Back, { Navigator.back() }, Modifier.noWindowDrag("topBack"), enabled = Navigator.canGoBack, tooltip = "Back (Alt+Left)", size = com.lagradost.desktop.ui.fluent.BackMetrics.bar, iconSize = com.lagradost.desktop.ui.fluent.BackMetrics.icon)
                 Box(Modifier.width(6.dp))
             }
             if (topNav) {
@@ -570,7 +795,7 @@ private fun TopBar(topNav: Boolean) {
                 }
                 Box(Modifier.width(12.dp))
             } else {
-                val title = titleOf(Navigator.current.route)
+                val title = routeTitle
                 if (title != null) FText(title, style = Fluent.type.subtitle, maxLines = 1, modifier = Modifier.widthIn(max = 320.dp))
             }
             Box(Modifier.weight(1f))
@@ -578,7 +803,7 @@ private fun TopBar(topNav: Boolean) {
             // on the Home page the box searches the extension chosen at the right, everywhere else all of them
             if (!floating) {
                 Box(Modifier.weight(3f).widthIn(min = 180.dp, max = 520.dp)) {
-                    if (!searchLanding) GlobalSearchBox(Modifier.fillMaxWidth().noWindowDrag("search"), only = if (onHome) selectedHomeProvider() else (Navigator.current.route as? Route.Search)?.only)
+                    if (!searchLanding) GlobalSearchBox(Modifier.fillMaxWidth().noWindowDrag("search"), only = if (onHome) selectedHomeProvider() else searchOnly)
                 }
                 Box(Modifier.weight(1f))
             }
@@ -588,6 +813,10 @@ private fun TopBar(topNav: Boolean) {
                     Box(Modifier.width(6.dp))
                 }
                 ProviderSelector(Modifier.widthIn(max = 230.dp).noWindowDrag("provider"))
+            }
+            if (downloadPill.visible) {
+                Box(Modifier.width(6.dp))
+                DownloadPill(downloadPill, Modifier.noWindowDrag("downloadPill"))
             }
             if (topNav) {
                 Box(Modifier.width(6.dp))
@@ -611,9 +840,9 @@ private fun TopTab(item: NavItem, iconOnly: Boolean = false) {
     val selected = Navigator.selectedTab.id() == item.id
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(50)
+    val shape = FluentShapes.pill
     val colored = Appearance.navAccentPill
-    val hoverBg by androidx.compose.animation.animateColorAsState(
+    val hoverBgState = androidx.compose.animation.animateColorAsState(
         when {
             selected && colored -> c.button
             selected -> if (c.dark) Color(0x24FFFFFF) else Color(0x14000000)
@@ -625,7 +854,7 @@ private fun TopTab(item: NavItem, iconOnly: Boolean = false) {
     val body = @Composable {
         Row(
             Modifier.height(34.dp).clip(shape)
-                .background(hoverBg, shape)
+                .drawBehind { val col = hoverBgState.value; if (col.alpha > 0f) drawRect(col) }
                 .noWindowDrag("tab-" + item.id)
                 .fluentClickable(source, true, shape, Role.Tab) { Navigator.goTab(tabOf(item.id)) }
                 .padding(horizontal = if (iconOnly) 9.dp else 14.dp),
@@ -646,17 +875,24 @@ private fun TopTab(item: NavItem, iconOnly: Boolean = false) {
  * runs under it; the selected page has a thin accent bar at the pill's edge and a white icon.
  */
 @Composable
-private fun FloatingDock(modifier: Modifier) {
+internal fun FloatingDock(modifier: Modifier) {
     val c = Fluent.colors
-    val isClassic = Appearance.theme == "classic"
+    val light = !c.dark
+    val isClassic = Appearance.theme == "classic" && !light
     val shape = RoundedCornerShape(28.dp)
     Column(
         modifier
             .width(56.dp)
-            .shadow(18.dp, shape, clip = false, ambientColor = Color.Black, spotColor = Color.Black)
+            .fluentShadow(
+                if (light) 12.dp else 18.dp,
+                shape,
+                clip = false,
+                ambientColor = if (light) Color(0x40000000) else Color.Black,
+                spotColor = if (light) Color(0x40000000) else Color.Black,
+            )
             .clip(shape)
             .background(if (isClassic) Color(0xD90B0B10) else if (Appearance.glass) c.flyout.copy(alpha = 0.90f) else c.flyout, shape)
-            .hairBorder(if (isClassic) Color(0x2BFFFFFF) else c.strokeStrong.copy(alpha = 0.5f), shape)
+            .hairBorder(if (isClassic) Color(0x2BFFFFFF) else if (light) c.stroke else c.strokeStrong.copy(alpha = 0.5f), shape)
             .padding(vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -671,44 +907,67 @@ private fun FloatingDockItem(item: NavItem) {
     val selected = Navigator.selectedTab.id() == item.id
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val bar by animateDpAsState(if (selected) 20.dp else 0.dp, FluentMotion.tweenIn(220), label = "dockBar")
+    val barState = animateDpAsState(if (selected) 20.dp else 0.dp, FluentMotion.tweenIn(220), label = "dockBar")
     val shape = RoundedCornerShape(14.dp)
     val colored = Appearance.navAccentPill
+    val barColor = if (colored) c.button else c.accent
     Tooltip(item.label, side = true) {
-        Box(Modifier.width(56.dp).height(46.dp), contentAlignment = Alignment.Center) {
-            // the mark of the page you are on, at the pill's edge
-            Box(Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(3.dp, bar).clip(RoundedCornerShape(2.dp)).background(if (colored) c.button else c.accent))
+        Box(
+            Modifier.width(56.dp).height(46.dp).drawBehind {
+                val h = barState.value.toPx()
+                if (h > 0.5f) {
+                    val w = 3.dp.toPx()
+                    val x = 4.dp.toPx()
+                    val r = 2.dp.toPx()
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = androidx.compose.ui.geometry.Offset(x, (size.height - h) / 2f),
+                        size = androidx.compose.ui.geometry.Size(w, h),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                    )
+                }
+            },
+            contentAlignment = Alignment.Center,
+        ) {
             Box(
                 Modifier.size(40.dp).clip(shape)
-                    .background(if (selected && colored) c.button.copy(alpha = 0.22f) else if (hovered) Color(0x18FFFFFF) else Color.Transparent, shape)
+                    .background(if (selected && colored) c.button.copy(alpha = 0.22f) else if (hovered) (if (c.dark) Color(0x18FFFFFF) else c.subtleHover) else Color.Transparent, shape)
                     .fluentClickable(source, true, shape, Role.Tab) { Navigator.goTab(tabOf(item.id)) },
                 contentAlignment = Alignment.Center,
-            ) { NavIcon(item, size = 20.dp, tint = if (selected) (if (colored) c.accentText else Color.White) else if (hovered) Color(0xE6FFFFFF) else Color(0x99FFFFFF)) }
+            ) {
+                val ink = if (c.dark) Color.White else c.text
+                NavIcon(item, size = 20.dp, tint = if (selected) (if (colored) c.accentText else ink) else if (hovered) ink.copy(alpha = 0.9f) else if (c.dark) Color(0x99FFFFFF) else c.textSecondary)
+            }
         }
     }
 }
 
 /** The floating dock at the bottom: a glass pill with every page, the selected one on a quiet neutral pill */
 @Composable
-private fun BottomDock(modifier: Modifier, shown: Float = 1f) {
+internal fun BottomDock(modifier: Modifier) {
     val c = Fluent.colors
+    // 1 = the bottom dock is shown, 0 = it has slid away (only when "Hide the dock while scrolling" is on in Settings)
+    val shownState = animateFloatAsState(if (Appearance.dockAutoHide && ShellState.dockHidden && !com.lagradost.desktop.ui.fluent.InputMode.touchUi) 0f else 1f, FluentMotion.tweenIn(220), label = "dockShown")
     val corner = (FluentShapes.overlay * 1.4f).coerceAtLeast(16.dp)
     val shape = RoundedCornerShape(corner)
     Row(
         modifier
             .padding(bottom = 14.dp)
             // slides down and fades while it is hidden (read inside the layer: no recomposition per frame)
-            .graphicsLayer { translationY = (1f - shown) * (size.height + 40.dp.toPx()); alpha = shown }
+            .graphicsLayer { val s = shownState.value; translationY = (1f - s) * (size.height + 40.dp.toPx()); alpha = s }
             // a soft shadow drawn by hand: Modifier.shadow with a large elevation drew a hard dark shape around the dock on some windows
-            .drawBehind {
-                val r = corner.toPx()
-                for (i in 1..5) {
-                    val grow = i * 3.5f
-                    drawRoundRect(
-                        Color.Black.copy(alpha = 0.07f), topLeft = androidx.compose.ui.geometry.Offset(-grow, -grow * 0.4f + 5f),
-                        size = androidx.compose.ui.geometry.Size(size.width + grow * 2, size.height + grow * 2 * 0.8f),
-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(r + grow),
-                    )
+            .let {
+                if (Appearance.light) it
+                else it.drawBehind {
+                    val r = corner.toPx()
+                    for (i in 1..5) {
+                        val grow = i * 3.5f
+                        drawRoundRect(
+                            Color.Black.copy(alpha = 0.07f), topLeft = androidx.compose.ui.geometry.Offset(-grow, -grow * 0.4f + 5f),
+                            size = androidx.compose.ui.geometry.Size(size.width + grow * 2, size.height + grow * 2 * 0.8f),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(r + grow),
+                        )
+                    }
                 }
             }
             .clip(shape)
@@ -728,11 +987,15 @@ private fun DockItem(item: NavItem) {
     val selected = Navigator.selectedTab.id() == item.id
     val source = rememberInteraction()
     val hovered by source.collectIsHoveredAsState()
-    val lift by animateFloatAsState(if (hovered && Appearance.hoverZoom) 1.12f else 1f, FluentMotion.tweenIn(180), label = "dock")
-    val pill by animateDpAsState(if (selected) 26.dp else 0.dp, FluentMotion.tweenIn(260), label = "pill")
+    val liftState = animateFloatAsState(if (hovered && Appearance.hoverZoomOn) 1.12f else 1f, FluentMotion.tweenIn(180), label = "dock")
+    val pillState = animateDpAsState(if (selected) 26.dp else 0.dp, FluentMotion.tweenIn(260), label = "pill")
     val shape = RoundedCornerShape(FluentShapes.card.coerceAtLeast(10.dp))
     val colored = Appearance.navAccentPill
     val activeFg = if (colored) c.onButton else c.text
+    val pillColor = if (selected) {
+        if (colored) c.button
+        else if (c.dark) Color(0x24FFFFFF) else Color(0x14000000)
+    } else Color.Transparent
     Tooltip(item.label) {
         Column(
             Modifier.width(64.dp).clip(shape)
@@ -741,16 +1004,24 @@ private fun DockItem(item: NavItem) {
                 .padding(vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(Modifier.height(30.dp).graphicsLayer { scaleX = lift; scaleY = lift }, contentAlignment = Alignment.Center) {
-                Box(
-                    Modifier.width(pill + 18.dp).height(30.dp).background(
-                        if (selected) {
-                            if (colored) c.button
-                            else if (c.dark) Color(0x24FFFFFF) else Color(0x14000000)
-                        } else Color.Transparent,
-                        RoundedCornerShape(50),
-                    ),
-                )
+            Box(
+                Modifier.fillMaxWidth().height(30.dp)
+                    .graphicsLayer { val s = liftState.value; scaleX = s; scaleY = s }
+                    .drawBehind {
+                        if (pillColor.alpha > 0f) {
+                            val w = (pillState.value + 18.dp).toPx()
+                            val h = size.height
+                            val r = h / 2f
+                            drawRoundRect(
+                                color = pillColor,
+                                topLeft = androidx.compose.ui.geometry.Offset((size.width - w) / 2f, 0f),
+                                size = androidx.compose.ui.geometry.Size(w, h),
+                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                            )
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
                 NavIcon(item, size = 18.dp, tint = if (selected) activeFg else c.textSecondary)
             }
             FText(item.label, style = Fluent.type.caption, color = if (selected) c.text else c.textTertiary, maxLines = 1, softWrap = false)
@@ -800,12 +1071,16 @@ private fun AccountButton(expanded: Boolean) {
     }
 }
 
-/** Fluent info bars for the engine's toasts (top right, slide in, auto dismiss) */
+/**
+ * The engine's toasts as small rounded bars at the bottom centre (they rise in, then leave on their own). The top right belonged to the pages' own buttons
+ * (Refresh, Stats, Update all): a toast over them hid the very button that had just been pressed.
+ */
 @Composable
-private fun ToastLayer() {
+internal fun ToastLayer() {
     val c = Fluent.colors
-    Box(Modifier.fillMaxSize().padding(top = 60.dp, end = 16.dp), contentAlignment = Alignment.TopEnd) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val dockRoom = if (Appearance.navPosition == NavPosition.Bottom) 84.dp else 0.dp
+    Box(Modifier.fillMaxSize().padding(horizontal = 28.dp).padding(bottom = 28.dp + dockRoom), contentAlignment = Alignment.BottomCenter) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             for (toast in Toasts.current.toList()) {
                 androidx.compose.runtime.key(toast.id) {
                     LaunchedEffect(toast.id) {
@@ -813,12 +1088,12 @@ private fun ToastLayer() {
                         Toasts.dismiss(toast)
                     }
                     val shown = remember { androidx.compose.animation.core.MutableTransitionState(false) }.apply { targetState = true }
-                    AnimatedVisibility(shown, enter = fadeIn(FluentMotion.tweenIn(200)) + slideInHorizontally(FluentMotion.tweenIn(320)) { it / 3 }) {
-                        val shape = RoundedCornerShape(FluentShapes.card)
+                    AnimatedVisibility(shown, enter = fadeIn(FluentMotion.tweenIn(200)) + androidx.compose.animation.slideInVertically(FluentMotion.tweenIn(320)) { it }) {
+                        val shape = RoundedCornerShape(20.dp)
                         Row(
                             Modifier
                                 .widthIn(max = 420.dp)
-                                .shadow(18.dp, shape, clip = false)
+                                .fluentShadow(18.dp, shape, clip = false)
                                 .background(c.flyout, shape)
                                 .hairBorder(c.strokeStrong.copy(alpha = 0.4f), shape)
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -835,19 +1110,17 @@ private fun ToastLayer() {
     }
 }
 
-internal val brandLogo by lazy {
-    runCatching { androidx.compose.ui.graphics.painter.BitmapPainter(Thread.currentThread().contextClassLoader.getResourceAsStream("app-icon.png")!!.use { androidx.compose.ui.res.loadImageBitmap(it) }, filterQuality = androidx.compose.ui.graphics.FilterQuality.Medium) }.getOrNull()
-}
+internal val brandLogo get() = com.lagradost.desktop.ui.components.brandLogo()
 
 /** The app's mark at the top of the rail; the name joins it when the rail is open */
 @Composable
 private fun BrandMark(expanded: Boolean) {
     val c = Fluent.colors
     Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        brandLogo?.let { androidx.compose.foundation.Image(it, "e-cloudstream", Modifier.size(32.dp)) }
+        brandLogo?.let { androidx.compose.foundation.Image(it, "CloudStream", Modifier.size(32.dp)) }
         if (expanded) {
             Box(Modifier.width(12.dp))
-            FText("e-cloudstream", style = Fluent.type.bodyLarge.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), color = c.text, maxLines = 1, softWrap = false)
+            FText("CloudStream", style = Fluent.type.bodyLarge.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold), color = c.text, maxLines = 1, softWrap = false)
         }
     }
 }

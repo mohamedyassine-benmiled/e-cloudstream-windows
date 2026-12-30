@@ -38,7 +38,7 @@ class SubDlApi : SubtitleAPI() {
          * "missing value for creator parameter token" message; and the account fields that the old class demanded (country, scStepCode ...) are not needed.
          */
         internal fun readLoginAnswer(text: String, field: String): Pair<String?, String?> {
-            val node = runCatching { com.fasterxml.jackson.databind.ObjectMapper().readTree(text) }.getOrNull()
+            val node = runCatching { com.lagradost.cloudstream3.mapper.readTree(text) }.getOrNull()
             if (node == null || !node.isObject) return null to null
             val value = if (field.isEmpty()) null else node.path(field).asText("").takeIf { it.isNotBlank() && it != "null" }
             val reason = listOf("error", "message").firstNotNullOfOrNull { node.path(it).asText("").trim().takeIf { s -> s.isNotEmpty() } }
@@ -89,7 +89,8 @@ class SubDlApi : SubtitleAPI() {
     ): List<AbstractSubtitleEntities.SubtitleEntity>? {
         if (auth == null) return null
         val apiKey = auth.token.accessToken ?: return null
-        val queryText = query.query
+        // the title is one parameter of the address: "Tom & Jerry" was cut at the "&"
+        val queryText = java.net.URLEncoder.encode(query.query, "UTF-8").replace("+", "%20")
         val epNum = query.epNumber ?: 0
         val seasonNum = query.seasonNumber ?: 0
         val yearNum = query.year ?: 0

@@ -59,6 +59,10 @@ import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement.saniti
 import com.lagradost.cloudstream3.utils.extractorApis
 import com.lagradost.cloudstream3.utils.txt
 import dalvik.system.PathClassLoader
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
@@ -112,6 +116,40 @@ const val PLUGIN_VERSION_NOT_SET = Int.MIN_VALUE
 // This always updates
 const val PLUGIN_VERSION_ALWAYS_UPDATE = -1
 
+private fun normalizePluginMatchKey(raw: String): String =
+    raw.replace("provider", "", ignoreCase = true)
+        .lowercase()
+        .filter { it.isLetterOrDigit() }
+
+private fun extensionRelTail(path: String): String? =
+    path.replace('\\', '/').substringAfterLast("/files/${ONLINE_PLUGINS_FOLDER}/", "").takeIf { it.isNotEmpty() }
+
+internal fun findHomePlugin(
+    apiName: String, hint: Map<String, String>?, online: Array<PluginData>, local: () -> Array<PluginData>,
+): PluginData? {
+    // The hint only prioritizes a known installation. Never load a path from preferences directly.
+    val offline by lazy(local)
+    val hintedPath = hint?.get(apiName)
+        ?: hint?.entries?.firstOrNull { it.key.equals(apiName, ignoreCase = true) }?.value
+    if (hintedPath != null) {
+        val tail = extensionRelTail(hintedPath)
+        fun pathMatches(data: PluginData): Boolean =
+            data.filePath == hintedPath || (tail != null && extensionRelTail(data.filePath) == tail)
+        online.firstOrNull(::pathMatches)?.let { return it }
+        offline.firstOrNull(::pathMatches)?.let { return it }
+    }
+    fun exactMatches(data: PluginData) = data.internalName.replace("provider", "", ignoreCase = true).equals(apiName, ignoreCase = true)
+    online.firstOrNull(::exactMatches)?.let { return it }
+    val targetKey = normalizePluginMatchKey(apiName)
+    if (targetKey.isNotEmpty()) {
+        fun looseMatches(data: PluginData) = normalizePluginMatchKey(data.internalName) == targetKey
+        online.firstOrNull(::looseMatches)?.let { return it }
+        offline.firstOrNull(::exactMatches)?.let { return it }
+        return offline.firstOrNull(::looseMatches)
+    }
+    return offline.firstOrNull(::exactMatches)
+}
+
 object PluginManager {
     // Prevent multiple writes at once
     val lock = Mutex()
@@ -124,13 +162,21 @@ object PluginManager {
      * Store data about the plugin for fetching later
      * */
     private suspend fun setPluginData(data: PluginData) {
+        // desktop: the sandbox worker receives PLUGINS_KEY from the host; writing it back per plugin wakes preference listeners needlessly
+        if (System.getProperty("cloudstream.worker") != null) return
+        // desktop: lock-free fast path when the stored entry already matches (avoids N-way startup mutex contention)
+        if (data.isOnline && getPluginsOnline().any { it == data }) return
+        if (!data.isOnline && getPluginsLocal().any { it == data }) return
         lock.withLock {
             if (data.isOnline) {
                 val plugins = getPluginsOnline()
+                // desktop: skip redundant JSON rewrite + WAL append when the stored entry already matches
+                if (plugins.any { it == data }) return
                 val newPlugins = plugins.filter { it.filePath != data.filePath } + data
                 setKey(PLUGINS_KEY, newPlugins)
             } else {
                 val plugins = getPluginsLocal()
+                if (plugins.any { it == data }) return
                 setKey(PLUGINS_KEY_LOCAL, plugins.filter { it.filePath != data.filePath } + data)
             }
         }
@@ -140,7 +186,8 @@ object PluginManager {
         if (data == null) return
         lock.withLock {
             if (data.isOnline) {
-                val plugins = getPluginsOnline().filter { it.url != data.url }
+                // desktop: by file, not by address: two repositories can list the same .cs3 address, and uninstalling one copy took the other off the list
+                val plugins = getPluginsOnline().filter { it.filePath != data.filePath }
                 setKey(PLUGINS_KEY, plugins)
             } else {
                 val plugins = getPluginsLocal().filter { it.filePath != data.filePath }
@@ -176,8 +223,25 @@ object PluginManager {
     }
 
 
+    // desktop: cache parsed + rebased PLUGINS_KEY array keyed by raw JSON string and filesDir path so warm startup & checks avoid O(N^2) JSON parsing and stat calls
+    private class OnlinePluginsCache(val rawJson: String, val filesDirPath: String, val plugins: Array<PluginData>)
+    @Volatile
+    private var onlinePluginsCache: OnlinePluginsCache? = null
+
     fun getPluginsOnline(): Array<PluginData> {
-        return (getKey<Array<PluginData>>(PLUGINS_KEY) ?: emptyArray()).let { saved -> Array(saved.size) { saved[it].rebased() } }
+        val raw = com.lagradost.cloudstream3.utils.DataStore.run {
+            com.lagradost.desktop.runtime.AndroidRuntime.context.getSharedPrefs().getString(PLUGINS_KEY, null)
+        } ?: return emptyArray()
+        val filesDirPath = com.lagradost.desktop.runtime.AndroidRuntime.filesDir().path
+        val hit = onlinePluginsCache
+        if (hit != null && hit.rawJson == raw && hit.filesDirPath == filesDirPath) {
+            return hit.plugins.copyOf()
+        }
+        val parsed = (getKey<Array<PluginData>>(PLUGINS_KEY) ?: emptyArray()).let { saved ->
+            Array(saved.size) { saved[it].rebased() }
+        }
+        onlinePluginsCache = OnlinePluginsCache(raw, filesDirPath, parsed)
+        return parsed.copyOf()
     }
 
     /**
@@ -208,11 +272,19 @@ object PluginManager {
      * @return how many were taken back
      */
     suspend fun adoptDownloadedPlugins(context: Context, repositoryUrl: String, plugins: List<SitePlugin>): Int {
-        val known = getPluginsOnline().map { it.filePath }.toSet()
+        val listed = getPluginsOnline()
+        val known = listed.map { it.filePath }.toSet()
         var n = 0
         for (p in plugins) {
             val file = getPluginPath(context, p.internalName, repositoryUrl)
             if (!file.exists() || file.absolutePath in known) continue
+            // the same extension is installed from another repository: this file is a leftover copy that is never loaded (one name, one copy). Taking it
+            // back made a loop on every start with a sync extension (taken back, removed by the sync, kept by WipeGuard, its warning shown): it goes instead
+            if (listed.any { it.internalName == p.internalName && File(it.filePath).exists() }) {
+                Log.i(TAG, "${p.internalName} of $repositoryUrl is a leftover copy of an extension installed from another repository: its file is removed")
+                runCatching { file.delete() }
+                continue
+            }
             Log.i(TAG, "${p.internalName} is on the disk but not in the list of installed extensions: taken back")
             if (loadPlugin(context, file, PluginData(p.internalName, p.url, true, file.absolutePath, PLUGIN_VERSION_NOT_SET))) n++
         }
@@ -277,11 +349,30 @@ object PluginManager {
     /** desktop: the file name of the plugin whose classes [loader] loads (null for the app's own classes) */
     fun pluginFileOfLoader(loader: ClassLoader?): String? = synchronized(classLoaders) { classLoaders.entries.firstOrNull { it.key === loader }?.value?.filename }
 
-    var loadedLocalPlugins = false
+    val localPluginsReady = CompletableDeferred<Unit>()
+    @Volatile
+    var onlinePluginsReady = CompletableDeferred<Unit>()
         private set
 
+    var loadedLocalPlugins = false
+        private set(value) {
+            field = value
+            if (value) localPluginsReady.complete(Unit)
+        }
+
     var loadedOnlinePlugins = false
-        private set
+        internal set(value) {
+            field = value
+            if (value) onlinePluginsReady.complete(Unit)
+        }
+
+    internal fun setOnlineReadinessForTest(
+        loaded: Boolean,
+        ready: CompletableDeferred<Unit> = CompletableDeferred<Unit>().apply { if (loaded) complete(Unit) },
+    ) {
+        onlinePluginsReady = ready
+        loadedOnlinePlugins = loaded
+    }
 
     private suspend fun maybeLoadPlugin(context: Context, file: File) {
         val name = file.name
@@ -317,21 +408,37 @@ object PluginManager {
 
     // var allCurrentOutDatedPlugins: Set<OnlinePluginData> = emptySet()
 
+    // A single extension can register several providers whose names bear no
+    // resemblance to its filename. Remember the last working Home selection.
+    private const val HOME_PLUGIN = "desktop_home_plugin"
+
+    internal fun rememberHomePlugin(api: MainAPI) {
+        val path = api.sourcePlugin?.takeIf { it.isNotBlank() } ?: return
+        if (api.name != com.lagradost.cloudstream3.utils.DataStoreHelper.currentHomePage) return
+        val hint = mapOf(api.name to File(path).absolutePath)
+        if (getKey<Map<String, String>>(HOME_PLUGIN) != hint) setKey(HOME_PLUGIN, hint)
+    }
+
     suspend fun loadSinglePlugin(context: Context, apiName: String): Boolean {
-        return (getPluginsOnline().firstOrNull {
-            // Most of the time the provider ends with Provider which isn't part of the api name
-            it.internalName.replace("provider", "", ignoreCase = true) == apiName
+        // desktop: combine remembered Home hint with persisted provider catalog so any previously loaded extension loads first
+        val hints = buildMap {
+            putAll(com.lagradost.desktop.net.PluginLoadState.cachedHints())
+            getKey<Map<String, String>>(HOME_PLUGIN)?.let(::putAll)
         }
-            ?: getPluginsLocal().firstOrNull {
-                it.internalName.replace("provider", "", ignoreCase = true) == apiName
-            })?.let { savedData ->
-            // OnlinePluginData(savedData, onlineData)
-            loadPlugin(
-                context,
-                File(savedData.filePath),
-                savedData
-            )
-        } ?: false
+        val saved = findHomePlugin(apiName, hints.takeIf { it.isNotEmpty() }, getPluginsOnline(), ::getPluginsLocal)
+            ?: return false
+        return try {
+            loadPluginNow(context, File(saved.filePath), saved)
+        } finally {
+            com.lagradost.desktop.net.PluginLoadState.onPluginFinished(saved.filePath)
+        }
+    }
+
+    /** desktop: loads a user-selected extension immediately ahead of the background startup queue */
+    suspend fun prioritizePluginByName(context: Context, apiName: String): Boolean {
+        val loaded = loadSinglePlugin(context, apiName)
+        if (loaded) com.lagradost.cloudstream3.MainActivity.mainPluginsLoadedEvent.invoke(true)
+        return loaded
     }
 
     /**
@@ -352,7 +459,6 @@ object PluginManager {
 
         // Load all plugins as fast as possible!
         ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(activity)
-        afterPluginsLoadedEvent.invoke(false)
 
         // desktop: the update check downloads and converts extensions, which is not urgent and must not compete with the first minutes of use
         kotlinx.coroutines.delay(4_000)
@@ -360,9 +466,11 @@ object PluginManager {
         val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
             ?: emptyArray()) + PREBUILT_REPOSITORIES
 
+        // desktop: kept per repository: two repositories that list the same .cs3 address kept only the first one's entry, so the copy installed
+        // from the second one never matched its own repository and was never updated
         val onlinePlugins = urls.toList().amap {
             getRepoPlugins(it) ?: emptyList()
-        }.flatten().distinctBy { it.plugin.url }
+        }.flatten().distinctBy { it.repositoryData.url to it.plugin.url }
 
         // Iterates over all offline plugins, compares to remote repo and returns the plugins which are outdated
         val outdatedPlugins = getPluginsOnline().map { savedData ->
@@ -373,13 +481,14 @@ object PluginManager {
                 }.filter {
                     it.validOnlineData(activity)
                 }
-        }.flatten().distinctBy { it.onlineData.plugin.url }
+        }.flatten().distinctBy { it.savedData.filePath }
 
         debugPrint {
             "Outdated plugins: ${outdatedPlugins.filter { it.isOutdated }}"
         }
 
-        val updatedPlugins = mutableListOf<String>()
+        val updatedPlugins = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val updatedPaths = java.util.Collections.synchronizedSet(HashSet<String>())
 
         outdatedPlugins.amap { pluginData ->
             if (pluginData.isDisabled) {
@@ -397,6 +506,7 @@ object PluginManager {
                     if (success) {
                         updatedPlugins.add(pluginData.onlineData.plugin.name)
                         com.lagradost.desktop.platform.PluginUpdateLog.record(pluginData.onlineData.plugin.name, pluginData.onlineData.plugin.version)
+                        updatedPaths.add(File(pluginData.savedData.filePath).absolutePath)
                     }
                 }
             }
@@ -411,8 +521,13 @@ object PluginManager {
         }
 
         // ioSafe {
-        loadedOnlinePlugins = true
         afterPluginsLoadedEvent.invoke(false)
+        // desktop: Home already shows the extension that was just updated (it loaded with the old version): it loads again with the new one
+        val home = com.lagradost.cloudstream3.APIHolder.getApiFromNameNull(com.lagradost.cloudstream3.utils.DataStoreHelper.currentHomePage)
+        if (home?.sourcePlugin != null && File(home.sourcePlugin!!).absolutePath in updatedPaths) {
+            Log.i(TAG, "${home.name} was updated while Home showed it: Home loads again")
+            com.lagradost.cloudstream3.MainActivity.reloadHomeEvent.invoke(true)
+        }
         // }
 
         Log.i(TAG, "Plugin update done!")
@@ -436,7 +551,7 @@ object PluginManager {
     ) {
         assertNonRecursiveCallstack()
 
-        val newDownloadPlugins = mutableListOf<String>()
+        val newDownloadPlugins = java.util.Collections.synchronizedList(mutableListOf<String>())
         val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
             ?: emptyArray()) + PREBUILT_REPOSITORIES
         val onlinePlugins = urls.toList().amap {
@@ -544,22 +659,58 @@ object PluginManager {
     suspend fun ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(context: Context) {
         assertNonRecursiveCallstack()
 
-        // desktop: files that are not in this data folder are fetched first
-        (context as? Activity)?.let { act ->
-            try {
-                downloadMissingPluginFiles(act)
-            } catch (e: Exception) {
-                logError(e)
-            }
-        }
+        var cancelled = false
+        try {
+            currentCoroutineContext().ensureActive()
 
-        // Load all plugins as fast as possible!
-        (getPluginsOnline()).toList().amap { pluginData ->
-            loadPlugin(
-                context,
-                File(pluginData.filePath),
-                pluginData
-            )
+            // desktop: files that are not in this data folder are fetched first
+            (context as? Activity)?.let { act ->
+                try {
+                    downloadMissingPluginFiles(act)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    logError(e)
+                }
+            }
+
+            // desktop: skip already-loaded extensions (like the prioritized Home extension), load pinned ones first, and report live progress
+            val allOnline = getPluginsOnline().toList()
+            val pending = allOnline.filter { pluginData ->
+                val path = File(pluginData.filePath).absolutePath
+                val already = synchronized(plugins) { plugins.containsKey(path) } ||
+                    com.lagradost.desktop.isolate.IsolatedHost.owns(path)
+                if (already) {
+                    com.lagradost.desktop.net.PluginLoadState.onPluginFinished(path)
+                }
+                !already
+            }.sortedBy { pluginData ->
+                val base = pluginData.internalName.replace("provider", "", ignoreCase = true)
+                minOf(
+                    com.lagradost.desktop.net.ExtensionPriority.rank(pluginData.internalName),
+                    com.lagradost.desktop.net.ExtensionPriority.rank(base),
+                )
+            }
+            pending.amap { pluginData ->
+                try {
+                    loadPlugin(
+                        context,
+                        File(pluginData.filePath),
+                        pluginData
+                    )
+                } finally {
+                    com.lagradost.desktop.net.PluginLoadState.onPluginFinished(pluginData.filePath)
+                }
+            }
+        } catch (e: CancellationException) {
+            cancelled = true
+            throw e
+        } finally {
+            if (!cancelled) {
+                loadedOnlinePlugins = true
+                com.lagradost.desktop.net.PluginLoadState.finishOnlineLoad()
+                afterPluginsLoadedEvent.invoke(false)
+            }
         }
     }
 
@@ -683,26 +834,71 @@ object PluginManager {
     private suspend fun loadPlugin(context: Context, file: File, data: PluginData): Boolean =
         PluginLoadGate.limit.withPermit { loadPluginNow(context, file, data) }
 
+    /** The sandbox process (see ExtensionWorker) loads its extensions with this: it does nothing else, so no gate and no second sandbox */
+    suspend fun loadPluginFile(context: Context, file: File, data: PluginData): Boolean = loadPluginNow(context, file, data)
+
+    /**
+     * Reads `manifest.json` directly from a `.cs3` ZIP archive without constructing a [PathClassLoader]
+     * (which would eagerly trigger [com.lagradost.desktop.dex.DexCache.jarFor] on the host).
+     */
+    internal fun readManifestFromArchive(file: File): BasePlugin.Manifest? {
+        java.util.zip.ZipFile(file).use { zip ->
+            val entry = zip.getEntry("manifest.json") ?: return null
+            zip.getInputStream(entry).use { stream ->
+                InputStreamReader(stream, Charsets.UTF_8).use { reader ->
+                    return parseJson<BasePlugin.Manifest>(reader.readText())
+                }
+            }
+        }
+    }
+
+    @Volatile
+    internal var pathClassLoaderFactory: (String, ClassLoader) -> PathClassLoader = { path, parent ->
+        PathClassLoader(path, parent)
+    }
+
+    @Volatile
+    internal var tryLoadPlugin: suspend (File, PluginData) -> Boolean = { file, data ->
+        com.lagradost.desktop.isolate.Isolation.tryLoad(file, data)
+    }
+
+    /** desktop: coalesces concurrent loads of the same plugin file (e.g. user priority click racing startup bulk load) */
+    private val inFlightLoads = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
     private suspend fun loadPluginNow(context: Context, file: File, data: PluginData): Boolean {
+        val filePath = file.absolutePath
+        val mine = CompletableDeferred<Boolean>()
+        val existing = inFlightLoads.putIfAbsent(filePath, mine)
+        if (existing != null) return existing.await()
+        try {
+            val result = loadPluginNowInner(context, file, data)
+            mine.complete(result)
+            return result
+        } catch (t: Throwable) {
+            mine.complete(false)
+            throw t
+        } finally {
+            inFlightLoads.remove(filePath, mine)
+        }
+    }
+
+    private suspend fun loadPluginNowInner(context: Context, file: File, data: PluginData): Boolean {
         val fileName = file.nameWithoutExtension
         val filePath = file.absolutePath
         currentlyLoading = fileName
         Log.i(TAG, "Loading plugin: $data")
+        // desktop: extensions are untrusted code; from the first one on, the sandbox watches what they do (Settings > General > Security)
+        com.lagradost.desktop.sandbox.PluginSandbox.ensureInstalled()
 
+        var loader: PathClassLoader? = null
+        var loaderRegistered = false
         return try {
             // Desktop: upstream marks the file read-only here (Android 14 dynamic code loading rule).
             // That is not needed on desktop and would prevent replacing the file on Windows.
 
-            val loader = PathClassLoader(filePath, context.classLoader)
-            var manifest: BasePlugin.Manifest
-            loader.getResourceAsStream("manifest.json").use { stream ->
-                if (stream == null) {
-                    Log.e(TAG, "Failed to load plugin  $fileName: No manifest found")
-                    return false
-                }
-                InputStreamReader(stream).use { reader ->
-                    manifest = parseJson<BasePlugin.Manifest>(reader.readText())
-                }
+            val manifest = readManifestFromArchive(file) ?: run {
+                Log.e(TAG, "Failed to load plugin  $fileName: No manifest found")
+                return false
             }
 
             val name: String = manifest.name ?: "NO NAME".also {
@@ -712,19 +908,14 @@ object PluginManager {
                 Log.d(TAG, "No manifest version for ${data.internalName}")
             }
 
-            @Suppress("UNCHECKED_CAST")
-            val pluginClass: Class<*> =
-                loader.loadClass(manifest.pluginClassName) as Class<out BasePlugin?>
-            val pluginInstance: BasePlugin =
-                pluginClass.getDeclaredConstructor().newInstance() as BasePlugin
-
             // Sets with the proper version
             setPluginData(data.copy(version = version))
 
-            if (plugins.containsKey(filePath)) {
+            if (plugins.containsKey(filePath) || com.lagradost.desktop.isolate.IsolatedHost.owns(filePath)) {
                 Log.i(TAG, "Plugin with name $name already exists")
                 return true
             }
+
 
             // desktop: two repositories can offer the same extension (VegaMovies is in two of them). Both would register an API of the same name: the Home
             // list shows it twice and a title page may be loaded by one and its links by the other. One is kept, the one with the higher version.
@@ -742,10 +933,29 @@ object PluginManager {
             }
             if (skip) {
                 Log.w(TAG, "Plugin ${data.internalName} from ${data.url} is not loaded: another repository's copy of it is (same name, same or newer version)")
-                currentlyLoading = null
                 return true
             }
             twinToUnload?.let { unloadPlugin(it) }
+
+            // desktop: the extension runs in the sandbox process (a Windows AppContainer) when it can; none of its code is loaded into the app then
+            if (tryLoadPlugin(file, data.copy(version = version))) {
+                // desktop: repository installers in the sandbox cannot update the host's list.
+                com.lagradost.desktop.net.RepositoryIndex.onAdded(data.url)
+                Log.i(TAG, "Loaded plugin ${data.internalName} into the sandbox")
+                return true
+            }
+
+            val pluginClassName = manifest.pluginClassName
+                ?: throw IllegalStateException("Missing pluginClassName in manifest.json of $filePath")
+            com.lagradost.desktop.DesktopBootstrap.ensurePluginCryptoProvider()
+            val createdLoader = pathClassLoaderFactory(filePath, context.classLoader)
+            loader = createdLoader
+
+            @Suppress("UNCHECKED_CAST")
+            val pluginClass: Class<*> =
+                createdLoader.loadClass(pluginClassName) as Class<out BasePlugin?>
+            val pluginInstance: BasePlugin =
+                pluginClass.getDeclaredConstructor().newInstance() as BasePlugin
 
             pluginInstance.filename = file.absolutePath
             if (manifest.requiresResources) {
@@ -767,7 +977,8 @@ object PluginManager {
                 plugins[filePath] = pluginInstance
             }
             synchronized(classLoaders) {
-                classLoaders[loader] = pluginInstance
+                classLoaders[createdLoader] = pluginInstance
+                loaderRegistered = true
             }
             synchronized(urlPlugins) {
                 urlPlugins[data.url ?: filePath] = pluginInstance
@@ -778,18 +989,112 @@ object PluginManager {
                 pluginInstance.load()
             }
             Log.i(TAG, "Loaded plugin ${data.internalName} successfully")
-            currentlyLoading = null
             true
         } catch (e: Throwable) {
-            Log.e(TAG, "Failed to load $file: ${Log.getStackTraceString(e)}")
-            showToast(
-                // context.getActivity(), // we are not always on the main thread
-                context.getString(R.string.plugin_load_fail).format(fileName),
-                Toast.LENGTH_LONG
-            )
-            currentlyLoading = null
+            // desktop: a failed load must not suppress a working copy in another repository.
+            synchronized(loadedMeta) { loadedMeta.remove(filePath) }
+            if (e is com.lagradost.desktop.isolate.Isolation.Blocked) {
+                // the sandbox cannot start and the user did not allow the app to run extensions itself: one message for all of them was shown by the sandbox
+                Log.w(TAG, e.message ?: "not loaded: the sandbox cannot start")
+            } else {
+                Log.e(TAG, "Failed to load $file: ${Log.getStackTraceString(e)}")
+                showToast(
+                    // context.getActivity(), // we are not always on the main thread
+                    context.getString(R.string.plugin_load_fail).format(fileName),
+                    Toast.LENGTH_LONG
+                )
+            }
             false
+        } finally {
+            if (!loaderRegistered) {
+                runCatching { loader?.close() }
+            }
+            currentlyLoading = null
         }
+    }
+
+    private val settingsOnly = HashMap<String, Plugin>()
+    private val settingsOnlyLock = Any()
+
+    sealed class SettingsOnlyResult {
+        data class Loaded(val plugin: Plugin) : SettingsOnlyResult()
+        data class Skipped(val reason: String) : SettingsOnlyResult()
+        data class Failed(val error: Throwable) : SettingsOnlyResult()
+    }
+
+    /**
+     * A copy of an extension that runs in the sandbox, made in the app only to show its settings page (code that needs the app's window): its `load` runs with nothing registered, so
+     * its providers, extractors and actions exist only in the sandbox. Distinguishes [BasePlugin] extensions (which cannot declare settings pages) from real load failures.
+     */
+    suspend fun settingsOnlyInstanceResult(context: Context, file: File): SettingsOnlyResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val path = file.absolutePath
+        synchronized(settingsOnly) { settingsOnly[path] }?.let { return@withContext SettingsOnlyResult.Loaded(it) }
+        var loader: PathClassLoader? = null
+        var loaderRegistered = false
+        try {
+            val manifest = readManifestFromArchive(file)
+                ?: return@withContext SettingsOnlyResult.Failed(IllegalStateException("Missing manifest.json in $path"))
+            val className = manifest.pluginClassName
+                ?: return@withContext SettingsOnlyResult.Failed(IllegalStateException("Missing pluginClassName in manifest.json of $path"))
+            com.lagradost.desktop.DesktopBootstrap.ensurePluginCryptoProvider()
+            val createdLoader = pathClassLoaderFactory(path, context.classLoader)
+            loader = createdLoader
+            val raw = createdLoader.loadClass(className).getDeclaredConstructor().newInstance()
+            if (raw is BasePlugin && raw !is Plugin) {
+                return@withContext SettingsOnlyResult.Skipped("BasePlugin does not support settings pages")
+            }
+            val instance = raw as? Plugin
+                ?: return@withContext SettingsOnlyResult.Failed(ClassCastException("${raw.javaClass.name} does not extend Plugin or BasePlugin"))
+            instance.filename = path
+            if (manifest.requiresResources) {
+                val assets = AssetManager::class.java.getDeclaredConstructor().newInstance()
+                AssetManager::class.java.getMethod("addAssetPath", String::class.java).invoke(assets, path)
+                @Suppress("DEPRECATION")
+                instance.resources = Resources(assets, context.resources.displayMetrics, context.resources.configuration)
+            }
+            synchronized(classLoaders) {
+                classLoaders[createdLoader] = instance
+                loaderRegistered = true
+            }
+            synchronized(settingsOnlyLock) {
+                val previousSuppressed = BasePlugin.registrationSuppressed
+                BasePlugin.registrationSuppressed = true
+                try { instance.load(context) } finally { BasePlugin.registrationSuppressed = previousSuppressed }
+            }
+            synchronized(settingsOnly) { settingsOnly[path] = instance }
+            SettingsOnlyResult.Loaded(instance)
+        } catch (t: Throwable) {
+            Log.e(TAG, "settings page of $path: ${Log.getStackTraceString(t)}")
+            SettingsOnlyResult.Failed(t)
+        } finally {
+            if (!loaderRegistered) {
+                runCatching { loader?.close() }
+            }
+        }
+    }
+
+    /**
+     * A copy of an extension that runs in the sandbox, made in the app only to show its settings page (code that needs the app's window): its `load` runs with nothing registered, so
+     * its providers, extractors and actions exist only in the sandbox. Null when the file cannot be loaded or is a [BasePlugin] without settings pages.
+     */
+    suspend fun settingsOnlyInstance(context: Context, file: File): Plugin? =
+        (settingsOnlyInstanceResult(context, file) as? SettingsOnlyResult.Loaded)?.plugin
+
+    /** The extension was updated or removed: the next settings page is made from the new file */
+    fun dropSettingsOnly(path: String) {
+        val dropped = synchronized(settingsOnly) { settingsOnly.remove(path) } ?: return
+        val toClose = ArrayList<PathClassLoader>(1)
+        synchronized(classLoaders) {
+            val it = classLoaders.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.value === dropped) {
+                    toClose += e.key
+                    it.remove()
+                }
+            }
+        }
+        for (loader in toClose) runCatching { loader.close() }
     }
 
     /** desktop: file path -> (lower case internal name, version) of the loaded online and local plugins, to keep two copies of one extension from both loading */
@@ -798,6 +1103,11 @@ object PluginManager {
     fun unloadPlugin(absolutePath: String) {
         Log.i(TAG, "Unloading plugin: $absolutePath")
         synchronized(loadedMeta) { loadedMeta.remove(absolutePath) }
+        if (com.lagradost.desktop.isolate.IsolatedHost.owns(absolutePath)) {
+            kotlinx.coroutines.runBlocking { com.lagradost.desktop.isolate.Isolation.unload(absolutePath) }
+            com.lagradost.desktop.net.PluginLoadState.onPluginsChanged()
+            return
+        }
         val plugin = plugins[absolutePath]
         if (plugin == null) {
             Log.w(TAG, "Couldn't find plugin $absolutePath")
@@ -828,9 +1138,18 @@ object PluginManager {
             VideoClickActionHolder.allVideoClickActions.removeAll { action -> action.sourcePlugin == plugin.filename }
         }
 
+        val toClose = ArrayList<PathClassLoader>(1)
         synchronized(classLoaders) {
-            classLoaders.values.removeIf { v -> v == plugin }
+            val it = classLoaders.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (e.value == plugin) {
+                    toClose += e.key
+                    it.remove()
+                }
+            }
         }
+        for (loader in toClose) runCatching { loader.close() }
 
         synchronized(plugins) {
             plugins.remove(absolutePath)
@@ -839,6 +1158,7 @@ object PluginManager {
         synchronized(urlPlugins) {
             urlPlugins.values.removeIf { v -> v == plugin }
         }
+        com.lagradost.desktop.net.PluginLoadState.onPluginsChanged()
     }
 
     /**
@@ -884,10 +1204,27 @@ object PluginManager {
         internalName: String,
         file: File,
         loadPlugin: Boolean,
+    ): Boolean =
+        // desktop: one download of a file at a time. "Install" on a card and "Install all" (or the update check) at once both loaded the extension
+        // into the app before either saw the other's copy: its sources were listed twice on Home until the next start
+        downloadLocks.computeIfAbsent(file.absolutePath) { Mutex() }.withLock {
+            downloadPluginLocked(activity, pluginUrl, pluginHash, internalName, file, loadPlugin)
+        }
+
+    private val downloadLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+
+    private suspend fun downloadPluginLocked(
+        activity: Activity,
+        pluginUrl: String,
+        pluginHash: String?,
+        internalName: String,
+        file: File,
+        loadPlugin: Boolean,
     ): Boolean {
         try {
             Log.d(TAG, "Downloading plugin: $pluginUrl to ${file.absolutePath}")
             // The plugin file needs to be salted with the repository url hash as to allow multiple repositories with the same internal plugin names
+            val updating = file.exists()
             val newFile = downloadPluginToFile(activity, pluginUrl, file, pluginHash) ?: return false
 
             val data = PluginData(
@@ -899,12 +1236,19 @@ object PluginManager {
             )
 
             return if (loadPlugin) {
-                unloadPlugin(file.absolutePath)
-                loadPlugin(
-                    activity,
-                    newFile,
-                    data
-                )
+                // desktop: the new version's code is converted while the old one still serves (see Isolation.prepareUpdate), and the old one is
+                // unloaded only once a loading slot is held: it waited for one after the unload (3 s, with several updates at once)
+                // desktop: first installs have no live copy to swap. Converting large bundles
+                // in the host as well as the worker wastes time and memory.
+                if (updating) com.lagradost.desktop.isolate.Isolation.prepareUpdate(file.absolutePath, newFile)
+                PluginLoadGate.limit.withPermit {
+                    if (updating) unloadPlugin(file.absolutePath)
+                    val loaded = loadPluginNow(activity, newFile, data)
+                    // desktop: the Install button checks file existence. Leave a failed first
+                    // install retryable, without removing a previously installed extension.
+                    if (!loaded && !updating && newFile.delete()) deletePluginData(data)
+                    loaded
+                }
             } else {
                 setPluginData(data)
                 true
@@ -944,13 +1288,12 @@ object PluginManager {
         showToast(activity.getString(R.string.starting_plugin_update_manually), Toast.LENGTH_LONG)
 
         ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(activity)
-        afterPluginsLoadedEvent.invoke(false)
 
         val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
             ?: emptyArray()) + PREBUILT_REPOSITORIES
         val onlinePlugins = urls.toList().amap {
             getRepoPlugins(it) ?: emptyList()
-        }.flatten().distinctBy { it.plugin.url }
+        }.flatten().distinctBy { it.repositoryData.url to it.plugin.url }
 
         val allPlugins = getPluginsOnline().flatMap { savedData ->
             onlinePlugins
@@ -958,9 +1301,9 @@ object PluginManager {
                 .mapNotNull { onlineData ->
                     OnlinePluginData(savedData, onlineData).takeIf { it.validOnlineData(activity) }
                 }
-        }.distinctBy { it.onlineData.plugin.url }
+        }.distinctBy { it.savedData.filePath }
 
-        val updatedPlugins = mutableListOf<String>()
+        val updatedPlugins = java.util.Collections.synchronizedList(mutableListOf<String>())
 
         allPlugins.amap { pluginData ->
             if (pluginData.isDisabled) {
@@ -970,8 +1313,9 @@ object PluginManager {
                 )
                 unloadPlugin(pluginData.savedData.filePath)
             } else {
+                // desktop: the file was deleted before the new one was downloaded, so "Update all" without a connection (or a repository that answered
+                // with an error) removed every installed extension; the download replaces the file only once the new one is complete and checked
                 val existingFile = File(pluginData.savedData.filePath)
-                if (existingFile.exists()) existingFile.delete()
 
                 if (downloadPlugin(
                         activity,
@@ -1004,7 +1348,6 @@ object PluginManager {
             }
         }
 
-        loadedOnlinePlugins = true
         afterPluginsLoadedEvent.invoke(false)
 
         Log.i("PluginManager", "Plugin update done!")

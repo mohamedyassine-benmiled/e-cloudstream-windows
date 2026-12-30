@@ -8,6 +8,17 @@ import com.lagradost.cloudstream3.app
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -38,6 +49,20 @@ class TmdbCrew(val id: Int, val name: String, val job: String, val group: String
 class TmdbReview(val author: String, val rating: Double?, val text: String, val date: String?)
 class TmdbProvider(val name: String, val logo: String?)
 
+data class TmdbVideo(
+    val key: String,
+    val name: String,
+    val site: String,
+    val type: String,
+    val official: Boolean,
+    val language: String? = null,
+    val country: String? = null,
+    val size: Int = 0,
+    val publishedAt: String? = null,
+) {
+    val youtubeUrl: String get() = "https://www.youtube.com/watch?v=$key"
+}
+
 class TmdbInfo(
     val id: Int, val isMovie: Boolean, val title: String, val tagline: String?, val overview: String?,
     val rating: Double?, val votes: Int, val runtime: Int?, val status: String?, val date: String?, val certification: String?,
@@ -48,6 +73,8 @@ class TmdbInfo(
     val crew: List<TmdbCrew> = emptyList(),
     /** Where it was made, the language it was made in, what it cost and earned (a film), and the logos of its studios and networks by id */
     val country: String? = null, val language: String? = null, val budget: Long? = null, val revenue: Long? = null, val logos: Map<Int, String> = emptyMap(),
+    val originalLanguageCode: String? = null,
+    val videos: List<TmdbVideo> = emptyList(),
 )
 
 class TmdbPersonInfo(
@@ -96,24 +123,217 @@ object Tmdb {
         "AE" to "United Arab Emirates", "SA" to "Saudi Arabia", "SG" to "Singapore", "ZA" to "South Africa", "TR" to "Turkey", "PH" to "Philippines",
     )
 
-    // the answers of the last 80 requests (a title's page is ~100 KB of JSON: the cache must not grow for as long as the app runs)
-    private val cache = object : java.util.LinkedHashMap<String, Pair<Long, JSONObject>>(96, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, JSONObject>>?) = size > 80
+    // Keep at most 24 raw JSONObject trees in memory (large append_to_response trees are ~5-8x JSON text size in heap)
+    // and cache parsed compact TmdbInfo DTOs separately (max 64) for fast zero-reparse hits.
+    private val cache = object : java.util.LinkedHashMap<String, Pair<Long, JSONObject>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, JSONObject>>?) = size > 24
+    }
+    private val infoCache = object : java.util.LinkedHashMap<String, Pair<Long, TmdbInfo>>(72, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, TmdbInfo>>?) = size > 64
     }
 
-    fun poster(path: String?, size: String = "w342") = path?.takeIf { it.isNotBlank() && it != "null" }?.let { IMG + size + it }
+    // a logo kept as SVG (networks, studios) is asked for as PNG: TMDB converts it, and the image decoder cannot read SVG (the logo stayed empty)
+    fun poster(path: String?, size: String = "w342") = path?.takeIf { it.isNotBlank() && it != "null" }?.let { IMG + size + (if (it.endsWith(".svg", true)) it.dropLast(4) + ".png" else it) }
 
-    suspend fun json(path: String, vararg params: Pair<String, String>): JSONObject? {
+    /**
+     * The answers are kept on the disk too (data/cache/tmdb): an answer under 3 days old is used at once (a slow connection: the page does not wait for
+     * TMDB), an older one is used when TMDB does not answer or while a fresh one is fetched for the next time, and every answer lands there.
+     */
+    private object Disk {
+        private const val FRESH_MS = 3L * 24 * 3_600_000L
+        private const val GIVE_UP_MS = 30L * 24 * 3_600_000L
+        private val writes = java.util.concurrent.atomic.AtomicInteger(0)
+
+        private fun dir() = java.io.File(com.lagradost.desktop.runtime.AndroidRuntime.dataDir, "cache/tmdb")
+
+        private val API_KEY_REGEX = Regex("api_key=[^&]+&?")
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+        private val sha1Local = ThreadLocal.withInitial { java.security.MessageDigest.getInstance("SHA-1") }
+
+        private fun hex(bytes: ByteArray): String {
+            val out = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val v = bytes[i].toInt() and 0xFF
+                out[i * 2] = HEX_CHARS[v ushr 4]
+                out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(out)
+        }
+
+        private fun file(url: String): java.io.File {
+            val noKey = url.replace(API_KEY_REGEX, "")
+            val md = sha1Local.get()
+            md.reset()
+            val hash = hex(md.digest(noKey.toByteArray()))
+            return java.io.File(dir(), "$hash.json")
+        }
+
+        /** the saved answer and how old it is (ms), when there is one that is not older than a month */
+        fun read(url: String): Pair<String, Long>? = runCatching {
+            val f = file(url)
+            if (!f.isFile) return null
+            val age = (System.currentTimeMillis() - f.lastModified()).coerceAtLeast(0L)
+            if (age > GIVE_UP_MS) null else f.readText() to age
+        }.getOrNull()
+
+        /** lists of what is on now (trending, popular, in cinemas, discover) go stale in a day; a title's page, credits or images hold for days */
+        fun fresh(url: String, age: Long) = age < (if (LISTS.containsMatchIn(url)) 24L * 3_600_000L else FRESH_MS)
+
+        private val LISTS = Regex("/(trending|popular|now_playing|upcoming|airing_today|on_the_air|top_rated|discover)")
+
+        fun write(url: String, text: String) {
+            runCatching {
+                val f = file(url)
+                f.parentFile?.mkdirs()
+                val tmp = java.io.File(f.parentFile, "${f.name}.${Thread.currentThread().threadId()}.${System.nanoTime()}.tmp")
+                try {
+                    tmp.writeText(text)
+                    try {
+                        java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                    } catch (_: Exception) {
+                        java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    }
+                } catch (t: Throwable) {
+                    tmp.delete()
+                    throw t
+                }
+                // now and then: no more than ~600 answers (a title's page is ~100 KB), the oldest go first
+                if (writes.incrementAndGet() % 40 == 0) {
+                    val all = f.parentFile?.listFiles { x -> x.name.endsWith(".json") }.orEmpty()
+                    if (all.size > 600) all.sortedBy { it.lastModified() }.take(all.size - 500).forEach { it.delete() }
+                }
+            }
+        }
+    }
+
+    private val background = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val inFlight = ConcurrentHashMap<String, Deferred<JSONObject?>>()
+    private val titlePathRegex = Regex("""/(movie|tv)/(\d+)\?""")
+
+    private fun valid(j: JSONObject) = !(j.has("status_code") && !j.has("id") && !j.has("results"))
+
+    private fun evictInfoCacheForUrl(url: String) {
+        val m = titlePathRegex.find(url) ?: return
+        val prefix = (if (m.groupValues[1] == "movie") "m" else "t") + ":" + m.groupValues[2] + ":"
+        synchronized(infoCache) {
+            val it = infoCache.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().key.startsWith(prefix)) it.remove()
+            }
+        }
+    }
+
+    private suspend fun fetch(url: String): JSONObject? {
+        // the pages ask from a LaunchedEffect, i.e. on the UI thread: reading the body there was a stall of 40 to 100 ms per answer, and parsing it (a title's
+        // page is ~100 KB) and writing it to the disk cache showed up in the UI thread's profile at start-up too. All of it runs on the IO pool.
+        val deferred = inFlight.computeIfAbsent(url) {
+            background.async(start = CoroutineStart.LAZY) {
+                val host = "api.themoviedb.org"
+                var text = try {
+                    app.get(url, timeout = 4).text
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                ensureActive()
+                if (text == null && com.lagradost.desktop.net.PublicDns.enabled && com.lagradost.desktop.net.Quarantine.hasRecentConnectFailure(host)) {
+                    // First attempt hit an ISP DNS sinkhole and quarantined it; retry once with a fresh Call on PublicDns.
+                    text = try {
+                        app.get(url, timeout = 10).text
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    ensureActive()
+                }
+                val body = text ?: return@async null
+                val j = runCatching { JSONObject(body) }.getOrNull() ?: return@async null
+                if (!valid(j)) return@async null
+                ensureActive()
+                if (enabled) {
+                    synchronized(cache) {
+                        cache[url] = System.currentTimeMillis() to j
+                        evictInfoCacheForUrl(url)
+                    }
+                }
+                Disk.write(url, body)
+                j
+            }.also { d ->
+                d.invokeOnCompletion { inFlight.remove(url, d) }
+            }
+        }
+        deferred.start()
+        return deferred.await()
+    }
+
+    internal const val STALE_REVALIDATE_COOLDOWN_MS = 60_000L
+
+    /** Evicts oldest in-memory TMDB JSON trees and parsed DTOs down to [keep] entries to reclaim heap when minimized or playing video. */
+    fun trimCache(keep: Int = 16) {
+        val target = keep.coerceAtLeast(0)
+        synchronized(cache) {
+            if (target == 0) {
+                cache.clear()
+            } else {
+                val it = cache.entries.iterator()
+                while (cache.size > target && it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+        synchronized(infoCache) {
+            if (target == 0) {
+                infoCache.clear()
+            } else {
+                val it = infoCache.entries.iterator()
+                while (infoCache.size > target && it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    internal fun clearCacheForTest() {
+        synchronized(cache) { cache.clear() }
+        synchronized(infoCache) { infoCache.clear() }
+        inFlight.values.forEach { it.cancel() }
+        inFlight.clear()
+    }
+
+    suspend fun json(path: String, vararg params: Pair<String, String>): JSONObject? =
+        jsonEntry(path, *params)?.third
+
+    private suspend fun jsonEntry(path: String, vararg params: Pair<String, String>): Triple<String, Long, JSONObject>? {
         if (!enabled) return null
+        currentCoroutineContext().ensureActive()
         val query = (listOf("api_key" to key, "language" to "en-US") + params).joinToString("&") { (k, v) -> k + "=" + URLEncoder.encode(v, "UTF-8") }
         val url = "$BASE$path?$query"
-        synchronized(cache) { cache[url] }?.let { (at, j) -> if (System.currentTimeMillis() - at < TTL_MS) return j }
-        // the body is read where the call runs: on the UI thread (the pages ask from a LaunchedEffect) that was a stall of 40 to 100 ms per answer
-        val text = runCatching { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { app.get(url, timeout = 20).text } }.getOrNull() ?: return null
-        val j = runCatching { JSONObject(text) }.getOrNull() ?: return null
-        if (j.has("status_code") && !j.has("id") && !j.has("results")) return null
-        synchronized(cache) { cache[url] = System.currentTimeMillis() to j }
-        return j
+        synchronized(cache) { cache[url] }?.let { (at, j) -> if (System.currentTimeMillis() - at < TTL_MS) return Triple(url, at, j) }
+        val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            Disk.read(url)?.let { (text, age) -> runCatching { JSONObject(text) }.getOrNull()?.takeIf { valid(it) }?.let { it to age } }
+        }
+        if (parsed != null) {
+            val (j, age) = parsed
+            val now = System.currentTimeMillis()
+            // Stale disk entries get a short in-memory cooldown so repeated calls while offline or during
+            // background refresh do not repeatedly re-read/re-parse the disk file and re-launch fetches.
+            val cachedAt = if (age >= TTL_MS) {
+                (now - TTL_MS + STALE_REVALIDATE_COOLDOWN_MS).coerceAtLeast(0L)
+            } else {
+                (now - age).coerceAtLeast(0L)
+            }
+            synchronized(cache) { cache[url] = cachedAt to j }
+            // Stale-while-revalidate: serve cached Explore/metadata immediately so Search never stalls on skeletons, refreshing in background.
+            if (age >= TTL_MS || !Disk.fresh(url, age)) background.launch { fetch(url) }
+            return Triple(url, cachedAt, j)
+        }
+        val fetched = fetch(url) ?: return null
+        val cachedAt = synchronized(cache) { cache[url]?.first } ?: System.currentTimeMillis()
+        return Triple(url, cachedAt, fetched)
     }
 
     // ------------------------------------------------------------------ lists (Explore, collections)
@@ -141,30 +361,111 @@ object Tmdb {
 
     /** A TMDB list such as "/movie/popular" or "/discover/tv"; [forceMovie] null for lists that mix both (trending/all) */
     suspend fun list(path: String, forceMovie: Boolean?, vararg params: Pair<String, String>): List<TmdbCard> =
-        cards(json(path, *params)?.optJSONArray("results"), forceMovie)
+        withContext(Dispatchers.IO) {
+            cards(json(path, *params)?.optJSONArray("results"), forceMovie)
+        }
 
-    suspend fun collection(id: Int): Pair<String, List<TmdbCard>>? {
-        val j = json("/collection/$id") ?: return null
-        return j.optString("name") to cards(j.optJSONArray("parts"), true).sortedBy { it.year ?: 9999 }
+    suspend fun collection(id: Int): Pair<String, List<TmdbCard>>? = withContext(Dispatchers.IO) {
+        val j = json("/collection/$id") ?: return@withContext null
+        j.optString("name") to cards(j.optJSONArray("parts"), true).sortedBy { it.year ?: 9999 }
     }
 
     // ------------------------------------------------------------------ one title
 
     private val imdbRegex = Regex("tt\\d{6,10}")
     private val tmdbRegex = Regex("tmdb\\W{1,6}(\\d{1,9})", RegexOption.IGNORE_CASE)
+    private val bracketRegex = Regex("[\\[(][^\\])]*[\\])]")
+    private val audioTagRegex = Regex("(?i)\\b(hindi|tamil|telugu|english|dubbed|dual audio|multi audio|sub|dub|uncut)\\b")
+    private val seasonSuffixRegex = Regex("(?i)\\s*[-:]?\\s*season\\s*\\d+.*$")
+    private val multiSpaceRegex = Regex("\\s+")
+    private val trailingYearRegex = Regex("""\b(19|20)\d{2}\s*$""")
 
     /** "Raw (Hindi) [Dub]" -> "Raw", "Naruto - Season 2" -> "Naruto" */
-    private fun cleanTitle(t: String): String = t
-        .replace(Regex("[\\[(][^\\])]*[\\])]"), " ")
-        .replace(Regex("(?i)\\b(hindi|tamil|telugu|english|dubbed|dual audio|multi audio|sub|dub|uncut)\\b"), " ")
-        .replace(Regex("(?i)\\s*[-:]?\\s*season\\s*\\d+.*$"), "")
-        .replace(Regex("\\s+"), " ").trim()
+    internal fun cleanTitle(t: String): String = t
+        .replace(bracketRegex, " ")
+        .replace(audioTagRegex, " ")
+        .replace(seasonSuffixRegex, "")
+        .replace(multiSpaceRegex, " ").trim()
+
+    /**
+     * Whether what TMDB answered is the title the extension showed. A search takes its first result when none is named alike, and a wrong
+     * picture on a billboard is worse than the extension's own: only a title that is the same, or contains the other, passes.
+     */
+    fun sameTitle(shown: String, found: String): Boolean {
+        fun norm(s: String) = cleanTitle(s).lowercase().filter { it.isLetterOrDigit() }
+        val a = norm(shown)
+        val b = norm(found)
+        if (a.length < 3 || b.length < 3) return a == b
+        return a == b || a.contains(b) || b.contains(a)
+    }
+
+    // ------------------------------------------------------------------ the entry chosen by hand ("Wrong match?")
+
+    private val matchPrefs get() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
+    private fun matchKey(title: String, isMovie: Boolean) = "tmdb_match/" + (if (isMovie) "m/" else "t/") + cleanTitle(title).lowercase().filter { it.isLetterOrDigit() }
+
+    /** Changes with every choice: a title page reads it to look again */
+    var matchVersion by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+
+    /** (is a film, TMDB id) chosen for this title; id 0 = "no match"; null = found automatically */
+    fun chosenMatch(title: String, isMovie: Boolean): Pair<Boolean, Int>? {
+        val v = matchPrefs.getString(matchKey(title, isMovie), null) ?: return null
+        if (v == "none") return isMovie to 0
+        return (v.substringBefore(':') == "movie") to (v.substringAfter(':').toIntOrNull() ?: return null)
+    }
+
+    /** [card] null with [none] = do not use TMDB for this title; both null/false = back to automatic */
+    fun chooseMatch(title: String, isMovie: Boolean, card: TmdbCard?, none: Boolean = false) {
+        val key = matchKey(title, isMovie)
+        matchPrefs.edit().apply {
+            when {
+                card != null -> putString(key, (if (card.isMovie) "movie:" else "tv:") + card.tmdbId)
+                none -> putString(key, "none")
+                else -> remove(key)
+            }
+        }.apply()
+        matchVersion++
+    }
+
+    /** Films and series for the "Wrong match?" search, best first ("Title 2019" narrows by year) */
+    suspend fun searchCandidates(query: String): List<TmdbCard> = withContext(Dispatchers.IO) {
+        val y = trailingYearRegex.find(query.trim())?.value?.trim()
+        val q = if (y != null) query.trim().removeSuffix(y).trim() else query.trim()
+        if (q.isBlank()) return@withContext emptyList()
+        val all = cards(json("/search/multi", "query" to q)?.optJSONArray("results"), null)
+        if (y != null) all.sortedBy { if (it.year == y.toInt()) 0 else 1 } else all
+    }
 
     /**
      * What TMDB knows about a title an extension showed. The ids the extension gave (IMDb, TMDB) are used first, then a search by
      * name and year; null when nothing fits.
      */
-    suspend fun info(title: String, year: Int?, isMovie: Boolean, hints: Collection<String>): TmdbInfo? {
+    /** One result of a TMDB search, as [bestNamed] weighs it */
+    internal class SearchHit(val name: String, val original: String?, val year: Int?, val animated: Boolean)
+
+    private fun searchKey(s: String) = s.lowercase().filter { it.isLetterOrDigit() }
+
+    /**
+     * The index of the result that has the title [name] (its English or its original title, ignoring case and punctuation), or null when
+     * none has. Of several (a remake, a live-action version of an anime) the animated one for an [anime], then the one of [year] or the
+     * nearest to it, then TMDB's order.
+     */
+    internal fun bestNamed(hits: List<SearchHit>, name: String, year: Int?, anime: Boolean): Int? {
+        val want = searchKey(name)
+        if (want.isEmpty()) return null
+        val named = hits.indices.filter { i -> searchKey(hits[i].name) == want || hits[i].original?.let { searchKey(it) == want } == true }
+        return named.minWithOrNull(compareBy<Int>(
+            { i -> if (anime && !hits[i].animated) 1 else 0 },
+            { i -> if (year == null) 0 else hits[i].year?.let { kotlin.math.abs(it - year) } ?: 1000 },
+            { i -> i },
+        ))
+    }
+
+    suspend fun info(title: String, year: Int?, isMovie: Boolean, hints: Collection<String>, anime: Boolean = false): TmdbInfo? = withContext(Dispatchers.IO) {
+        if (!enabled) return@withContext null
+        // the viewer said which entry it is ("Wrong match?" on the title page), or that none is
+        chosenMatch(title, isMovie)?.let { (m, chosen) -> return@withContext if (chosen > 0) load(chosen, m) else null }
         val joined = hints.joinToString(" ")
         var id = tmdbRegex.find(joined)?.groupValues?.get(1)?.toIntOrNull()
         var movie = isMovie
@@ -172,28 +473,46 @@ object Tmdb {
             val imdb = imdbRegex.find(joined)?.value
             if (imdb != null) {
                 val f = json("/find/$imdb", "external_source" to "imdb_id")
-                f?.optJSONArray(if (isMovie) "movie_results" else "tv_results")?.optJSONObject(0)?.let { id = it.optInt("id") }
+                // an entry without a number (id 0) is no match: it stopped the search by name, and the page got no artwork at all
+                f?.optJSONArray(if (isMovie) "movie_results" else "tv_results")?.optJSONObject(0)?.optInt("id")?.takeIf { it > 0 }?.let { id = it }
                 if (id == null) {
                     // the extension may call a series a film or the other way round
-                    f?.optJSONArray(if (isMovie) "tv_results" else "movie_results")?.optJSONObject(0)?.let { id = it.optInt("id"); movie = !isMovie }
+                    f?.optJSONArray(if (isMovie) "tv_results" else "movie_results")?.optJSONObject(0)?.optInt("id")?.takeIf { it > 0 }?.let { id = it; movie = !isMovie }
                 }
             }
         }
         if (id == null) {
             val names = listOf(title, cleanTitle(title)).filter { it.isNotBlank() }.distinct()
+            // a title of the same name is looked for in every search first (the name as shown and cleaned, with the year and without). The first
+            // result of a search narrowed by year was taken when none had the name: the year an extension gives is often that of a later season,
+            // and that search then found another series of that year ("Talking Bad" for "Breaking Bad" 2013)
+            var anyFirst: Int? = null
+            var plainFirst: Int? = null
             search@ for (n in names) for (y in listOf(year, null).distinct()) {
                 val res = json(
                     if (isMovie) "/search/movie" else "/search/tv", "query" to n,
                     *(if (y != null) arrayOf((if (isMovie) "year" else "first_air_date_year") to y.toString()) else emptyArray()),
                 )?.optJSONArray("results") ?: continue
-                val best = (0 until res.length()).map { res.getJSONObject(it) }.let { all ->
-                    all.firstOrNull { (if (isMovie) it.optString("title") else it.optString("name")).equals(n, true) } ?: all.firstOrNull()
-                } ?: continue
-                id = best.optInt("id"); break@search
+                val all = (0 until res.length()).mapNotNull { res.optJSONObject(it) }
+                if (all.isEmpty()) continue
+                val hits = all.map {
+                    SearchHit(
+                        if (isMovie) it.optString("title") else it.optString("name"),
+                        (if (isMovie) it.optString("original_title") else it.optString("original_name")).takeIf { s -> s.isNotBlank() },
+                        this@Tmdb.year(if (isMovie) it.optString("release_date") else it.optString("first_air_date")),
+                        it.optJSONArray("genre_ids")?.let { g -> (0 until g.length()).any { i -> g.optInt(i) == 16 } } == true,
+                    )
+                }
+                val named = bestNamed(hits, n, year, anime)
+                if (named != null) { id = all[named].optInt("id"); break@search }
+                if (anyFirst == null) anyFirst = all[0].optInt("id")
+                if (plainFirst == null && y == null) plainFirst = all[0].optInt("id")
             }
+            // none has the name (a translated title): TMDB's best guess, from a search not narrowed by year when there was one
+            if (id == null) id = plainFirst ?: anyFirst
         }
-        val tid = id?.takeIf { it > 0 } ?: return null
-        return load(tid, movie)
+        val tid = id?.takeIf { it > 0 } ?: return@withContext null
+        load(tid, movie)
     }
 
     private fun names(arr: JSONArray?, field: String = "name"): List<String> =
@@ -206,16 +525,23 @@ object Tmdb {
     suspend fun byMaker(id: Int, company: Boolean, movie: Boolean): List<TmdbCard> =
         list("/discover/${if (movie) "movie" else "tv"}", movie, (if (company) "with_companies" else "with_networks") to id.toString(), "sort_by" to "popularity.desc")
 
+    private val CREATOR_JOBS = setOf("Creator", "Series Composition")
+    private val WRITER_JOBS = setOf("Writer", "Screenplay", "Story", "Novel", "Author", "Teleplay", "Original Story", "Characters", "Script", "Original Concept")
+    private val MUSIC_JOBS = setOf("Original Music Composer", "Music", "Composer", "Theme Song Performance", "Songs", "Music Supervisor")
+    private val CINEMA_JOBS = setOf("Director of Photography", "Cinematography")
+    private val EDIT_JOBS = setOf("Editor", "Film Editor")
+    private val DESIGN_JOBS = setOf("Production Design", "Art Direction", "Character Designer", "Character Design", "Animation Director", "Chief Animation Director", "Original Character Design", "Key Animation")
+
     /** The crew by what they did: one heading per kind of work, the people of a heading in the order TMDB lists them (most important first) */
     private fun crewGroup(job: String): String? = when {
         job == "Director" || job == "Co-Director" || job == "Series Director" -> "Directors"
-        job in setOf("Creator", "Series Composition") -> "Creators"
-        job in setOf("Writer", "Screenplay", "Story", "Novel", "Author", "Teleplay", "Original Story", "Characters", "Script", "Original Concept") -> "Writers"
+        job in CREATOR_JOBS -> "Creators"
+        job in WRITER_JOBS -> "Writers"
         job.contains("Producer", true) && !job.contains("Associate", true) && !job.contains("Co-", true) && !job.contains("Line", true) -> "Producers"
-        job in setOf("Original Music Composer", "Music", "Composer", "Theme Song Performance", "Songs", "Music Supervisor") -> "Music"
-        job in setOf("Director of Photography", "Cinematography") -> "Cinematography"
-        job in setOf("Editor", "Film Editor") -> "Editing"
-        job in setOf("Production Design", "Art Direction", "Character Designer", "Character Design", "Animation Director", "Chief Animation Director", "Original Character Design", "Key Animation") -> "Design and animation"
+        job in MUSIC_JOBS -> "Music"
+        job in CINEMA_JOBS -> "Cinematography"
+        job in EDIT_JOBS -> "Editing"
+        job in DESIGN_JOBS -> "Design and animation"
         else -> null
     }
 
@@ -230,31 +556,81 @@ object Tmdb {
         .groupBy { it.group to it.id }.values.map { same -> TmdbCrew(same[0].id, same[0].name, same.map { it.job }.distinct().take(2).joinToString(", "), same[0].group, same.firstNotNullOfOrNull { it.image }) }
         .groupBy { it.group }.flatMap { (_, people) -> people.take(12) }
 
-    private fun parseCast(arr: JSONArray?, limit: Int): List<TmdbPerson> = if (arr == null) emptyList() else (0 until arr.length()).map { arr.getJSONObject(it) }.take(limit).map {
-        TmdbPerson(it.optInt("id"), it.optString("name"), (it.optString("character").ifBlank { it.optJSONArray("roles")?.optJSONObject(0)?.optString("character").orEmpty() }).takeIf { s -> s.isNotBlank() }, poster(it.optString("profile_path"), "w185"))
+    private fun parseCast(arr: JSONArray?, limit: Int): List<TmdbPerson> {
+        if (arr == null) return emptyList()
+        val n = minOf(arr.length(), limit)
+        return List(n) { i ->
+            val it = arr.getJSONObject(i)
+            TmdbPerson(it.optInt("id"), it.optString("name"), (it.optString("character").ifBlank { it.optJSONArray("roles")?.optJSONObject(0)?.optString("character").orEmpty() }).takeIf { s -> s.isNotBlank() }, poster(it.optString("profile_path"), "w185"))
+        }
     }
 
     /** A title by its TMDB id (the full cast page opens with the id of the title page it came from) */
-    suspend fun byId(id: Int, movie: Boolean): TmdbInfo? = load(id, movie)
+    suspend fun byId(id: Int, movie: Boolean): TmdbInfo? = withContext(Dispatchers.IO) { load(id, movie) }
 
     /** The cast and crew of one season of a series (season 0: the specials) */
-    suspend fun seasonCredits(tvId: Int, season: Int): Pair<List<TmdbPerson>, List<TmdbCrew>>? {
-        val j = json("/tv/$tvId/season/$season/credits") ?: return null
-        return parseCast(j.optJSONArray("cast"), 60) to parseCrew(j.optJSONArray("crew"))
+    suspend fun seasonCredits(tvId: Int, season: Int): Pair<List<TmdbPerson>, List<TmdbCrew>>? = withContext(Dispatchers.IO) {
+        val j = json("/tv/$tvId/season/$season/credits") ?: return@withContext null
+        parseCast(j.optJSONArray("cast"), 60) to parseCrew(j.optJSONArray("crew"))
+    }
+
+    /** Preferred ISO 639-1 language for localized trailers: player audio preference first, then app language. */
+    fun preferredTrailerLanguage(): String {
+        val audioPref = runCatching {
+            com.lagradost.cloudstream3.ui.player.CS3IPlayer.preferredAudioTrackLanguage
+                ?: androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.runtime.AndroidRuntime.context)
+                    .getString(com.lagradost.desktop.ui.screens.player.PlayerSession.AUDIO_LANG_KEY, null)
+        }.getOrNull()
+        return TrailerResolver.normalizeLanguageCode(audioPref)
+            ?: TrailerResolver.normalizeLanguageCode(com.lagradost.desktop.i18n.Tr.code)
+            ?: "en"
+    }
+
+    internal fun parseVideos(arr: JSONArray?): List<TmdbVideo> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val key = o.optString("key").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            TmdbVideo(
+                key = key,
+                name = o.optString("name"),
+                site = o.optString("site"),
+                type = o.optString("type"),
+                official = o.optBoolean("official"),
+                language = o.optString("iso_639_1").takeIf { it.isNotBlank() && it != "null" },
+                country = o.optString("iso_3166_1").takeIf { it.isNotBlank() && it != "null" },
+                size = o.optInt("size", 0),
+                publishedAt = o.optString("published_at").takeIf { it.isNotBlank() && it != "null" },
+            )
+        }
+    }
+
+    /** Fetches TMDB videos filtered to [languages] (plus unlabelled entries), off the Main thread. */
+    suspend fun videosForLanguages(id: Int, isMovie: Boolean, languages: Collection<String>): List<TmdbVideo> = withContext(Dispatchers.IO) {
+        val kind = if (isMovie) "movie" else "tv"
+        val include = (languages.mapNotNull { TrailerResolver.normalizeLanguageCode(it) } + "null").distinct().joinToString(",")
+        val j = json("/$kind/$id/videos", "include_video_language" to include)
+        ensureActive()
+        parseVideos(j?.optJSONArray("results"))
     }
 
     private suspend fun load(id: Int, movie: Boolean): TmdbInfo? {
+        if (!enabled) return null
+        val prefLang = preferredTrailerLanguage()
+        val infoKey = "${if (movie) "m" else "t"}:$id:$region:$prefLang"
+        synchronized(infoCache) { infoCache[infoKey] }?.let { (at, cached) ->
+            if (System.currentTimeMillis() - at < TTL_MS) return cached
+        }
         val kind = if (movie) "movie" else "tv"
         val append = (if (movie) "credits" else "aggregate_credits") + ",images,videos,reviews,recommendations,external_ids,watch/providers," + if (movie) "release_dates" else "content_ratings"
-        val j = json("/$kind/$id", "append_to_response" to append, "include_image_language" to "en,null", "include_video_language" to "en,null") ?: return null
+        val videoLangs = listOfNotNull(prefLang, "en", "null").distinct().joinToString(",")
+        val (url, entryAt, j) = jsonEntry("/$kind/$id", "append_to_response" to append, "include_image_language" to "en,null", "include_video_language" to videoLangs) ?: return null
         // a series lists only a few people under credits; aggregate_credits has everyone who played in it, with their roles
         val credits = j.optJSONObject(if (movie) "credits" else "aggregate_credits")
         val crew = credits?.optJSONArray("crew")
         fun crewBy(vararg jobs: String): List<Pair<Int, String>> = if (crew == null) emptyList() else
             (0 until crew.length()).map { crew.getJSONObject(it) }.filter { it.optString("job") in jobs }.map { it.optInt("id") to it.optString("name") }.distinctBy { it.first }.take(4)
-        val cast = credits?.optJSONArray("cast")?.let { a ->
-            (0 until a.length()).map { a.getJSONObject(it) }.take(40).map { TmdbPerson(it.optInt("id"), it.optString("name"), (it.optString("character").ifBlank { it.optJSONArray("roles")?.optJSONObject(0)?.optString("character").orEmpty() }).takeIf { s -> s.isNotBlank() }, poster(it.optString("profile_path"), "w185")) }
-        }.orEmpty()
+        val cast = parseCast(credits?.optJSONArray("cast"), 40)
         val crewList = parseCrew(crew)
         val images = j.optJSONObject("images")
         val logo = images?.optJSONArray("logos")?.let { a ->
@@ -262,14 +638,24 @@ object Tmdb {
             (all.filter { it.optString("iso_639_1") == "en" }.ifEmpty { all }).maxByOrNull { it.optDouble("vote_average", 0.0) }
         }?.let { poster(it.optString("file_path"), "w500") }
         val backdrops = images?.optJSONArray("backdrops")?.let { a ->
-            (0 until a.length()).mapNotNull { poster(a.getJSONObject(it).optString("file_path"), "w780") }.take(18)
+            val out = ArrayList<String>(minOf(a.length(), 18))
+            for (i in 0 until a.length()) {
+                val p = poster(a.getJSONObject(i).optString("file_path"), "w780")
+                if (p != null) {
+                    out.add(p)
+                    if (out.size >= 18) break
+                }
+            }
+            out
         }.orEmpty()
-        val trailer = j.optJSONObject("videos")?.optJSONArray("results")?.let { a ->
-            val all = (0 until a.length()).map { a.getJSONObject(it) }.filter { it.optString("site") == "YouTube" }
-            (all.firstOrNull { it.optString("type") == "Trailer" && it.optBoolean("official") } ?: all.firstOrNull { it.optString("type") == "Trailer" } ?: all.firstOrNull())?.optString("key")
-        }
+        val parsedVideos = parseVideos(j.optJSONObject("videos")?.optJSONArray("results"))
+        val origLangCode = j.optString("original_language").takeIf { it.isNotBlank() && it != "null" }
+        val trailer = TrailerResolver.select(parsedVideos, prefLang, origLangCode, region).defaultCandidate?.key
+            ?: parsedVideos.firstOrNull { it.site.equals("YouTube", true) }?.key
         val reviews = j.optJSONObject("reviews")?.optJSONArray("results")?.let { a ->
-            (0 until a.length()).map { a.getJSONObject(it) }.take(8).mapNotNull {
+            val n = minOf(a.length(), 8)
+            (0 until n).mapNotNull { i ->
+                val it = a.getJSONObject(i)
                 val text = it.optString("content").takeIf { s -> s.isNotBlank() } ?: return@mapNotNull null
                 TmdbReview(it.optString("author").ifBlank { it.optJSONObject("author_details")?.optString("username").orEmpty() }.ifBlank { "Anonymous" },
                     it.optJSONObject("author_details")?.optDouble("rating")?.takeIf { r -> !r.isNaN() && r > 0 }, text.replace("\r\n", "\n"), it.optString("created_at").take(10).takeIf { s -> s.isNotBlank() })
@@ -317,7 +703,18 @@ object Tmdb {
                     for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { o -> poster(o.optString("logo_path"), "w185")?.let { m[o.optInt("id")] = it } }
                 }
             },
-        )
+            originalLanguageCode = origLangCode,
+            videos = parsedVideos,
+        ).also { info ->
+            currentCoroutineContext().ensureActive()
+            if (enabled) {
+                synchronized(cache) {
+                    if (cache[url]?.second === j) {
+                        synchronized(infoCache) { infoCache[infoKey] = entryAt to info }
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ episodes
@@ -326,33 +723,33 @@ object Tmdb {
     class TmdbEpisode(val number: Int, val name: String?, val overview: String?, val still: String?, val rating: Double?, val runtime: Int?)
 
     /** The episodes of season [season] of series [tvId] by episode number; null when TMDB has no such season */
-    suspend fun season(tvId: Int, season: Int): Map<Int, TmdbEpisode>? {
-        val arr = json("/tv/$tvId/season/$season")?.optJSONArray("episodes") ?: return null
+    suspend fun season(tvId: Int, season: Int): Map<Int, TmdbEpisode>? = withContext(Dispatchers.IO) {
+        val arr = json("/tv/$tvId/season/$season")?.optJSONArray("episodes") ?: return@withContext null
         val out = LinkedHashMap<Int, TmdbEpisode>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val n = o.optInt("episode_number", -1).takeIf { it > 0 } ?: continue
             out[n] = TmdbEpisode(
                 n, o.optString("name").takeIf { it.isNotBlank() }, o.optString("overview").takeIf { it.isNotBlank() },
-                // the largest still size (TMDB stills come as w92, w185, w300 and original): the cards are ~250 dp wide, 375 px at 150 %
-                poster(o.optString("still_path"), "original"),
+                // desktop: w500 (~30 KB vs 300 KB–3 MB for original) is sharp for 250 dp cards up to 150% DPI, and ImageUpgrade scales up to w780 on higher DPI
+                poster(o.optString("still_path"), "w500"),
                 o.optDouble("vote_average").takeIf { !it.isNaN() && it > 0 }, o.optInt("runtime").takeIf { it > 0 },
             )
         }
-        return out.takeIf { it.isNotEmpty() }
+        out.takeIf { it.isNotEmpty() }
     }
 
     // ------------------------------------------------------------------ people
 
-    suspend fun person(id: Int): TmdbPersonInfo? {
-        val j = json("/person/$id", "append_to_response" to "combined_credits") ?: return null
+    suspend fun person(id: Int): TmdbPersonInfo? = withContext(Dispatchers.IO) {
+        val j = json("/person/$id", "append_to_response" to "combined_credits") ?: return@withContext null
         val credits = j.optJSONObject("combined_credits")?.optJSONArray("cast")
         val all = if (credits == null) emptyList() else (0 until credits.length()).map { credits.getJSONObject(it) }
             .filter { it.optString("poster_path").isNotBlank() && it.optString("media_type") in listOf("movie", "tv") }
             .filter { it.optJSONArray("genre_ids")?.let { g -> (0 until g.length()).none { i -> g.getInt(i) in listOf(10767, 10763, 10764) } } != false }
         val known = all.sortedByDescending { it.optDouble("popularity", 0.0) }.mapNotNull { card(it, null) }.distinctBy { it.url }.take(20)
         val filmography = all.sortedByDescending { it.optString("release_date").ifBlank { it.optString("first_air_date") } }.mapNotNull { card(it, null) }.distinctBy { it.url }
-        return TmdbPersonInfo(
+        TmdbPersonInfo(
             id = id, name = j.optString("name"), bio = j.optString("biography").takeIf { it.isNotBlank() }, birthday = j.optString("birthday").takeIf { it.isNotBlank() && it != "null" },
             deathday = j.optString("deathday").takeIf { it.isNotBlank() && it != "null" }, place = j.optString("place_of_birth").takeIf { it.isNotBlank() && it != "null" },
             department = j.optString("known_for_department").takeIf { it.isNotBlank() }, image = poster(j.optString("profile_path"), "w500"),
