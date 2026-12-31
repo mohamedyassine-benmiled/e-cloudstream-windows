@@ -21,4 +21,15 @@ class TvSearchLogicTest {
         assertFalse(tvSearchNeeded("   ", "dune", hasResponse = true), "a blank box only clears the results")
         assertFalse(tvSearchNeeded("", null, hasResponse = false))
     }
+
+    @Test
+    fun aFailedSearchIsNotTakenForResultsSoTheSameWordsSearchAgain() {
+        // only Success is a result the page holds; Failure (and Loading) are not, so the same words are asked again
+        assertTrue(com.lagradost.desktop.ui.tv.tvSearchHasResults(com.lagradost.cloudstream3.mvvm.Resource.Success(emptyList<Any>())))
+        assertFalse(com.lagradost.desktop.ui.tv.tvSearchHasResults(com.lagradost.cloudstream3.mvvm.Resource.Failure(false, "boom")))
+        assertFalse(com.lagradost.desktop.ui.tv.tvSearchHasResults(com.lagradost.cloudstream3.mvvm.Resource.Loading()))
+        assertFalse(com.lagradost.desktop.ui.tv.tvSearchHasResults(null))
+        assertTrue(tvSearchNeeded("dune", "dune", hasResponse = com.lagradost.desktop.ui.tv.tvSearchHasResults(com.lagradost.cloudstream3.mvvm.Resource.Failure(false, "boom"))), "the same words after a failed search must search again")
+        assertFalse(tvSearchNeeded("dune", "dune", hasResponse = com.lagradost.desktop.ui.tv.tvSearchHasResults(com.lagradost.cloudstream3.mvvm.Resource.Success(emptyList<Any>()))), "results still held are not searched again (Back from a title)")
+    }
 }

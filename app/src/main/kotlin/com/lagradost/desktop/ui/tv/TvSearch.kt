@@ -131,11 +131,13 @@ internal fun TvSearch(route: Route.Search) {
     }
     // the query whose results the view model holds: kept with the search page's entry, so coming Back from a title does not search again
     var searched by rememberEntryState("tvsearch:searched") { mutableStateOf<String?>(null) }
-    // the query the results belong to: a new one cancels the search still running
-    LaunchedEffect(submitted, route.only) {
+    // each Done/Search of the keyboard asks again (the same words after a failed search must not be dropped by the effect key)
+    var searchTick by rememberEntryState("tvsearch:tick") { mutableStateOf(0) }
+    // the query the results belong to: a new one cancels the search still running; the same words are searched again when the last try failed
+    LaunchedEffect(submitted, route.only, searchTick) {
         val q = submitted.trim()
         if (q.isBlank()) { vm.clearSearch(); searched = null; return@LaunchedEffect }
-        if (!tvSearchNeeded(q, searched, vm.searchResponse.value != null)) return@LaunchedEffect
+        if (!tvSearchNeeded(q, searched, tvSearchHasResults(vm.searchResponse.value))) return@LaunchedEffect
         searched = q
         vm.searchAndCancel(query = q, providersActive = setOfNotNull(route.only))
     }
@@ -158,6 +160,8 @@ internal fun TvSearch(route: Route.Search) {
                 val q = text.trim()
                 if (q.isNotBlank()) {
                     submitted = q
+                    // the same words as before (a failed search): the tick makes the search run again, not only a new string
+                    searchTick++
                     cursor.focus("results:0")
                 } else cursor.focus("field", "query")
             },
@@ -223,6 +227,9 @@ internal fun tvSearchNeeded(query: String, searched: String?, hasResponse: Boole
     if (q.isBlank()) return false
     return !(q == searched && hasResponse)
 }
+
+/** True only for results the view model actually holds: a failure is not kept, so the same words search again */
+internal fun tvSearchHasResults(response: Resource<*>?): Boolean = response is Resource.Success
 
 /** The search results the desktop Search page found, flattened (for pages that hand their query over) */
 @Composable
