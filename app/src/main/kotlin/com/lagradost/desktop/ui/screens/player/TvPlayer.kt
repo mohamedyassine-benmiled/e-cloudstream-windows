@@ -92,8 +92,10 @@ fun TvPlayerScreen(entry: Entry, route: Route.Player) {
             session.release()
         }
     }
-    LaunchedEffect(session, session.status != CSPlayerLoading.IsPaused) {
-        com.lagradost.desktop.platform.WinMedia.keepAwake(session.status != CSPlayerLoading.IsPaused)
+    // the screen stays awake only while playing or buffering (paused, ended or failed lets the TV screen sleep)
+    val keepAwake = keepScreenAwakeFor(session.status)
+    LaunchedEffect(session, keepAwake) {
+        com.lagradost.desktop.platform.WinMedia.keepAwake(keepAwake)
     }
     LaunchedEffect(session.title, session.episodeLabel) {
         if (session.title.isNotBlank()) ShellState.windowTitle = listOfNotNull(session.title, session.episodeLabel).joinToString(" · ") + " — CloudStream"

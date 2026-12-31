@@ -174,6 +174,10 @@ internal fun hasPlayerModalDialog(): Boolean =
         com.lagradost.desktop.ActivityStack.activities.isNotEmpty() ||
         com.lagradost.desktop.ui.DesktopDialogs.requests.isNotEmpty()
 
+/** The screen stays awake while the video plays or buffers; paused and ended sessions let the display sleep */
+internal fun keepScreenAwakeFor(status: CSPlayerLoading): Boolean =
+    status == CSPlayerLoading.IsPlaying || status == CSPlayerLoading.IsBuffering
+
 /**
  * Consumes pointer presses/releases and mouse-wheel scroll events in [PointerEventPass.Main]
  * (after child buttons and scrollables have had their turn), so clicking or scrolling inside an
@@ -305,8 +309,8 @@ fun PlayerScreen(entry: Entry, route: Route.Player) {
             session.release()
         }
     }
-    // Keep the display awake while playing/buffering so paused videos let the screen sleep.
-    val keepScreenAwake = session.status != CSPlayerLoading.IsPaused
+    // Keep the display awake only while playing or buffering (a paused video or one that ended lets the screen sleep).
+    val keepScreenAwake = keepScreenAwakeFor(session.status)
     LaunchedEffect(session, keepScreenAwake) {
         com.lagradost.desktop.platform.WinMedia.keepAwake(keepScreenAwake)
     }

@@ -72,6 +72,17 @@ class TvKeepAwakeTest {
     }
 
     @Test
+    fun theScreenStaysAwakeOnlyWhilePlayingOrBuffering() {
+        val keep = { status: com.lagradost.cloudstream3.ui.player.CSPlayerLoading ->
+            com.lagradost.desktop.ui.screens.player.keepScreenAwakeFor(status)
+        }
+        assertTrue(keep(com.lagradost.cloudstream3.ui.player.CSPlayerLoading.IsPlaying), "playing keeps the screen on")
+        assertTrue(keep(com.lagradost.cloudstream3.ui.player.CSPlayerLoading.IsBuffering), "buffering keeps the screen on")
+        assertFalse(keep(com.lagradost.cloudstream3.ui.player.CSPlayerLoading.IsPaused), "a paused video lets the screen sleep")
+        assertFalse(keep(com.lagradost.cloudstream3.ui.player.CSPlayerLoading.IsEnded), "an ended video lets the screen sleep")
+    }
+
+    @Test
     fun thePlayerCallReachesTheLinuxInhibitorAndAMissingToolIsHarmless() {
         val started = ArrayList<FakeProcess>()
         LinuxKeepAwake.launch = { FakeProcess().also { p -> started += p } }
