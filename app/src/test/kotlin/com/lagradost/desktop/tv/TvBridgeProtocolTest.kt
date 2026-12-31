@@ -37,11 +37,11 @@ class TvBridgeProtocolTest {
         assertEquals(false, o["password"]!!.jsonPrimitive.boolean)
         assertEquals("search", o["action"]!!.jsonPrimitive.content)
 
-        // a password box: the flag is true, the value goes over the local socket as it is (the bridge keeps it away from the phone)
+        // A password field sends only its flag, never the text already in it.
         val secret = TvBridgeProtocol.focusLine("Password", "s3cret", true, "done")
         val s = obj(secret)
         assertEquals(true, s["password"]!!.jsonPrimitive.boolean)
-        assertEquals("s3cret", s["value"]!!.jsonPrimitive.content)
+        assertEquals("", s["value"]!!.jsonPrimitive.content)
         assertEquals("done", s["action"]!!.jsonPrimitive.content)
 
         // quotes, newlines and backslashes stay inside the JSON string: one line, the same text back

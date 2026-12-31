@@ -110,16 +110,21 @@ internal fun TvArtwork(
 /**
  * Wide backdrops already looked up for titles (the Home header asks TMDB once per focused card, 300 ms after the focus stops): a Continue
  * watching (landscape) card reuses the backdrop known for its title instead of being cropped from its still, with no network request of its
- * own on every key press. Keyed by the title's name, so rows and the header of the same title share it.
+ * own on every key press. Rows and the header share it for the same title, year and type.
  */
 internal object TvCardWideArt {
-    private val wide = java.util.concurrent.ConcurrentHashMap<String, String>()
-    private fun key(name: String): String = name.trim().lowercase()
-    fun get(card: SearchResponse?): String? = card?.let { wide[key(it.name)] }
+    private data class Key(val title: String, val year: Int?, val type: com.lagradost.cloudstream3.TvType?)
+    private val wide = java.util.concurrent.ConcurrentHashMap<Key, String>()
+    private fun key(card: SearchResponse) = Key(
+        card.name.trim().lowercase(),
+        (card as? com.lagradost.desktop.tmdb.TmdbCard)?.year ?: com.lagradost.desktop.ui.fluent.CardLibrary.yearOf(card),
+        card.type,
+    )
+    fun get(card: SearchResponse?): String? = card?.let { wide[key(it)] }
     fun put(card: SearchResponse?, backdrop: String?) {
         if (card == null || backdrop.isNullOrBlank()) return
         if (wide.size >= 96) wide.clear()
-        wide[key(card.name)] = backdrop
+        wide[key(card)] = backdrop
     }
     internal fun clearForTest() = wide.clear()
 }

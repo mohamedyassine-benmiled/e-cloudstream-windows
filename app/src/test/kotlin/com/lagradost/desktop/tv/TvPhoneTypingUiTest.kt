@@ -325,7 +325,7 @@ class TvPhoneTypingUiTest {
         // the remote keeps working: OK on the focused key ('q') appends a character, the mask grows and the bridge gets the new whole text
         press(Key.Enter)
         waitFor { keyboardText() == TvKeyboardModel("s3cretq").display(true) }
-        assertEquals("s3cretq", obj(c.next()).str("value"))
+        assertNull(c.poll(200), "the remote's password edit stays in the app")
 
         // the phone's Done finishes the box: the keyboard closes, the dialog's field holds the text (masked), the focus returns to the box
         c.send("""{"action":true}""")

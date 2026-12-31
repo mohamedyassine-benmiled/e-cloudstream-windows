@@ -66,6 +66,9 @@ object RangeProxy {
 
         @Volatile
         var cancelled = false
+        @Volatile
+        var manifestAddress: String? = null
+            private set
         val activeCalls = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Call>()
 
         val guardedSharedClient: okhttp3.OkHttpClient by lazy {
@@ -85,8 +88,22 @@ object RangeProxy {
             return PrivateNetworkHttp.guard(builder, base.dns, playbackOrigin).build()
         }
 
+        @Synchronized
+        fun routeManifest(type: ExtractorLinkType): String {
+            if (cancelled) throw IOException("cancelled")
+            val scope = checkNotNull(playbackOrigin)
+            return manifestAddress ?: when (type) {
+                ExtractorLinkType.DASH -> DashProxy.wrap(url, headers, playbackOrigin = scope)
+                else -> HlsProxy.wrap(url, headers, playbackOrigin = scope)
+            }.also { manifestAddress = it }
+        }
+
         fun cancel() {
-            cancelled = true
+            val manifest = synchronized(this) {
+                cancelled = true
+                manifestAddress
+            }
+            VideoProxyRouter.cancel(manifest)
             for (call in activeCalls) {
                 runCatching { call.cancel() }
             }
@@ -139,6 +156,12 @@ object RangeProxy {
             entry.cancel()
         }
         entries.clear()
+    }
+
+    internal fun revokeInactiveIptv() {
+        for (entry in entries.values) {
+            if (entry.playbackOrigin?.active() == false) entry.cancel()
+        }
     }
 
     /** Returns the sniffed manifest type ([ExtractorLinkType.M3U8] or [ExtractorLinkType.DASH]) for a [wrap] address, if detected. */
@@ -250,17 +273,6 @@ object RangeProxy {
                 throw IOException("cancelled")
             }
             val response = call.execute()
-            if (entry.playbackOrigin != null && response.isSuccessful && !head) {
-                try {
-                    val prefix = response.peekBody(512).bytes()
-                    if (VideoProxyRouter.sniffManifestType(response.header("Content-Type"), prefix) != null) {
-                        throw PrivateNetworkBlockedException("Blocked manifest on the direct media route")
-                    }
-                } catch (t: Throwable) {
-                    response.close()
-                    throw t
-                }
-            }
             entry.cookies.rememberFromResponse(response)
             Log.i(TAG, "upstream ${range ?: "whole file"}${if (fresh) " (new connection)" else ""}: HTTP ${response.code} after ${(System.nanoTime() - started) / 1_000_000} ms")
             return UpstreamResult(entry, call, response)
@@ -336,49 +348,75 @@ object RangeProxy {
     }
 
     private fun relay(ex: HttpExchange, entry: Entry, target: String) {
-        val reqRange = ex.requestHeaders.getFirst("Range")
+        val iptv = entry.playbackOrigin != null
+        val live = entry.playbackOrigin?.live == true
+        val reqRange = ex.requestHeaders.getFirst("Range").takeUnless { live }
         val isHead = ex.requestMethod.equals("HEAD", true)
         var started = false
         for (attempt in 1..RETRIES) {
-            if (entry.cancelled) return
+            if (entry.cancelled || entry.playbackOrigin?.active() == false) return
             try {
                 upstream(entry, range = reqRange, fresh = attempt > 1, target = target, head = isHead).use { res ->
                     val r = res.response
                     if (r.code !in 200..299) {
-                        ex.sendResponseHeaders(r.code, -1)
-                        return
+                        if (!live) {
+                            if (!started) ex.sendResponseHeaders(r.code, -1)
+                            return
+                        }
+                        throw IOException("HTTP ${r.code}")
                     }
-                    r.header("Content-Type")?.let { ex.responseHeaders.add("Content-Type", it) }
-                    r.header("Content-Range")?.let { ex.responseHeaders.add("Content-Range", it) }
-                    r.header("Accept-Ranges")?.let { ex.responseHeaders.add("Accept-Ranges", it) }
                     val length = r.body.contentLength()
-                    if (isHead) {
-                        if (length >= 0) ex.responseHeaders.add("Content-Length", length.toString())
-                        ex.sendResponseHeaders(r.code, -1)
-                        return
+                    if (!started) {
+                        if (iptv && !isHead) {
+                            val type = VideoProxyRouter.sniffManifestType(r.header("Content-Type"), r.peekBody(512).bytes())
+                            if (type != null) {
+                                r.close()
+                                redirectToManifest(ex, entry.routeManifest(type))
+                                return
+                            }
+                        }
+                        r.header("Content-Type")?.let { ex.responseHeaders.add("Content-Type", it) }
+                        if (!live) {
+                            r.header("Content-Range")?.let { ex.responseHeaders.add("Content-Range", it) }
+                            r.header("Accept-Ranges")?.let { ex.responseHeaders.add("Accept-Ranges", it) }
+                        }
+                        if (isHead) {
+                            if (length >= 0) ex.responseHeaders.add("Content-Length", length.toString())
+                            ex.sendResponseHeaders(r.code, -1)
+                            return
+                        }
+                        // A live reconnect can keep sending bytes to the same player connection.
+                        ex.sendResponseHeaders(if (live) 200 else r.code, if (!live && length >= 0) length else 0)
+                        started = true
                     }
-                    started = true
-                    ex.sendResponseHeaders(r.code, if (length >= 0) length else 0)
                     val input = r.body.byteStream()
                     val out = ex.responseBody
                     val buffer = ByteArray(64 * 1024)
-                    while (!entry.cancelled) {
+                    while (!entry.cancelled && entry.playbackOrigin?.active() != false) {
                         val n = input.read(buffer)
                         if (n < 0) break
                         try { out.write(buffer, 0, n) } catch (_: IOException) { return }
                     }
-                    return
+                    if (!live || length >= 0) return
                 }
             } catch (e: PrivateNetworkBlockedException) {
                 Log.w(TAG, "relative request blocked: ${e.message}")
                 if (!started) runCatching { ex.sendResponseHeaders(entry.blockedStatus, -1) }
                 return
             } catch (e: IOException) {
-                if (entry.cancelled || started) return
+                if (entry.cancelled || (!live && started)) return
                 Log.w(TAG, "media request attempt $attempt failed: ${e.javaClass.simpleName}")
+            }
+            if (live && !entry.cancelled && attempt < RETRIES) {
+                Thread.sleep((250L shl (attempt - 1)).coerceAtMost(2_000L))
             }
         }
         if (!started && !entry.cancelled) runCatching { ex.sendResponseHeaders(502, -1) }
+    }
+
+    private fun redirectToManifest(ex: HttpExchange, address: String) {
+        ex.responseHeaders.set("Location", address)
+        ex.sendResponseHeaders(302, -1)
     }
 
     private fun handle(ex: HttpExchange) {
@@ -399,8 +437,9 @@ object RangeProxy {
             else handleRelative(ex, entry, suffix, rawQuery)
             return
         }
-        if (entry.playbackOrigin?.live == true) {
-            relay(ex, entry, entry.url)
+        if (entry.playbackOrigin != null) {
+            val manifest = entry.manifestAddress
+            if (manifest == null) relay(ex, entry, entry.url) else redirectToManifest(ex, manifest)
             return
         }
         // the host refused this file a moment ago: say so again at once, mpv would only start another round of retries

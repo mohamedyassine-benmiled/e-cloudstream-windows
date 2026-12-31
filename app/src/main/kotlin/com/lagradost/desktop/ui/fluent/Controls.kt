@@ -230,10 +230,19 @@ fun rememberInteraction(): MutableInteractionSource = remember { MutableInteract
 /** The Fluent focus visual: a 2 dp ring that is only drawn when the keyboard moved the focus (read in draw phase to avoid app-wide recomposition on mouse/keyboard switch). */
 @Composable
 fun Modifier.focusRing(source: MutableInteractionSource, shape: Shape = RoundedCornerShape(FluentShapes.control)): Modifier {
-    val focusedState = if (source is PosterInteractions) source.focused else source.collectIsFocusedAsState()
+    val tv = com.lagradost.desktop.tv.TvMode.active && source !is PosterInteractions
+    val directFocus = remember { mutableStateOf(false) }
+    val focusedState = when {
+        source is PosterInteractions -> source.focused
+        tv -> directFocus
+        else -> source.collectIsFocusedAsState()
+    }
     val ringColor = Fluent.colors.text
     val inner = Fluent.colors.bg
-    return this.drawWithContent {
+    // Focus can be assigned during layout. In TV mode the ring must not wait for a focus
+    // interaction to travel through the flow after the frame has already been drawn.
+    val modifier = if (tv) onFocusChanged { directFocus.value = it.isFocused } else this
+    return modifier.drawWithContent {
         drawContent()
         if (focusedState.value && InputMode.keyboard) {
             // Keep both edges inside the clip, including on round buttons over bright video.

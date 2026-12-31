@@ -155,10 +155,12 @@ class TvDetailsLateRowsUiTest {
         compose.runOnIdle { runCatching { catcher.requestFocus() } }
         settle()
 
-        // the page opens on Play; two Down reach the cast row (episodes are still loading, only cast and similar exist)
+        // The page opens on Play. Down passes seasons and the loading row before reaching cast.
         assertEquals("fixed:actions", cursor.row)
         press(Key.DirectionDown)
         assertEquals("fixed:seasons", cursor.row)
+        press(Key.DirectionDown)
+        assertEquals("scroll:episodes", cursor.row)
         press(Key.DirectionDown)
         assertEquals("scroll:cast", cursor.row)
         assertEquals("cast:0", cursor.item)

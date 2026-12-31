@@ -60,7 +60,7 @@ object TvBridgeProtocol {
     fun focusLine(label: String, value: String, password: Boolean, action: String): String = buildJsonObject {
         put("focus", true)
         put("label", clip(label, MAX_LABEL))
-        put("value", clipText(value))
+        put("value", if (password) "" else clipText(value))
         put("password", password)
         put("action", if (action in ACTIONS) action else "done")
     }.toString()
@@ -227,7 +227,7 @@ internal class TvBridgeClient(
     /** The socket for this field, or null when the bridge cannot be used (not TV mode on Linux, no XDG_RUNTIME_DIR) */
     private val socketPath: (TvBridgeField) -> String?,
     private val transport: (String) -> TvBridgeTransport,
-    private val exists: (String) -> Boolean = { java.io.File(it).isFile },
+    private val exists: (String) -> Boolean = { java.io.File(it).exists() },
     /** Where the phone's text and action are delivered: the UI thread */
     private val main: (() -> Unit) -> Unit = { r -> java.awt.EventQueue.invokeLater(r) },
     private val log: (String) -> Unit = {},
@@ -249,6 +249,7 @@ internal class TvBridgeClient(
     private var gen = 0
     private var retry: ScheduledFuture<*>? = null
     private var backoff = initialBackoffMs
+    private var connectedAt = 0L
     private var closed = false
 
     @Volatile
@@ -266,7 +267,6 @@ internal class TvBridgeClient(
         if (this.field != null && this.field?.token !== field.token) leave()
         this.field = field
         currentToken = field.token
-        backoff = initialBackoffMs
         retry?.cancel(false)
         retry = null
         val t = channel
@@ -284,6 +284,7 @@ internal class TvBridgeClient(
         val text = TvBridgeProtocol.clipText(value)
         if (text == f.value) return@post
         field = f.copy(value = text)
+        if (f.password) return@post
         val t = channel ?: return@post
         write(t, TvBridgeProtocol.valueLine(text))
     }
@@ -350,7 +351,7 @@ internal class TvBridgeClient(
         gen++
         val g = gen
         channel = t
-        backoff = initialBackoffMs
+        connectedAt = System.nanoTime()
         setConnected(true)
         write(t, TvBridgeProtocol.focusLine(f.label, f.value, f.password, f.action))
         try {
@@ -421,12 +422,7 @@ internal class TvBridgeClient(
 
     private fun onClosed(g: Int) {
         if (g != gen) return
-        val t = channel
-        channel = null
-        gen++
-        runCatching { t?.close() }
-        setConnected(false)
-        if (field != null) scheduleRetry()
+        channel?.let(::drop)
     }
 
     private fun drop(t: TvBridgeTransport) {
@@ -435,6 +431,7 @@ internal class TvBridgeClient(
         gen++
         runCatching { t.close() }
         setConnected(false)
+        if (System.nanoTime() - connectedAt >= TimeUnit.SECONDS.toNanos(5)) backoff = initialBackoffMs
         if (field != null) scheduleRetry()
     }
 
@@ -535,7 +532,7 @@ object TvPhoneBridge {
     }
 
     /** True while the bridge is connected with the open keyboard: the keyboard then offers "You can type on your phone" */
-    val connected: StateFlow<Boolean> get() = testClient?.connected ?: production?.connected ?: notConnected
+    val connected: StateFlow<Boolean> get() = active()?.connected ?: notConnected
 
     fun focus(token: Any, label: String, value: String, password: Boolean, action: String, onText: (String) -> Unit, onAction: () -> Unit) {
         active()?.focus(TvBridgeField(token, label, value, password, action, onText, onAction))

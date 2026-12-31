@@ -5,17 +5,26 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -36,7 +45,11 @@ import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.tv.TvErrors
 import com.lagradost.desktop.ui.tv.TvNav
 import com.lagradost.desktop.ui.tv.TvOverlays
+import com.lagradost.desktop.ui.tv.TvPageBody
 import com.lagradost.desktop.ui.tv.TvShell
+import com.lagradost.desktop.ui.tv.TvWindowRecovery
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Dispatchers
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
@@ -206,5 +219,118 @@ class TvErrorPageUiTest {
         } finally {
             removeRetry()
         }
+    }
+
+    @Test
+    fun firstCompositionFailureRebuildsTheWindowAndReloadWorks() {
+        recoverFromCompositionFailure(firstDraw = true)
+    }
+
+    @Test
+    fun laterRecompositionFailureRebuildsTheWindowAndHomeWorks() {
+        recoverFromCompositionFailure(firstDraw = false)
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class, InternalComposeUiApi::class)
+    private fun recoverFromCompositionFailure(firstDraw: Boolean) {
+        val recovery = TvWindowRecovery()
+        val crash = mutableStateOf(firstDraw)
+        val entryId = Navigator.current.id
+        val failure = IllegalStateException("fixture failed in Settings composition")
+        val observed = mutableListOf<Throwable>()
+        var disposed = 0
+        var rendered = 0
+        var scene: ImageComposeScene? = null
+        var time = 0L
+
+        fun frame() {
+            compose.runOnIdle {
+                checkNotNull(scene).render(time.also { time += 16_666_667 }).close()
+            }
+            flushEdt()
+            compose.waitForIdle()
+        }
+        fun selected(tag: String): Boolean = compose.runOnIdle {
+            checkNotNull(scene).semanticsOwners.any { owner ->
+                owner.getAllSemanticsNodes(mergingEnabled = false).any { node ->
+                    node.config.getOrNull(SemanticsProperties.TestTag) == tag &&
+                        node.config.getOrNull(SemanticsProperties.Selected) == true
+                }
+            }
+        }
+        fun send(key: Key) {
+            compose.runOnIdle {
+                clock += 400
+                val target = checkNotNull(scene)
+                assertTrue(target.sendKeyEvent(KeyEvent(key, KeyEventType.KeyDown)))
+                target.sendKeyEvent(KeyEvent(key, KeyEventType.KeyUp))
+            }
+            flushEdt()
+            frame()
+        }
+
+        compose.setContent {
+            recovery.WindowGeneration { generation ->
+                DisposableEffect(Unit) {
+                    val handler = recovery.handler(generation) { throw AssertionError("unexpected exhausted recovery", it) }
+                    fun handle(error: Throwable) {
+                        observed += error
+                        handler.onException(error)
+                    }
+                    // Desktop's ComposeContainer hands recomposer coroutine failures to its window handler.
+                    val exceptions = CoroutineExceptionHandler { _, error -> handle(error) }
+                    val window = ImageComposeScene(960, 540, coroutineContext = Dispatchers.Unconfined + exceptions) {}
+                    scene = window
+                    try {
+                        window.setContent {
+                            FluentTheme {
+                                val catcher = remember { FocusRequester() }
+                                Box(Modifier.onPreviewKeyEvent(NativeKeys::onPreviewKey).onKeyEvent(NativeKeys::onKey)) {
+                                    TvShell { entry ->
+                                        if (entry.route is Route.Settings) {
+                                            if (crash.value) throw failure
+                                            SideEffect { rendered++ }
+                                        }
+                                        TvPageBody(entry)
+                                    }
+                                    Box(Modifier.size(1.dp).focusRequester(catcher).focusable())
+                                }
+                                SideEffect { catcher.requestFocus() }
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        handle(e)
+                    }
+                    onDispose { window.close(); disposed++ }
+                }
+            }
+        }
+        if (!firstDraw) {
+            frame()
+            assertTrue(rendered > 0, "Settings was successfully composed before the failure")
+            compose.runOnIdle { crash.value = true }
+            frame()
+        }
+        flushEdt()
+        frame()
+        frame()
+        assertTrue(generateSequence(observed.single()) { it.cause }.any { it === failure })
+        assertEquals(1, recovery.generation)
+        assertEquals(1, disposed, "the failed window scene was disposed")
+        assertEquals(entryId, TvErrors.current?.entryId)
+        assertTrue(selected("tv-error-reload"))
+
+        if (firstDraw) {
+            compose.runOnIdle { crash.value = false }
+            send(Key.Enter)
+            assertTrue(rendered > 0)
+            assertEquals(entryId, Navigator.current.id)
+        } else {
+            send(Key.DirectionRight)
+            assertTrue(selected("tv-error-home"))
+            send(Key.Enter)
+            assertTrue(Navigator.current.route is Route.Home)
+        }
+        assertEquals(null, TvErrors.current)
     }
 }

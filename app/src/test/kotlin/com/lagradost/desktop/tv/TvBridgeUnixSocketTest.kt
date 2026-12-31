@@ -103,7 +103,6 @@ class TvBridgeUnixSocketTest {
             val c = TvBridgeClient(
                 socketPath = { path.toString() },
                 transport = { p -> UnixTvBridgeTransport.open(p) },
-                exists = { File(it).isFile },
                 main = { it() },
                 log = { logs += it },
                 initialBackoffMs = 20,
@@ -193,7 +192,7 @@ class TvBridgeUnixSocketTest {
             val texts = LinkedBlockingQueue<String>()
             val logs = CopyOnWriteArrayList<String>()
             val c = TvBridgeClient(
-                socketPath = { path.toString() }, transport = { p -> UnixTvBridgeTransport.open(p) }, exists = { File(it).isFile },
+                socketPath = { path.toString() }, transport = { p -> UnixTvBridgeTransport.open(p) },
                 main = { it() }, log = { logs += it }, initialBackoffMs = 20, maxBackoffMs = 80,
             )
             client = c
@@ -202,11 +201,10 @@ class TvBridgeUnixSocketTest {
             val conn = ServerConnection(accept(server) ?: error("no connection"), "conn")
             val focus = obj(conn.next())
             assertEquals(true, focus.bool("password"))
-            assertEquals("hunter2", focus.str("value"))
+            assertEquals("", focus.str("value"))
             conn.send("""{"text":"correct horse"}""")
             assertEquals("correct horse", texts.poll(3_000, TimeUnit.MILLISECONDS))
             c.updateValue(token, "correct horse battery")
-            assertEquals("correct horse battery", obj(conn.next()).str("value"))
             c.blur(token)
             assertEquals(false, obj(conn.next()).bool("focus"))
             waitUntil { conn.ended }

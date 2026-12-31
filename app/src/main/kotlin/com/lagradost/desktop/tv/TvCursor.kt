@@ -12,7 +12,7 @@ enum class TvMove { Up, Down, Left, Right }
  * One row of a TV page as the cursor sees it: its key, and the keys of what can be focused in it, in order.
  * Rows with the same [group] are the lines of one grid: moving between them keeps the column, any other move goes to where the row was left.
  */
-class TvLine(val key: String, val items: List<String>, val group: String? = null, val first: String? = null)
+class TvLine(val key: String, val items: List<String>, val group: String? = null, val first: String? = null, val placeholder: Boolean = false)
 
 /**
  * Where the focus is on a TV page: a row, and an item in it. Not the toolkit's focus but plain state, because that can always say what has the focus: it is
@@ -22,7 +22,7 @@ class TvLine(val key: String, val items: List<String>, val group: String? = null
  * it loads, do not make it forget.
  */
 class TvCursor {
-    private class Place(val key: String, val index: Int)
+    private class Place(val key: String, val index: Int, val placeholder: Boolean = false)
 
     private var lines by mutableStateOf<List<TvLine>>(emptyList())
 
@@ -62,7 +62,7 @@ class TvCursor {
         for (line in next) {
             if (line.items.isEmpty()) continue
             shown += line.key
-            val want = wanted[line.key]
+            val want = wanted[line.key]?.takeUnless { it.placeholder && !line.placeholder }
             val now = places[line.key]
             val place = find(line, want) ?: (if (want == null) find(line, now?.takeIf { line.first == null || touched }) else null)
                 ?: (want ?: now?.takeIf { line.first == null })?.let { at(line, it.index) }
@@ -90,10 +90,10 @@ class TvCursor {
         // where it was, most of the time: a list of a thousand is not searched for nothing
         if (line.items.getOrNull(place.index) == place.key) return place
         val i = line.items.indexOf(place.key)
-        return if (i >= 0) Place(place.key, i) else null
+        return if (i >= 0) Place(place.key, i, line.placeholder) else null
     }
 
-    private fun at(line: TvLine, index: Int): Place = index.coerceIn(0, line.items.lastIndex).let { Place(line.items[it], it) }
+    private fun at(line: TvLine, index: Int): Place = index.coerceIn(0, line.items.lastIndex).let { Place(line.items[it], it, line.placeholder) }
 
     /** Goes one step; false at the edge of the page (or of the row), where the page around it decides */
     fun move(direction: TvMove): Boolean {
@@ -145,7 +145,7 @@ class TvCursor {
     fun place(row: String, item: String) {
         val line = lines.firstOrNull { it.key == row }
         val i = line?.items?.indexOf(item) ?: -1
-        val place = Place(item, i.coerceAtLeast(0))
+        val place = Place(item, i.coerceAtLeast(0), line?.placeholder == true)
         wanted[row] = place
         if (i >= 0) places[row] = place
     }

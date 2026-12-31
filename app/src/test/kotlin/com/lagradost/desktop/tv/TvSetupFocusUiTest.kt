@@ -8,8 +8,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.InternalComposeUiApi
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -17,6 +20,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -44,6 +48,8 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import java.awt.EventQueue
+import javax.imageio.ImageIO
+import org.jetbrains.skia.EncodedImageFormat
 import java.nio.file.Files
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -147,6 +153,37 @@ class TvSetupFocusUiTest {
     private fun hasText(text: String): Boolean = runCatching { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
 
     private val locales = listOf("en", "fr", "de", "es", "it", "pt", "ar", "ja", "ko", "ru")
+
+    @Test
+    @OptIn(InternalComposeUiApi::class)
+    fun firstDrawShowsTheFocusRingWithoutAnyRemoteInput() {
+        compose.runOnIdle {
+            var ringColor = 0
+            var innerColor = 0
+            val scene = ImageComposeScene(960, 540) {
+                FluentTheme {
+                    ringColor = Fluent.colors.text.toArgb()
+                    innerColor = Fluent.colors.bg.toArgb()
+                    TvShell()
+                }
+            }
+            try {
+                val pixels = scene.render(0).use { frame ->
+                    frame.encodeToData(EncodedImageFormat.PNG)!!.use { ImageIO.read(it.bytes.inputStream()) }
+                }
+                val primary = scene.semanticsOwners.flatMap { it.getAllSemanticsNodes(mergingEnabled = true) }
+                    .single { it.config.getOrNull(SemanticsProperties.Focused) == true }
+                assertEquals("Next", primary.config.getOrNull(SemanticsProperties.Text)?.single()?.text)
+                val bounds = primary.boundsInRoot
+                val x = bounds.center.x.toInt()
+                val y = bounds.top.toInt()
+                val edge = (0..5).map { pixels.getRGB(x, y + it) }
+                assertTrue(ringColor in edge && innerColor in edge, "Next has both strokes of the focus ring in the first frame")
+            } finally {
+                scene.close()
+            }
+        }
+    }
 
     @Test
     fun everyStepStartsOnNextAndTheRemoteMovesPredictablyThroughTheWizard() {

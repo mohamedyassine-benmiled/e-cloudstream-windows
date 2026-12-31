@@ -1,8 +1,6 @@
 package com.lagradost.desktop
 
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.window.LocalWindowExceptionHandlerFactory
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -291,11 +289,7 @@ fun main(args: Array<String>) {
     com.lagradost.desktop.platform.DiscordRpc.connectIfEnabled()
 
     application(exitProcessOnExit = false) {
-        // An exception in the UI (e.g. an extension view) is logged, the window keeps running.
-        // Compose's default handler shows a modal dialog that stops the whole window.
-        CompositionLocalProvider(LocalWindowExceptionHandlerFactory provides UiExceptionHandlerFactory) {
-            NativeWindow()
-        }
+        NativeWindow()
     }
     // Stop background services (downloads, torrent server, Discord IPC) and exit
     runCatching { com.lagradost.desktop.platform.DiscordRpc.disconnect() }
@@ -304,14 +298,18 @@ fun main(args: Array<String>) {
 
 /** Logs UI exceptions instead of Compose's modal error dialog, keeping the window usable */
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-private object UiExceptionHandlerFactory : androidx.compose.ui.window.WindowExceptionHandlerFactory {
-    override fun exceptionHandler(window: java.awt.Window) = androidx.compose.ui.window.WindowExceptionHandler { throwable ->
-        android.util.Log.e("UI", "Uncaught exception in the window", throwable)
-        // TV mode: the page in front failed; the shell shows an error page with Reload and Home the remote can use (the window stays up)
-        if (com.lagradost.desktop.tv.TvMode.active) runCatching { com.lagradost.desktop.ui.tv.TvErrors.report(throwable) }
-        com.lagradost.cloudstream3.mvvm.logError(throwable)
-        noteFailure(throwable)
-    }
+internal object UiExceptionHandlerFactory {
+    fun forWindow(recovery: com.lagradost.desktop.ui.tv.TvWindowRecovery, generation: Int) =
+        object : androidx.compose.ui.window.WindowExceptionHandlerFactory {
+            override fun exceptionHandler(window: java.awt.Window): androidx.compose.ui.window.WindowExceptionHandler {
+                val recover = recovery.handler(generation, ::noteFailure)
+                return androidx.compose.ui.window.WindowExceptionHandler { throwable ->
+                    recover.onException(throwable)
+                    android.util.Log.e("UI", "Uncaught exception in the window", throwable)
+                    com.lagradost.cloudstream3.mvvm.logError(throwable)
+                }
+            }
+        }
 
     private val recent = ArrayDeque<Long>()
     @Volatile private var restarting = false

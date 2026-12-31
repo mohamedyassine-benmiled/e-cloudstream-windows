@@ -41,8 +41,12 @@ object HlsProxy {
         private val tokens = ConcurrentHashMap<String, String>()
         val addresses = ConcurrentHashMap<String, String>()
 
-        fun tokenFor(url: String): String = tokens.computeIfAbsent(url) {
-            PrivateNetworkHttp.newSessionId().also { token -> addresses[token] = url }
+        fun tokenFor(url: String, route: String): String = tokens.computeIfAbsent("$route|$url") {
+            val name = url.toHttpUrlOrNull()?.encodedPath?.substringAfterLast('/').orEmpty()
+            val extension = name.takeIf { '.' in it }?.substringAfterLast('.')
+                ?.takeIf { it.length in 1..8 && it.all(Char::isLetterOrDigit) }
+            val suffix = if (route == "pl") "m3u8" else extension ?: "ts"
+            "${PrivateNetworkHttp.newSessionId()}.$suffix".also { token -> addresses[token] = url }
         }
     }
     private val iptvSessions = ConcurrentHashMap<String, IptvSession>()
@@ -53,8 +57,10 @@ object HlsProxy {
         if (iptvSessions.containsKey(id)) PrivateNetworkHttp.PLAYBACK_ADDRESS_BLOCKED_STATUS else 403
 
     private fun resourceAddress(route: String, url: String, id: String): String {
-        val key = iptvSessions[id]?.tokenFor(url) ?: URLEncoder.encode(url, "UTF-8")
-        return "http://127.0.0.1:${server.address.port}/$route?h=$id&u=$key"
+        val token = iptvSessions[id]?.tokenFor(url, route)
+        val path = if (token != null) "$route/$token" else route
+        val key = token ?: URLEncoder.encode(url, "UTF-8")
+        return "http://127.0.0.1:${server.address.port}/$path?h=$id&u=$key"
     }
 
     private fun resourceUrl(ex: HttpExchange, id: String): String? {

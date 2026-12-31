@@ -359,7 +359,7 @@ internal fun detailRows(model: TvDetailsModel): DetailLayout {
     } else if (model.episodePlaceholder || model.episodesNote != null) {
         // episodes still loading, failed or none: the episodes row stands in its place (before cast and similar) with one item, so the
         // note and the loading placeholder show above them and the focus stays on the episodes row when the episodes arrive
-        scroll += DetailRow.Episodes(TvLine(TV_ROW_EPISODES, listOf(TV_EPISODES_PLACEHOLDER), first = TV_EPISODES_PLACEHOLDER), emptyList())
+        scroll += DetailRow.Episodes(TvLine(TV_ROW_EPISODES, listOf(TV_EPISODES_PLACEHOLDER), placeholder = true), emptyList())
     }
     if (model.cast.isNotEmpty()) scroll += DetailRow.Cast(TvLine(TV_ROW_CAST, tvUniqueIds(model.cast.map { it.key })), model.cast)
     if (model.similar.isNotEmpty()) scroll += DetailRow.Similar(TvLine(TV_ROW_SIMILAR, model.similar.indices.map { "m$it" }), model.similar)

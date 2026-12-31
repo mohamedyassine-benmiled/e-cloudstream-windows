@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -99,12 +100,21 @@ fun SetupScreen() {
     val backFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     val skipFocus = remember { androidx.compose.ui.focus.FocusRequester() }
     val primaryLabel = if (step == Step.Done) "Start watching" else "Next"
-    // TV mode: each step starts with the focus on its main button (Next / Start watching); Back goes to the previous step
+    val needsPrimaryFocus = remember(step, tv) { booleanArrayOf(tv) }
+    fun focusPrimary() {
+        if (!needsPrimaryFocus[0]) return
+        if (runCatching { primaryFocus.requestFocus() }.getOrDefault(false)) {
+            needsPrimaryFocus[0] = false
+            com.lagradost.desktop.ui.fluent.InputMode.keyboard = true
+        }
+    }
+    val primaryModifier = Modifier.focusRequester(primaryFocus).onPlaced { focusPrimary() }
+    // Request focus during the first placement so the first drawn frame shows the ring.
+    // Retry once the window has a frame if it couldn't accept focus during layout.
     LaunchedEffect(step, tv) {
-        if (!tv) return@LaunchedEffect
-        com.lagradost.desktop.ui.fluent.InputMode.keyboard = true
+        if (!needsPrimaryFocus[0]) return@LaunchedEffect
         androidx.compose.runtime.withFrameNanos { }
-        runCatching { primaryFocus.requestFocus() }
+        focusPrimary()
     }
     val backKey: (androidx.compose.ui.input.key.KeyEvent) -> Boolean = { e ->
         if (!tv || e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) false
@@ -146,8 +156,8 @@ fun SetupScreen() {
                     if (step != Step.Done) Button("Skip setup", { finish() }, Modifier.focusRequester(skipFocus), kind = ButtonKind.Subtle)
                     Box(Modifier.weight(1f))
                     if (step.ordinal > 0) Button("Back", { step = Step.entries[step.ordinal - 1] }, Modifier.focusRequester(backFocus))
-                    if (step == Step.Done) Button(primaryLabel, { finish() }, Modifier.focusRequester(primaryFocus), kind = ButtonKind.Accent, icon = Icons.Play)
-                    else Button(primaryLabel, { step = Step.entries[step.ordinal + 1] }, Modifier.focusRequester(primaryFocus), kind = ButtonKind.Accent)
+                    if (step == Step.Done) Button(primaryLabel, { finish() }, primaryModifier, kind = ButtonKind.Accent, icon = Icons.Play)
+                    else Button(primaryLabel, { step = Step.entries[step.ordinal + 1] }, primaryModifier, kind = ButtonKind.Accent)
                 }
             }
         }

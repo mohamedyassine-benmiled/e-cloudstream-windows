@@ -252,7 +252,16 @@ class TvKeyboardUrlUiTest {
         settle()
         assertNull(TvOverlays.current, "Done closes the keyboard on the press")
         assertTrue(InputMode.textInputFocused, "the box has the focus again at once")
-        // the release of the held OK opens nothing either (the hold's repeats are eaten by TvInput; see TvInputTest.anOkThatClosedAModalLayer...)
+        // X11 sends each held-key repeat as a release immediately followed by another press.
+        repeat(3) {
+            clock += 40
+            compose.onNode(isFocused()).performKeyInput { keyUp(Key.Enter) }
+            clock += 5
+            compose.onNode(isFocused()).performKeyInput { keyDown(Key.Enter) }
+            settle()
+            assertNull(TvOverlays.current, "an X11 repeat pair must not reopen the keyboard")
+        }
+        clock += 40
         compose.onNode(isFocused()).performKeyInput { keyUp(Key.Enter) }
         settle()
         assertNull(TvOverlays.current, "the release of the held OK opens nothing")

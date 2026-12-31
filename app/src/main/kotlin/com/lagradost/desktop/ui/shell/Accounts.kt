@@ -63,8 +63,12 @@ fun showAccountPicker(forStartup: Boolean = false) {
             var accounts by remember { mutableStateOf(runCatching { getAccounts(ctx) }.getOrDefault(emptyList())) }
             var adding by remember { mutableStateOf(false) }
             var name by remember { mutableStateOf("") }
+            val rowState = androidx.compose.foundation.lazy.rememberLazyListState()
+            val scrollArea = com.lagradost.desktop.ui.tv.rememberTvLazyScrollArea(rowState, vertical = false)
             Column(verticalArrangement = Arrangement.spacedBy(20.dp), modifier = Modifier.fillMaxWidth()) {
+                androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvScrollArea provides scrollArea) {
                 LazyRow(
+                    state = rowState,
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
                 ) {
@@ -84,6 +88,7 @@ fun showAccountPicker(forStartup: Boolean = false) {
                             AddProfileTile(onClick = { com.lagradost.desktop.core.Kids.guard { adding = true } })
                         }
                     }
+                }
                 }
                 if (adding) {
                     Row(

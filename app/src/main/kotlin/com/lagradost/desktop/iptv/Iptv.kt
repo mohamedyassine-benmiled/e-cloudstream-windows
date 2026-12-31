@@ -507,6 +507,11 @@ object IptvPlaylists {
                 kept
             }
             // from here on only the new revision counts: reads, guide lookups and updates started before it may not land any more
+            if (before != null) {
+                com.lagradost.cloudstream3.ui.player.RepoLinkGenerator.invalidateProviders(
+                    IptvSection.entries.mapTo(HashSet()) { before.name + it.suffix }
+                )
+            }
             val cancelled = if (before != null) XtreamLists.onPlaylistEdited(id, oldRev, newRev) else emptySet()
             if (live != null && live.channels.isNotEmpty()) Channels.publish(id, newRev, live)
             syncProviders()
@@ -643,6 +648,7 @@ object IptvPlaylists {
             }
         }
         Channels.forget(id)
+        com.lagradost.desktop.player.RangeProxy.revokeInactiveIptv()
         ioSafe {
             XtreamLists.forget(id)
             if (changed) syncProviders()
@@ -659,7 +665,10 @@ object IptvPlaylists {
             save()
             true
         }
-        if (changed) ioSafe { syncProviders() }
+        if (changed) {
+            if (!enabled) com.lagradost.desktop.player.RangeProxy.revokeInactiveIptv()
+            ioSafe { syncProviders() }
+        }
     }
 
     /** The playlists that are on, as providers in the engine (again after every change and every load of the extensions) */
@@ -1613,12 +1622,10 @@ class IptvApi(val playlistId: String, displayName: String, val section: IptvSect
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
         val p = playlist()
         if (!p.enabled) return false
-        val revision = IptvPlaylists.revision(p.id)
         val emit: (ExtractorLink) -> Unit = { link ->
             val scope = PrivateNetworkHttp.PlaybackOrigin(p.url, {
                 val saved = IptvPlaylists.find(p.id)
-                saved?.enabled == true && saved.url == p.url && saved.user == p.user && saved.pass == p.pass &&
-                    IptvPlaylists.isCurrent(p.id, revision)
+                saved?.enabled == true && saved.url == p.url && saved.user == p.user && saved.pass == p.pass
             }, live = section == IptvSection.Live)
             playbackOrigins[link] = scope
             callback(link)

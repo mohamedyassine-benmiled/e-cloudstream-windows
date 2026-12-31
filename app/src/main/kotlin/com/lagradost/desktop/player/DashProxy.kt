@@ -61,7 +61,11 @@ object DashProxy {
      */
     private val PERIOD = Regex("""<(\w+:)?Period\b""")
     private val DYNAMIC_MPD = Regex("""<MPD\b[^>]*\btype\s*=\s*["']dynamic["']""")
-    private val TEMPLATE_URL_ATTR = Regex("""(\b(?:initialization|media|sourceURL)\s*=\s*)(["'])([^"']+)\2""")
+    private val TEMPLATE_URL_ATTR = Regex("""(\b(?:initialization|media|sourceURL|index|bitstreamSwitching)\s*=\s*)(["'])([^"']+)\2""")
+    private val IPTV_CONTROL_URLS = Regex(
+        """<(?:[\w.-]+:)?(UTCTiming|Location|PatchLocation)\b[^>]*?(?:/\s*>|>.*?</(?:[\w.-]+:)?\1\s*>)""",
+        RegexOption.DOT_MATCHES_ALL,
+    )
 
     private fun hasPeriod(manifest: ByteArray): Boolean = PERIOD.containsMatchIn(String(manifest, Charsets.ISO_8859_1))
 
@@ -98,9 +102,11 @@ object DashProxy {
 
     private fun normalize(entry: Entry, bytes: ByteArray): ByteArray {
         val raw = String(bytes, Charsets.UTF_8)
+        // The proxy follows and refreshes the MPD itself and uses its HTTP Date to track live time.
+        val manifest = if (entry.playbackOrigin == null) raw else IPTV_CONTROL_URLS.replace(raw, "")
         // a live manifest split by ad markers into several Periods: ffmpeg reads only the first one (the same piece played again and again)
-        val text = DashPeriods.merge(raw)
-        if (text !== raw && !entry.periodsMerged) {
+        val text = DashPeriods.merge(manifest)
+        if (text !== manifest && !entry.periodsMerged) {
             entry.periodsMerged = true
             Log.i(TAG, "live manifest: ${PERIOD_OPEN.findAll(raw).count()} periods (ad markers) given to the player as one")
         }
@@ -175,10 +181,18 @@ object DashProxy {
 
     private val dashUrlAttributes = setOf("initialization", "media", "sourceURL", "index", "href", "base", "bitstreamSwitching")
     private val dashUrlElements = setOf("BaseURL", "Location", "PatchLocation")
+    private val dashUrlAttribute = Regex("""\b(?:initialization|media|sourceURL|index|href|base|bitstreamSwitching)\s*=\s*(["'])(.*?)\1""", RegexOption.DOT_MATCHES_ALL)
 
     /** Refuse URL forms the normalizer cannot route instead of giving them to the native client. */
     private fun checkedManifest(entry: Entry, xml: String, bytes: ByteArray): ByteArray {
         if (entry.playbackOrigin == null) return bytes
+        fun check(value: String) {
+            val path = value.trim()
+            if (URL_SCHEME.containsMatchIn(path) || path.startsWith("//") || '\\' in path) {
+                throw PrivateNetworkBlockedException("Blocked an unrouted URL in the IPTV DASH manifest")
+            }
+        }
+        if ("<!DOCTYPE" in xml) throw PrivateNetworkBlockedException("Blocked a document type in an IPTV manifest")
         val document = try {
             javax.xml.parsers.DocumentBuilderFactory.newInstance().apply {
                 isNamespaceAware = true
@@ -187,13 +201,16 @@ object DashProxy {
                 setErrorHandler(org.xml.sax.helpers.DefaultHandler())
             }.parse(org.xml.sax.InputSource(xml.reader()))
         } catch (_: org.xml.sax.SAXException) {
-            throw PrivateNetworkBlockedException("Blocked invalid IPTV DASH manifest")
-        }
-        fun check(value: String) {
-            val path = value.trim()
-            if (URL_SCHEME.containsMatchIn(path) || path.startsWith("//") || '\\' in path) {
-                throw PrivateNetworkBlockedException("Blocked an unrouted URL in the IPTV DASH manifest")
+            // Let the native parser recover from malformed MPDs that only reference local paths.
+            // Do not pass it an encoded external reference that we couldn't safely parse.
+            for (address in dashUrlAttribute.findAll(xml).map { it.groupValues[2] } +
+                BASE_URL.findAll(xml).map { it.groupValues[2] }) {
+                if ('&' in address.replace("&amp;", "")) {
+                    throw PrivateNetworkBlockedException("Blocked an ambiguous URL in the IPTV DASH manifest")
+                }
+                check(address)
             }
+            return bytes
         }
         val elements = document.getElementsByTagName("*")
         for (i in 0 until elements.length) {
@@ -202,7 +219,6 @@ object DashProxy {
             for (j in 0 until element.attributes.length) {
                 val attribute = element.attributes.item(j)
                 if (attribute.localName in dashUrlAttributes) check(attribute.nodeValue)
-                if (element.localName == "UTCTiming" && attribute.localName == "value") check(attribute.nodeValue)
             }
         }
         return bytes
@@ -1145,7 +1161,7 @@ object DashProxy {
                 slept += 50
             }
         }
-        if (entry.waits++ % 50 == 0) Log.i(TAG, "live segment held until listed (${entry.waits}): ${System.currentTimeMillis() - started} ms for ${address.takeLast(60)}")
+        if (entry.waits++ % 50 == 0) Log.i(TAG, "live segment held until listed (${entry.waits}): ${System.currentTimeMillis() - started} ms")
     }
 
     private val entries = ConcurrentHashMap<String, Entry>()

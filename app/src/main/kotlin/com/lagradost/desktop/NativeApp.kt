@@ -14,6 +14,7 @@ import com.lagradost.desktop.ui.shell.PortableResizeEdges
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
@@ -43,7 +44,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.window.ApplicationScope
+import androidx.compose.ui.window.LocalWindowExceptionHandlerFactory
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowState
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.desktop.core.Navigator
@@ -71,8 +74,10 @@ import java.awt.Dimension
 
 /** The native Windows UI: one Fluent window around [AppShell] */
 @Composable
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 fun ApplicationScope.NativeWindow() {
     val state = remember { WindowGeometry.initialState() }
+    val recovery = remember { com.lagradost.desktop.ui.tv.TvWindowRecovery() }
     LaunchedEffect(state) {
         snapshotFlow { WindowGeometry.capture(state) }
             .collectLatest { snapshot ->
@@ -82,6 +87,56 @@ fun ApplicationScope.NativeWindow() {
                 }
             }
     }
+    StartupNavigation()
+    // The application recomposer survives the window. A new key disposes the failed scene
+    // and gives the error page a fresh recomposer while retaining the window geometry.
+    recovery.WindowGeneration { generation ->
+        val handler = remember { UiExceptionHandlerFactory.forWindow(recovery, generation) }
+        CompositionLocalProvider(LocalWindowExceptionHandlerFactory provides handler) {
+            NativeWindowContent(state)
+        }
+    }
+}
+
+@Composable
+private fun StartupNavigation() {
+    LaunchedEffect(Unit) {
+        com.lagradost.desktop.DesktopBootstrap.engineReady.await()
+        NativeLinks.drainPending()
+        // first run wizard, then the profile picker when there are several profiles
+        if (!com.lagradost.desktop.ui.screens.setup.setupDone()) Navigator.go(com.lagradost.desktop.core.Route.Setup)
+        else runCatching {
+            val skip = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.DesktopBootstrap.activity)
+                .getBoolean(com.lagradost.desktop.DesktopBootstrap.activity.getString(R.string.skip_startup_account_select_key), false)
+            val all = com.lagradost.cloudstream3.utils.DataStoreHelper.getAccounts(com.lagradost.desktop.DesktopBootstrap.activity)
+            // the profile chosen in Edit profile ("Open the app with this profile") is used without asking; a PIN of it is still asked
+            val chosen = com.lagradost.desktop.ui.shell.StartProfile.get()?.let { key -> all.firstOrNull { it.keyIndex == key } }
+            if (chosen != null) {
+                com.lagradost.desktop.ui.Startup.revealed.await()
+                if (chosen.keyIndex != com.lagradost.cloudstream3.utils.DataStoreHelper.selectedKeyIndex || chosen.lockPin != null) {
+                    com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.account.AccountViewModel>().handleAccountSelect(chosen, com.lagradost.desktop.DesktopBootstrap.activity, true)
+                }
+            } else if (!skip && all.size > 1) {
+                // after the start screen
+                com.lagradost.desktop.ui.Startup.revealed.await()
+                // the last profile may be locked: the app waits behind the picker on an open one (or behind the lock cover when every profile has a PIN)
+                com.lagradost.desktop.ui.shell.PinLock.leaveLocked()
+                com.lagradost.desktop.ui.shell.showAccountPicker(forStartup = true)
+            } else {
+                // one profile (or the picker switched off) and it has a PIN: the PIN is asked before anything shows; "Other profile" opens the
+                // picker, where a new profile can be added
+                val current = all.firstOrNull { it.keyIndex == com.lagradost.cloudstream3.utils.DataStoreHelper.selectedKeyIndex }
+                if (current?.lockPin != null) {
+                    com.lagradost.desktop.ui.Startup.revealed.await()
+                    com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.account.AccountViewModel>().handleAccountSelect(current, com.lagradost.desktop.DesktopBootstrap.activity, true)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ApplicationScope.NativeWindowContent(state: WindowState) {
     Window(
         onCloseRequest = {
             WindowGeometry.update(state)
@@ -191,39 +246,6 @@ fun ApplicationScope.NativeWindow() {
                     runCatching {
                         ThemeBridge.populate(com.lagradost.desktop.DesktopBootstrap.activity.theme)
                         ThemeBridge.populate(com.lagradost.desktop.runtime.AndroidRuntime.context.theme)
-                    }
-                }
-            }
-            LaunchedEffect(Unit) {
-                com.lagradost.desktop.DesktopBootstrap.engineReady.await()
-                NativeLinks.drainPending()
-                // first run wizard, then the profile picker when there are several profiles
-                if (!com.lagradost.desktop.ui.screens.setup.setupDone()) Navigator.go(com.lagradost.desktop.core.Route.Setup)
-                else runCatching {
-                    val skip = androidx.preference.PreferenceManager.getDefaultSharedPreferences(com.lagradost.desktop.DesktopBootstrap.activity)
-                        .getBoolean(com.lagradost.desktop.DesktopBootstrap.activity.getString(R.string.skip_startup_account_select_key), false)
-                    val all = com.lagradost.cloudstream3.utils.DataStoreHelper.getAccounts(com.lagradost.desktop.DesktopBootstrap.activity)
-                    // the profile chosen in Edit profile ("Open the app with this profile") is used without asking; a PIN of it is still asked
-                    val chosen = com.lagradost.desktop.ui.shell.StartProfile.get()?.let { key -> all.firstOrNull { it.keyIndex == key } }
-                    if (chosen != null) {
-                        com.lagradost.desktop.ui.Startup.revealed.await()
-                        if (chosen.keyIndex != com.lagradost.cloudstream3.utils.DataStoreHelper.selectedKeyIndex || chosen.lockPin != null) {
-                            com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.account.AccountViewModel>().handleAccountSelect(chosen, com.lagradost.desktop.DesktopBootstrap.activity, true)
-                        }
-                    } else if (!skip && all.size > 1) {
-                        // after the start screen
-                        com.lagradost.desktop.ui.Startup.revealed.await()
-                        // the last profile may be locked: the app waits behind the picker on an open one (or behind the lock cover when every profile has a PIN)
-                        com.lagradost.desktop.ui.shell.PinLock.leaveLocked()
-                        com.lagradost.desktop.ui.shell.showAccountPicker(forStartup = true)
-                    } else {
-                        // one profile (or the picker switched off) and it has a PIN: the PIN is asked before anything shows; "Other profile" opens the
-                        // picker, where a new profile can be added
-                        val current = all.firstOrNull { it.keyIndex == com.lagradost.cloudstream3.utils.DataStoreHelper.selectedKeyIndex }
-                        if (current?.lockPin != null) {
-                            com.lagradost.desktop.ui.Startup.revealed.await()
-                            com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.account.AccountViewModel>().handleAccountSelect(current, com.lagradost.desktop.DesktopBootstrap.activity, true)
-                        }
                     }
                 }
             }

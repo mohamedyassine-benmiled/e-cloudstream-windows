@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import com.lagradost.desktop.ui.fluent.TouchLazyColumn as LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -536,6 +537,9 @@ object Overlays {
 
     private val DESTRUCTIVE = listOf("remove", "clear", "reset", "erase", "delete", "cancel", "uninstall", "sign out", "log out", "restart", "stop")
 
+    internal fun isDestructive(label: String?): Boolean =
+        label?.lowercase()?.let { text -> DESTRUCTIVE.any { it in text } } == true
+
     val dialogs = mutableStateListOf<Dialog>()
 
     fun show(dialog: Dialog) {
@@ -560,8 +564,7 @@ object Overlays {
         val top = dialogs.lastOrNull() ?: return false
         if (top.fullscreen || top.primary == null || !top.primaryEnabled() || !top.enterPresses) return false
         // never a button that removes or ends something: an Enter meant for something else must not delete a profile or erase the data
-        val p = top.primary.lowercase()
-        if (DESTRUCTIVE.any { it in p }) return false
+        if (isDestructive(top.primary)) return false
         try { top.onPrimary() } finally { dismiss(top) }
         return true
     }
@@ -713,15 +716,19 @@ private fun DialogLayerEntry(
     }
 
     val dialogFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
+    val preferClose = com.lagradost.desktop.tv.TvMode.active && !dialog.fullscreen &&
+        dialog.close != null && Overlays.isDestructive(dialog.primary)
     val dialogScope = remember(dialog) { Any() }
     var hasFocus by remember { mutableStateOf(false) }
-    LaunchedEffect(isTopActive) {
+    LaunchedEffect(isTopActive, preferClose) {
         if (!isTopActive) return@LaunchedEffect
         // wait a frame so layout and focus properties are ready and a dialog body that focuses its own field keeps it
         withFrameNanos {}
         if (!hasFocus) {
             val restored = runCatching { dialogFocus.restoreFocusedChild() }.getOrDefault(false)
-            if (!restored && !com.lagradost.desktop.ui.tv.TvFocus.focusFirst(dialogScope)) {
+            val safeFocus = !restored && preferClose && runCatching { closeFocus.requestFocus() }.getOrDefault(false)
+            if (!restored && !safeFocus && !com.lagradost.desktop.ui.tv.TvFocus.focusFirst(dialogScope)) {
                 if (!runCatching { dialogFocus.requestFocus() }.getOrDefault(false)) {
                     // nothing in the dialog can take focus: clear whatever behind the scrim had it
                     runCatching { focusManager.clearFocus() }
@@ -800,7 +807,7 @@ private fun DialogLayerEntry(
             androidx.compose.runtime.CompositionLocalProvider(
                 androidx.compose.ui.platform.LocalLayoutDirection provides if (com.lagradost.desktop.i18n.Tr.rtl) LayoutDirection.Rtl else LayoutDirection.Ltr,
             ) {
-                ContentDialogCard(dialog, windowWidth, windowHeight, interactive = isTopActive)
+                ContentDialogCard(dialog, windowWidth, windowHeight, interactive = isTopActive, closeFocus = closeFocus.takeIf { preferClose })
             }
         }
     }
@@ -808,7 +815,13 @@ private fun DialogLayerEntry(
 }
 
 @Composable
-internal fun ContentDialogCard(d: Overlays.Dialog, windowWidth: Dp, windowHeight: Dp, interactive: Boolean = true) {
+internal fun ContentDialogCard(
+    d: Overlays.Dialog,
+    windowWidth: Dp,
+    windowHeight: Dp,
+    interactive: Boolean = true,
+    closeFocus: FocusRequester? = null,
+) {
     val c = Fluent.colors
     val shape = RoundedCornerShape(FluentShapes.overlay)
     val dismiss = { Overlays.dismiss(d) }
@@ -849,7 +862,11 @@ internal fun ContentDialogCard(d: Overlays.Dialog, windowWidth: Dp, windowHeight
                 ) {
                     if (d.primary != null) Button(d.primary, { act(d.onPrimary) }, Modifier.weight(1f), ButtonKind.Accent, enabled = d.primaryEnabled())
                     if (d.secondary != null) Button(d.secondary, { act(d.onSecondary) }, Modifier.weight(1f))
-                    if (d.close != null) Button(d.close, { act(d.onClose) }, Modifier.weight(1f))
+                    if (d.close != null) {
+                        val closeModifier = Modifier.weight(1f).testTag("fluent-dialog-close")
+                            .then(closeFocus?.let { Modifier.focusRequester(it) } ?: Modifier)
+                        Button(d.close, { act(d.onClose) }, closeModifier)
+                    }
                 }
             }
         }

@@ -2,6 +2,7 @@ package com.lagradost.desktop.ui
 
 import android.view.View
 import android.view.ViewGroup
+import android.widget.AbsSpinner
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -21,12 +22,16 @@ object AndroidViewFocus {
     }
 
     private fun collect(root: View, out: ArrayList<View>) {
-        if (root.getVisibility() != View.VISIBLE) return
-        if (root !is ViewGroup) {
-            if (root.isEnabled() && root.isFocusable() && root.getWidth() > 0 && root.getHeight() > 0) out.add(root)
-            return
+        if (root.getVisibility() != View.VISIBLE || !root.isEnabled()) return
+        val control = when (root) {
+            is AbsSpinner -> root.isFocusable()
+            is ViewGroup -> root.isClickable() && root.isFocusable()
+            else -> root.isFocusable()
         }
-        for (i in 0 until root.getChildCount()) root.getChildAt(i)?.let { collect(it, out) }
+        if (control && root.getWidth() > 0 && root.getHeight() > 0) out.add(root)
+        if (root is ViewGroup && root !is AbsSpinner && root.getDescendantFocusability() != ViewGroup.FOCUS_BLOCK_DESCENDANTS) {
+            for (i in 0 until root.getChildCount()) root.getChildAt(i)?.let { collect(it, out) }
+        }
     }
 
     /** The focusable views of a dialog decor, in tree order */

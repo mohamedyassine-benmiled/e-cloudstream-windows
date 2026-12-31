@@ -39,8 +39,8 @@ object TvInput {
     private var clock: () -> Long = System::currentTimeMillis
     private var reader = TvPressReader(clock)
     private var paused = false
-    /** The modal layer (the TV keyboard, a menu) that acted on an OK press given on the way down and may be gone now */
     private var swallowOwner: Layer? = null
+    private var swallowedOkReleasedAt: Long? = null
 
     /**
      * Eats the rest of a held OK after a modal layer (the keyboard's Done, a menu) acted on its press and went away: the auto-repeat downs
@@ -49,17 +49,25 @@ object TvInput {
      */
     fun swallowHeldOk(key: TvKey?, down: Boolean): Boolean {
         if (swallowOwner == null) return false
-        if (key == TvKey.Ok) {
-            if (!down) {
-                swallowOwner = null
-                // the reader must still see this OK let go: the press that closed the modal layer was read as a short OK on the way down
-                // (not let go yet); left open, the next OK down on a page with a held-OK menu would come out as Menu on the way down
-                reader.read(TvKey.Ok, down = false, longOk = false)
-            }
+        if (key != TvKey.Ok) {
+            if (down) swallowOwner = null
+            return false
+        }
+        val now = clock()
+        if (!down) {
+            // X11 can insert a release before each repeat press. Keep the guard until the next
+            // down tells us whether this really ended the hold.
+            swallowedOkReleasedAt = now
+            reader.read(TvKey.Ok, down = false, longOk = false)
             return true
         }
-        if (down) swallowOwner = null
-        return false
+        val releasedAt = swallowedOkReleasedAt
+        swallowedOkReleasedAt = null
+        if (releasedAt != null && now - releasedAt > TvPressReader.X11_REPEAT_MS) {
+            swallowOwner = null
+            return false
+        }
+        return true
     }
 
     /**
@@ -83,6 +91,7 @@ object TvInput {
             paused = true
             reader = TvPressReader(clock)
             swallowOwner = null
+            swallowedOkReleasedAt = null
         }
     }
 
@@ -114,21 +123,8 @@ object TvInput {
 
     internal fun handle(key: TvKey?, text: String?, backspace: Boolean, down: Boolean, from: Int = PAGE): Boolean {
         val order = order().filter { it.level >= from }
-        // an OK that closed a modal layer (the TV keyboard's Done, a menu's pick) keeps the rest of its hold once that layer is gone; while
-        // the layer is still open its own OK rule decides (a held OK over the keyboard types again after the pause, as before)
-        val owner = swallowOwner
-        if (owner != null) {
-            if (key == TvKey.Ok) {
-                if (order.any { it === owner }) swallowOwner = null
-                else {
-                    if (!down) {
-                        swallowOwner = null
-                        reader.read(TvKey.Ok, down = false, longOk = false)
-                    }
-                    return true
-                }
-            } else if (down) swallowOwner = null
-        }
+        val ownerReadsDown = key == TvKey.Ok && down && order.any { it === swallowOwner }
+        if (!ownerReadsDown && swallowHeldOk(key, down)) return true
         if (order.isEmpty()) return false
         if (down) for (layer in order) {
             if (backspace && layer.onBackspace?.invoke() == true) return true
@@ -148,7 +144,10 @@ object TvInput {
                 // an OK that acted on the way down in a modal layer (a keyboard's Done, a menu's pick) keeps the rest of its hold once the
                 // layer is gone: the repeats and the release are eaten here instead of falling through to a text box that would open the
                 // keyboard again (a non-modal page layer does not keep the release: a focused button of the app is pressed on it)
-                if (down && key == TvKey.Ok && layer.modal) swallowOwner = layer
+                if (down && key == TvKey.Ok && layer.modal) {
+                    swallowOwner = layer
+                    swallowedOkReleasedAt = null
+                }
                 return true
             }
             if (layer.modal) return true
@@ -162,6 +161,7 @@ object TvInput {
         reader = TvPressReader(now)
         paused = false
         swallowOwner = null
+        swallowedOkReleasedAt = null
     }
 }
 

@@ -235,8 +235,6 @@ object TvFocus {
             val overlap = min(a.bottom, b.bottom) - max(a.top, b.top)
             return overlap >= 0.5f * min(a.height, b.height)
         }
-        fun horizontalGap(a: Rect, b: Rect): Float = if (b.right <= a.left) a.left - b.right else max(0f, a.left - b.right)
-
         /** The best control of [list] in [dir] from [curB] by geometry; null when none lies that way */
         fun pick(list: List<Node>): Node? = when (dir) {
             TvMove.Left, TvMove.Right -> {
@@ -245,7 +243,10 @@ object TvFocus {
                     sameLine(curB, b) && if (dir == TvMove.Right) b.center.x > curB.center.x + 1f && b.left >= curB.right - 4f
                     else b.center.x < curB.center.x - 1f && b.right <= curB.left + 4f
                 }
-                side.minWithOrNull(compareBy<Node> { horizontalGap(curB, it.bounds!!) }.thenBy { abs(it.bounds!!.center.y - curB.center.y) })
+                side.minWithOrNull(compareBy<Node> {
+                    val b = it.bounds!!
+                    max(0f, if (dir == TvMove.Right) b.left - curB.right else curB.left - b.right)
+                }.thenBy { abs(it.bounds!!.center.y - curB.center.y) })
             }
             TvMove.Up, TvMove.Down -> {
                 val down = dir == TvMove.Down

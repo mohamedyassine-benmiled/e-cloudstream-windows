@@ -77,7 +77,11 @@ fun tvKey(e: KeyEvent): Boolean? {
     if (!TvMode.active) return null
     // the rest of an OK that closed a modal layer (the keyboard's Done, a menu's pick) is still held: eat its repeats and release, even on the
     // wizard page that has no layers of its own (otherwise the text box it returned the focus to opens the keyboard again)
-    if (TvInput.swallowHeldOk(com.lagradost.desktop.tv.TvKeys.of(e), e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown)) return true
+    if (!TvOverlays.isOpen && TvInput.swallowHeldOk(com.lagradost.desktop.tv.TvKeys.of(e), e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown)) return true
+    if (TvErrors.forEntry(Navigator.current.id) != null) {
+        TvInput.resume()
+        return TvInput.handle(e)
+    }
     // The TV keyboard, questions and menus lie over everything, dialogs and the first-run wizard included: while one is open it is the only
     // receiver of the remote's keys. Nothing below them sees an arrow, OK or Back, and no key falls through to the window's desktop handling
     // (which would move the real Compose focus of the page behind, or close its dialog).
@@ -130,9 +134,14 @@ private fun rememberDialogsOpen(): Boolean {
 
 /** TV mode's whole interface: the slim navigation, the page in front, menus and the dialogs of the app */
 @Composable
-fun TvShell() {
-    val c = Fluent.colors
+fun TvShell() = TvShell(::TvPageBody)
+
+@Composable
+internal fun TvShell(page: @Composable (Entry) -> Unit) {
     val entry = Navigator.current
+    // The initial composition or a later recomposition can throw before any SideEffect runs.
+    TvErrors.entryId = entry.id
+    val c = Fluent.colors
     val route = entry.route
     val isPlayer = route is Route.Player
     val isSetup = route is Route.Setup
@@ -140,6 +149,38 @@ fun TvShell() {
     androidx.compose.runtime.DisposableEffect(Unit) {
         com.lagradost.desktop.runtime.TouchMode.forceKeyboard = true
         onDispose { com.lagradost.desktop.runtime.TouchMode.forceKeyboard = false }
+    }
+    var pendingRetry by remember(entry.id) { mutableStateOf(false) }
+    val pageError = TvErrors.forEntry(entry.id)
+    if (pageError != null) {
+        val cursor = remember(entry.id) { com.lagradost.desktop.tv.TvCursor() }
+        val reload = {
+            pendingRetry = !runCatching { Navigator.retryCurrent() }.getOrDefault(false)
+            TvErrors.clear()
+        }
+        val home = {
+            TvErrors.clear()
+            Navigator.goTab(Tab.Home)
+        }
+        LaunchedEffect(Unit) { com.lagradost.desktop.ui.fluent.InputMode.keyboard = true }
+        Box(Modifier.fillMaxSize().background(c.bg)) {
+            TvErrorPage(pageError, cursor, true, reload, home)
+        }
+        TvLayer(TvInput.PAGE) { press ->
+            when (press.key) {
+                TvKey.Left, TvKey.Right -> { cursor.move(press.key.move!!); true }
+                TvKey.Ok -> { if (cursor.item == "reload") reload() else home(); true }
+                TvKey.Back -> { home(); true }
+                else -> false
+            }
+        }
+        return
+    }
+    if (pendingRetry) LaunchedEffect(entry.id) {
+        // In a rebuilt window the page has just remounted, so its retry handler is available again.
+        androidx.compose.runtime.withFrameNanos { }
+        pendingRetry = false
+        runCatching { Navigator.retryCurrent() }
     }
     val dialogsOpen = rememberDialogsOpen()
     val overlayOpen = TvOverlays.current != null
@@ -160,26 +201,9 @@ fun TvShell() {
         if (route is Route.Player || route is Route.Setup) TvNav.leave()
     }
     val pageActive = !navFocused && !overlayOpen && !dialogsOpen && !isPlayer && !isSetup
-    // a page that failed while it was drawn: an error page with Reload and Home takes its place (the remote still works)
-    val pageError = com.lagradost.desktop.ui.tv.TvErrors.forEntry(entry.id)
-    val showError = pageError != null && !isPlayer && !isSetup
-    var errorReload by remember { mutableStateOf(0) }
-    val errorCursor = remember(entry.id) { com.lagradost.desktop.tv.TvCursor() }
-    androidx.compose.runtime.SideEffect { com.lagradost.desktop.ui.tv.TvErrors.entryId = entry.id }
-    LaunchedEffect(showError) { if (showError) com.lagradost.desktop.ui.fluent.InputMode.keyboard = true }
-    val reloadError: () -> Unit = {
-        errorReload++
-        com.lagradost.desktop.ui.tv.TvErrors.clear()
-        runCatching { Navigator.retryCurrent() }
-    }
-    val goHomeFromError: () -> Unit = {
-        com.lagradost.desktop.ui.tv.TvErrors.clear()
-        Navigator.goTab(Tab.Home)
-    }
-
     Box(Modifier.fillMaxSize().background(if (isPlayer) Color.Black else c.bg)) {
         if (isPlayer || isSetup) {
-            key(entry.id) { TvPageBody(entry) }
+            key(entry.id) { page(entry) }
         } else {
             // the backdrop a page puts behind the whole window (the top bar included): the page in front registers it with TvPageBackdrop
             val backdropHost = remember { com.lagradost.desktop.ui.tv.TvBackdropState() }
@@ -194,12 +218,8 @@ fun TvShell() {
                     Column(Modifier.fillMaxSize()) {
                         TvNavBar(overBackdrop = backdrop != null)
                         Box(Modifier.weight(1f).fillMaxWidth()) {
-                            if (showError) {
-                                TvErrorPage(pageError!!, errorCursor, pageActive, onReload = reloadError, onHome = goHomeFromError)
-                            } else {
-                                key(entry.id, errorReload) {
-                                    CompositionLocalProvider(LocalTvPageActive provides pageActive) { TvPageBody(entry) }
-                                }
+                            key(entry.id) {
+                                CompositionLocalProvider(LocalTvPageActive provides pageActive) { page(entry) }
                             }
                         }
                     }
@@ -223,17 +243,6 @@ fun TvShell() {
     }
 
     if (!isPlayer && !isSetup) {
-        if (showError) TvLayer(TvInput.PAGE, enabled = pageActive) { press ->
-            when (press.key) {
-                TvKey.Left, TvKey.Right -> { errorCursor.move(press.key.move!!); true }
-                TvKey.Up -> { if (press.key.move == TvMove.Up && errorCursor.rowIndex == 0) { TvNav.focus(tvNavSelected()); true } else false }
-                TvKey.Ok -> {
-                    if (errorCursor.item == "reload") reloadError() else goHomeFromError()
-                    true
-                }
-                else -> false
-            }
-        }
         TvLayer(TvInput.SHELL) { press ->
             if (TvNav.focused && press.key != TvKey.Back) {
                 when (press.key) {

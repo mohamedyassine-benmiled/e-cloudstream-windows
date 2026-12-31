@@ -967,6 +967,7 @@ open class Spinner : AbsSpinner {
 
     init {
         // Widget.AppCompat.Spinner: room for the drop down arrow, list item height
+        setFocusable(true)
         val d = com.lagradost.desktop.runtime.ui.WidgetDefaults
         if (getPaddingRight() == 0) setPadding(getPaddingLeft(), getPaddingTop(), d.dp(24f), getPaddingBottom())
         if (getMinimumHeight() == 0) setMinimumHeight(d.dp(48f))

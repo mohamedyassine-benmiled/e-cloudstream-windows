@@ -187,7 +187,7 @@ class TvDetailsEpisodesPlaceholderUiTest {
         compose.runOnIdle { current = loaded }
         waitFor { hasText("Pilot") && hasText("The Second") && !hasTag("tv-episodes-placeholder") }
         assertEquals(TV_ROW_EPISODES, cursor.row, "the focus stays on the episodes row when the episodes arrive")
-        assertTrue(cursor.item in setOf("e1", "e2", "e3"), "the cursor lands on an episode of that row, was ${cursor.item}")
+        assertEquals("e2", cursor.item, "the cursor lands on the next unwatched episode")
         assertFalse(hasText("Loading episodes…"), "the loading note is gone")
         assertTrue(hasText("3 shown", substring = true))
         // the loaded row is still above More like this

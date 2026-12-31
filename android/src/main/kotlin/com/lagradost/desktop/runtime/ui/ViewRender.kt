@@ -480,7 +480,8 @@ private fun viewModifier(view: View): Modifier {
             .focusProperties { this.canFocus = canFocus }
             .onFocusChanged { view.dispatchFocusChanged(it.isFocused) }
             .onKeyEvent { event -> dispatchKey(view, event) }
-            .focusable(view.isEnabled())
+        // SpinnerNode's clickable opens the menu and provides the focus target itself.
+        if (view !is AbsSpinner) m = m.focusable(view.isEnabled())
     } else if (view is ViewGroup) {
         m = m.focusRequester(focusRequester)
     }

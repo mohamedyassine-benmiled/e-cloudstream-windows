@@ -294,7 +294,7 @@ internal fun SpinnerNode(view: AbsSpinner, modifier: Modifier) {
                         adapter.getDropDownView(i, cache["d$i"], view).also { cache["d$i"] = it }
                     }
                     DropdownMenuItem(
-                        text = { AndroidViewHost(itemView, Modifier.width(280.dp)) },
+                        text = { AndroidViewHost(itemView, Modifier.width(280.dp).height(48.dp)) },
                         onClick = {
                             expanded = false
                             view.setSelectionInternal(i, true)

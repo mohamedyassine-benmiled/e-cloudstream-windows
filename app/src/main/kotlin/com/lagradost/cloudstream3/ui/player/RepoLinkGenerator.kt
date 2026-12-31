@@ -33,6 +33,10 @@ class RepoLinkGenerator(
         const val TAG = "RepoLink"
         val cache: HashMap<Pair<String, Int>, Cache> =
             hashMapOf()
+
+        internal fun invalidateProviders(names: Set<String>) = synchronized(cache) {
+            cache.keys.removeAll { it.first in names }
+        }
     }
 
     override val hasCache = true

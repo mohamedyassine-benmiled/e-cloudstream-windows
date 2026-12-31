@@ -3,10 +3,13 @@ package com.lagradost.desktop.tv
 import android.app.Dialog
 import android.text.InputType
 import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.Spinner
+import android.widget.TextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
@@ -25,6 +28,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
@@ -225,6 +229,46 @@ class TvExtensionDialogUiTest {
         kb.done()
         kb.keys.forEach { press(it) }
         frames(3)
+    }
+
+    @Test
+    fun remoteFocusVisitsAClickableAndroidRowAndOpensASpinner() {
+        start()
+        val ctx = DesktopBootstrap.activity
+        lateinit var before: Button
+        lateinit var row: LinearLayout
+        lateinit var spinner: Spinner
+        lateinit var after: Button
+        var rowClicks = 0
+        EventQueue.invokeAndWait {
+            val content = LinearLayout(ctx).apply { setOrientation(LinearLayout.VERTICAL) }
+            before = Button(ctx).apply { setText("Before") }
+            row = LinearLayout(ctx).apply {
+                addView(TextView(ctx).apply { setText("A clickable Android row"); setMinimumHeight(48) })
+                setOnClickListener { rowClicks++ }
+            }
+            spinner = Spinner(ctx).apply {
+                setAdapter(ArrayAdapter(ctx, android.R.layout.simple_spinner_item, listOf("First choice", "Other choice")))
+            }
+            after = Button(ctx).apply { setText("After") }
+            for (view in listOf(before, row, spinner, after)) {
+                content.addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
+            dialog = Dialog(ctx).apply { setContentView(content); show() }
+        }
+        waitFor { before.isFocused() }
+        press(Key.DirectionDown)
+        waitFor { row.isFocused() }
+        press(Key.Enter)
+        assertEquals(1, rowClicks)
+        press(Key.DirectionDown)
+        waitFor { spinner.isFocused() }
+        press(Key.DirectionDown)
+        waitFor { after.isFocused() }
+        press(Key.DirectionUp)
+        waitFor { spinner.isFocused() }
+        press(Key.Enter)
+        waitFor { compose.onAllNodesWithText("Other choice").fetchSemanticsNodes().isNotEmpty() }
     }
 
     @Test

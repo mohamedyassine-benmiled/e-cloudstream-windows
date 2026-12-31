@@ -80,6 +80,7 @@ class TvIptvUiTest {
         TvInput.resetForTest { clock }
         TvOverlays.reset()
         TvNav.reset()
+        com.lagradost.desktop.ui.fluent.Overlays.dialogs.clear()
         InputMode.keyboard = false
         TvMode.setForTest(true)
         IptvPlaylists.load()
@@ -94,6 +95,7 @@ class TvIptvUiTest {
         TvOverlays.reset()
         TvInput.resetForTest()
         TvNav.reset()
+        com.lagradost.desktop.ui.fluent.Overlays.dialogs.clear()
         NativeKeys.focusManager = null
         InputMode.keyboard = false
     }
@@ -120,6 +122,7 @@ class TvIptvUiTest {
                     // focused while a TV overlay (the keyboard) is open, so the arrows of the controls never land on it
                     val catcherFocusable = TvOverlays.current != null
                     Box(Modifier.size(1.dp).focusRequester(catch).then(if (catcherFocusable) Modifier.focusable() else Modifier).testTag("tv-test-catcher"))
+                    com.lagradost.desktop.ui.fluent.DialogLayer()
                     TvOverlayHost()
                 }
             }
@@ -245,6 +248,17 @@ class TvIptvUiTest {
         val after = IptvPlaylists.playlists.first { it.id == synthetic.id }.enabled
         assertEquals(!before, after, "OK on the switch must switch the playlist off (or on) again")
 
+        // The actual Remove button opens the confirmation with Keep selected. OK alone is safe.
+        press(Key.DirectionLeft)
+        compose.onNodeWithTag("tv-iptv-remove-${synthetic.id}").assertIsFocused()
+        press(Key.Enter)
+        settle()
+        compose.onNodeWithTag("fluent-dialog-close").assertIsFocused()
+        press(Key.Enter)
+        settle()
+        assertTrue(IptvPlaylists.find(synthetic.id) != null)
+        assertTrue(com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty())
+
         // 5. Back returns cleanly: the arrows reach the address box again (Up through the controls above, or Up to the chip and Down);
         // the first Back only leaves the box (to the chip)
         guard = 0
@@ -299,6 +313,7 @@ class TvIptvUiTest {
             // the dialog's own control has the real Compose focus; arrows move inside the dialog with the desktop focus handling
             val focusedDialog = compose.onAllNodes(isFocused()).fetchSemanticsNodes()
             assertTrue(focusedDialog.isNotEmpty(), "a control of the dialog must have the real focus")
+            compose.onNodeWithTag("fluent-dialog-close").assertIsFocused()
             press(Key.DirectionLeft)
             press(Key.DirectionRight)
             assertEquals(0, tvLayerKeys, "while a dialog of the app is open the keys go to the dialog, not to the TV layers")
