@@ -25,6 +25,7 @@ import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
@@ -33,10 +34,13 @@ import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.mapper
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newLiveSearchResponse
 import com.lagradost.cloudstream3.newLiveStreamLoadResponse
+import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.NativeKeys
@@ -46,6 +50,10 @@ import com.lagradost.desktop.core.Route
 import com.lagradost.desktop.iptv.IptvPlaylists
 import com.lagradost.desktop.iptv.ExtensionLiveTv
 import com.lagradost.desktop.iptv.XtreamLists
+import com.lagradost.desktop.isolate.Isolation
+import com.lagradost.desktop.isolate.IsolationSerde
+import com.lagradost.desktop.isolate.ProviderDescriptor
+import com.lagradost.desktop.isolate.RemoteMainAPI
 import com.lagradost.desktop.net.PluginLoadState
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
@@ -58,6 +66,8 @@ import com.lagradost.desktop.ui.tv.LiveTvScreen
 import com.lagradost.desktop.ui.tv.TvNav
 import com.lagradost.desktop.ui.tv.TvOverlays
 import com.lagradost.desktop.ui.tv.TvShell
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -69,9 +79,13 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import java.awt.EventQueue
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -95,17 +109,25 @@ class TvLiveOnlyUiTest {
     private var savedHomePage: String? = null
     private val registered = mutableListOf<MainAPI>()
 
-    private class LiveExtension(override var name: String, private val slow: Boolean = false) : MainAPI() {
+    private class LiveExtension(
+        override var name: String,
+        private val slow: Boolean = false,
+        private val beforeRead: suspend (Int) -> Unit = {},
+    ) : MainAPI() {
         override var mainUrl = "https://live-extension.example.test"
         override val supportedTypes = setOf(TvType.Live)
         override val hasMainPage = true
         val tunes = AtomicInteger()
+        val catalogReads = AtomicInteger()
+        @Volatile var channelName = "Community One"
 
         init { sourcePlugin = "$name.cs3" }
 
         override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+            beforeRead(catalogReads.incrementAndGet())
             if (slow) awaitCancellation()
-            return newHomePageResponse("Community", listOf(newLiveSearchResponse("Community One", "$mainUrl/one")), hasNext = false)
+            val cards = if (channelName.isBlank()) emptyList() else listOf(newLiveSearchResponse(channelName, "$mainUrl/one"))
+            return newHomePageResponse("Community", cards, hasNext = false)
         }
 
         override suspend fun load(url: String) = newLiveStreamLoadResponse("Community One", url, "token-${tunes.incrementAndGet()}")
@@ -323,13 +345,102 @@ class TvLiveOnlyUiTest {
     }
 
     @Test
+    fun sandboxedDownloadAndUnloadUpdateAnAlreadyOpenLiveTvPage() = runBlocking<Unit> {
+        val existing = LiveExtension("Existing live provider")
+        register(existing)
+        startShell()
+        openNav("livetv")
+        waitFor { hasText("Community One") }
+        val liveEntry = Navigator.current
+        val version = PluginLoadState.state.value.revision
+        val directory = Files.createTempDirectory("live-tv-install").toFile()
+        val file = File(directory, "live.cs3")
+        val archive = ByteArrayOutputStream().also { bytes ->
+            ZipOutputStream(bytes).use {
+                it.putNextEntry(ZipEntry("manifest.json"))
+                it.write("""{"name":"LiveInstallFixture","version":14,"requiresResources":false}""".toByteArray())
+                it.closeEntry()
+            }
+        }.toByteArray()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
+            createContext("/live.cs3") { exchange -> exchange.use {
+                it.sendResponseHeaders(200, archive.size.toLong())
+                it.responseBody.write(archive)
+            } }
+            start()
+        }
+        val tryLoad = PluginManager.tryLoadPlugin
+        try {
+            PluginManager.tryLoadPlugin = { installed, _ ->
+                val definition = ProviderDescriptor(
+                    name = "Runtime live fixture", mainUrl = "https://runtime-live.example.test",
+                    types = listOf("Live"), hasMainPage = true,
+                    mainPage = listOf(ProviderDescriptor.MainPageDescriptor("All stations", "/live")),
+                )
+                val api = RemoteMainAPI(RemoteMainAPI.Meta.from(installed.absolutePath, definition), rpcCall = { op, _, _, _ ->
+                    assertEquals("mainPage", op)
+                    val card = object : MainAPI() { override var name = definition.name }
+                        .newLiveSearchResponse("New station", "${definition.mainUrl}/one")
+                    val shelf = mapper.createObjectNode().put("name", "All stations").put("horizontal", false)
+                    shelf.putArray("list").add(IsolationSerde.write(card, SearchResponse::class.java))
+                    mapper.createObjectNode().put("hasNext", false).also { it.putArray("lists").add(shelf) }
+                })
+                // Same host registry writes as Isolation.tryLoad, but no AppContainer or actual extension is needed.
+                registered += api
+                APIHolder.allProviders.add(api)
+                APIHolder.addPluginMapping(api)
+                true
+            }
+            assertTrue(PluginManager.downloadPlugin(
+                DesktopBootstrap.activity, "http://127.0.0.1:${server.address.port}/live.cs3", null,
+                "LiveInstallFixture-${System.nanoTime()}", file, true,
+            ))
+            waitFor { hasText("New station") && hasText("Runtime live fixture") && hasText("All stations") }
+            assertTrue(PluginLoadState.state.value.revision > version)
+            assertTrue(Navigator.current === liveEntry)
+            assertEquals(1, existing.catalogReads.get(), "Installing a provider must not reload other catalogs")
+
+            Isolation.unload(file.absolutePath)
+            waitFor { !hasText("New station") && hasText("Community One") }
+            assertEquals(1, existing.catalogReads.get())
+        } finally {
+            PluginManager.tryLoadPlugin = tryLoad
+            if (file.exists()) PluginManager.deletePlugin(file)
+            server.stop(0)
+            directory.delete()
+        }
+    }
+
+    @Test
+    fun leavingLiveTvCancelsAnUnfinishedCatalogAndBackReadsItAgain() {
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val api = LiveExtension("Cancellable live fixture", beforeRead = { attempt ->
+            if (attempt == 1) {
+                started.complete(Unit)
+                try { awaitCancellation() } finally { cancelled.complete(Unit) }
+            }
+        })
+        register(api)
+        startShell()
+        openNav("livetv")
+        waitFor { started.isCompleted }
+        val liveEntry = Navigator.current
+        EventQueue.invokeAndWait { Navigator.go(Route.Search()) }
+        waitFor { cancelled.isCompleted && Navigator.current.route is Route.Search }
+        EventQueue.invokeAndWait { Navigator.back() }
+        waitFor { Navigator.current === liveEntry && hasText("Community One") }
+        assertEquals(2, api.catalogReads.get())
+    }
+
+    @Test
     fun classicLiveTvShowsPlaylistsAndExtensionsTogetherAndObservesTheSharedToggle() = runBlocking<Unit> {
         val file = Files.createTempFile("classic-live", ".m3u")
         Files.writeString(file, "#EXTM3U\n#EXTINF:-1 group-title=\"Local\",Playlist One\nhttps://playlist.example.test/one.m3u8\n")
         try {
             val playlist = IptvPlaylists.add(file.toString(), wantedName = "Classic M3U fixture").getOrThrow().first
             added += playlist.id
-            val api = LiveExtension("Classic TV fixture")
+            val api = LiveExtension("Classic TV fixture").apply { channelName = "" }
             register(api)
             TvMode.setForTest(false)
             // Render the two entry points in the same scene so the Settings switch can change a mounted catalog.
@@ -341,13 +452,18 @@ class TvLiveOnlyUiTest {
                     }
                 }
             }
-            waitFor { hasText("Community One") && hasText("Playlist One") }
+            waitFor { hasText("1 channels") && hasText("Playlist One") && !hasText("Reading sources…") }
+            api.channelName = "Community One"
+            Files.writeString(file, "#EXTM3U\n#EXTINF:-1 group-title=\"Local\",Playlist Two\nhttps://playlist.example.test/two.m3u8\n")
+            compose.onNodeWithText("Refresh").performClick()
+            waitFor { hasText("Community One") && hasText("Playlist Two") && !hasText("Playlist One") }
             assertEquals(0, api.tunes.get())
             val toggle = compose.onNodeWithTag("live-provider-${api.name}")
             toggle.assertIsOn().performClick()
-            waitFor { !hasText("Community One") && hasText("Playlist One") }
+            waitFor { !hasText("Community One") && hasText("Playlist Two") }
+            api.channelName = "Community Two"
             toggle.assertIsOff().performClick()
-            waitFor { hasText("Community One") && hasText("Playlist One") }
+            waitFor { hasText("Community Two") && hasText("Playlist Two") }
         } finally {
             Files.deleteIfExists(file)
         }
@@ -394,14 +510,14 @@ class TvLiveOnlyUiTest {
         }
         waitFor { !hasTag("tv-iptv-back") && hasText("IPTV and playlists") }
 
-        // Live TV: the channels of the login load; the first line is the group chips (All, News, Sports)
+        // Live TV: the first line has All, Refresh and the group chips.
         openNav("livetv")
         waitFor { routeIs(Route.LiveTv::class.java) && hasText("Live TV") }
         waitFor(15_000) { hasText("37 channels") && hasText("News 1") }
-        // pick the Sports group: Right, Right from All to Sports, OK
+        // Pass Refresh and News to pick Sports.
         val cursor = { (Navigator.current.uiState.peek("tv.cursor") as? TvCursor)?.let { "${it.row}/${it.item}" } }
         assertEquals("groups/" + com.lagradost.desktop.ui.tv.TV_LIVE_GROUP_ALL, cursor(), "Live TV starts on the All group")
-        press(Key.DirectionRight, 2)
+        press(Key.DirectionRight, 3)
         assertEquals("groups/g:Sports", cursor(), "Right walks the group chips")
         press(Key.Enter)
         frames(3)

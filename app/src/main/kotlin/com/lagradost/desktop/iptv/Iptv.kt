@@ -742,6 +742,7 @@ internal object Channels {
     }
 
     suspend fun of(p: IptvPlaylist): List<IptvChannel> = cached(p).channels
+    suspend fun refresh(p: IptvPlaylist): List<IptvChannel> = cached(p, refresh = true).channels
     suspend fun findByUrl(p: IptvPlaylist, url: String): IptvChannel? = cached(p).byUrl[url]
     suspend fun guides(p: IptvPlaylist): List<String> = cached(p).guides
     /** The groups in the playlist's order */
@@ -750,16 +751,22 @@ internal object Channels {
     fun peekGroups(id: String): Set<String>? =
         cache[id]?.takeIf { it.rev == IptvPlaylists.revision(id) && System.currentTimeMillis() - it.at < TTL }?.read?.byGroup?.keys
 
-    private suspend fun cached(p: IptvPlaylist): Reading = locks.getOrPut(p.id) { Mutex() }.withLock {
+    private suspend fun cached(p: IptvPlaylist, refresh: Boolean = false): Reading = locks.getOrPut(p.id) { Mutex() }.withLock {
         val rev = IptvPlaylists.revision(p.id)
-        cache[p.id]?.takeIf { it.rev == rev && System.currentTimeMillis() - it.at < TTL }?.let { return it.read }
+        if (!refresh) {
+            cache[p.id]?.takeIf { it.rev == rev && System.currentTimeMillis() - it.at < TTL }?.let { return it.read }
+        }
         val (channels, guides) = if (p.xtream) xtream(p) else m3u(p)
         val read = Reading(channels, guides)
         // an empty answer is not kept: the next Home load asks again instead of showing nothing for hours. The playlist changed while reading:
         // what was read with the old login is given to who asked, but not kept.
-        if (read.channels.isNotEmpty() && IptvPlaylists.revision(p.id) == rev) {
-            cache[p.id] = Cached(System.currentTimeMillis(), rev, read)
-            trimExpired()
+        if (IptvPlaylists.revision(p.id) == rev) {
+            if (read.channels.isNotEmpty()) {
+                cache[p.id] = Cached(System.currentTimeMillis(), rev, read)
+                trimExpired()
+            } else if (refresh) {
+                cache.remove(p.id)
+            }
         }
         read
     }

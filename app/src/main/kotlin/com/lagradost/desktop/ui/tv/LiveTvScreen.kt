@@ -64,6 +64,8 @@ import com.lagradost.desktop.ui.shell.TopBarHeight
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -75,7 +77,7 @@ internal fun tvLiveGroupKey(group: String): String = "g:$group"
 internal fun tvLiveGroupOf(key: String?): String? = if (key == null || key == TV_LIVE_GROUP_ALL) null else key.removePrefix("g:")
 
 private const val SETTINGS = "settings"
-private const val RETRY = "retry"
+private const val REFRESH = "refresh"
 private const val FILTERS = "groups"
 private const val GRID = "channels"
 
@@ -87,14 +89,18 @@ private class Channel(
     val queue: ExtensionLiveTv.Queue? = null,
 )
 
-private class ChannelRead(val channels: List<Channel> = emptyList(), val incomplete: Boolean = false, val loading: Boolean = false)
+private class ChannelRead(val channels: List<Channel> = emptyList(), val incomplete: Boolean = false)
+private data class CompletedRead(val refresh: Int, val result: ChannelRead)
+private data class SourceRead(val result: ChannelRead?, val loading: Boolean)
 private data class PlaylistKey(val id: String, val name: String, val revision: Long)
+private data class ExtensionKey(val provider: ExtensionLiveProvider, val profile: Int, val revision: Long)
 private val playlistReads = Semaphore(4)
 
-private suspend fun readPlaylist(playlist: IptvPlaylist): ChannelRead = withContext(Dispatchers.IO) {
+private suspend fun readPlaylist(playlist: IptvPlaylist, refresh: Boolean): ChannelRead = withContext(Dispatchers.IO) {
     playlistReads.withPermit {
         val api = IptvApi(playlist.id, playlist.name)
-        ChannelRead(Channels.of(playlist).mapIndexed { index, channel ->
+        val channels = if (refresh) Channels.refresh(playlist) else Channels.of(playlist)
+        ChannelRead(channels.mapIndexed { index, channel ->
             val card = api.newLiveSearchResponse(channel.name, channel.url, fix = false) { posterUrl = channel.logo }
             Channel("p:${playlist.id}:$index:${channel.url}", card, channel.group, api.name)
         })
@@ -112,68 +118,86 @@ private suspend fun readExtension(provider: ExtensionLiveProvider, profile: Int)
 }
 
 @Composable
-private fun ReadSource(key: Any, retry: Int, reads: SnapshotStateMap<Any, ChannelRead>, read: suspend () -> ChannelRead) {
-    LaunchedEffect(key, retry) {
+private fun ReadSource(
+    key: Any, refresh: Int, reads: SnapshotStateMap<Any, CompletedRead>, read: suspend (Boolean) -> ChannelRead,
+): SourceRead {
+    val cached = reads[key]
+    // A Back navigation may reuse completed data, never the in-progress state of a cancelled composition.
+    var loading by remember(key, refresh) { mutableStateOf(cached?.refresh != refresh || cached.result.incomplete) }
+    LaunchedEffect(key, refresh) {
         val previous = reads[key]
-        if (previous != null && !previous.incomplete && !previous.loading) return@LaunchedEffect
-        reads[key] = ChannelRead(previous?.channels.orEmpty(), loading = true)
-        reads[key] = try {
-            val next = read()
-            if (next.incomplete && next.channels.isEmpty()) ChannelRead(previous?.channels.orEmpty(), incomplete = true) else next
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            ChannelRead(previous?.channels.orEmpty(), incomplete = true)
+        try {
+            if (previous?.refresh == refresh && !previous.result.incomplete) return@LaunchedEffect
+            val result = try {
+                read(refresh != (previous?.refresh ?: 0))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                ChannelRead(incomplete = true)
+            }
+            currentCoroutineContext().ensureActive()
+            reads[key] = CompletedRead(refresh, if (result.incomplete && result.channels.isEmpty()) {
+                ChannelRead(previous?.result?.channels.orEmpty(), incomplete = true)
+            } else result)
+        } finally {
+            loading = false
         }
     }
+    return SourceRead(cached?.result, loading)
 }
 
 @Composable
 internal fun TvLiveTv() = LiveTvScreen(tv = true)
 
 @Composable
-internal fun rememberLiveTvProviders(): List<ExtensionLiveProvider> {
+internal fun rememberLiveTvProviders(refresh: Int = 0): List<ExtensionLiveProvider> {
     val plugins by PluginLoadState.state.collectAsState()
-    return remember(plugins.revision) { ExtensionLiveTv.installed() }
+    return remember(plugins.revision, refresh) { ExtensionLiveTv.installed() }
 }
 
 @Composable
 internal fun LiveTvScreen(tv: Boolean = false) {
     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { IptvPlaylists.load() } }
-    val providers = rememberLiveTvProviders()
-    val settingsRevision by ExtensionLiveTv.settingsRevision.collectAsState()
-    val disabled = remember(settingsRevision) { ExtensionLiveTv.disabled() }
+    var refresh by rememberEntryState("live:refresh") { mutableStateOf(0) }
+    val providers = rememberLiveTvProviders(refresh)
+    val settingsRevisions by ExtensionLiveTv.settingsRevisions.collectAsState()
+    val disabled = remember(settingsRevisions) { ExtensionLiveTv.disabled() }
     val profile = DataStoreHelper.selectedKeyIndex
     val extensions = providers.filter { it.key !in disabled && Kids.allows(it.api) }
     val playlists = IptvPlaylists.playlists.filter {
         it.enabled && it.live != false && (!Kids.active || Kids.allows(IptvApi(it.id, it.name)))
     }
     val playlistKeys = playlists.map { PlaylistKey(it.id, it.name, IptvPlaylists.revision(it.id)) }
-    val extensionKeys = extensions.map { it to profile }
+    val extensionKeys = extensions.map { ExtensionKey(it, profile, settingsRevisions.getOrDefault(it.key, 0L)) }
     val wanted = playlistKeys + extensionKeys
-    val reads = rememberEntryState("live:reads") { mutableStateMapOf<Any, ChannelRead>() }
-    var retry by remember { mutableStateOf(0) }
+    val reads = rememberEntryState("live:reads") { mutableStateMapOf<Any, CompletedRead>() }
     LaunchedEffect(wanted) { reads.keys.retainAll(wanted.toSet()) }
-    for ((index, playlist) in playlists.withIndex()) androidx.compose.runtime.key(playlistKeys[index]) {
-        ReadSource(playlistKeys[index], retry, reads) { readPlaylist(playlist) }
+    val playlistResults = playlists.mapIndexed { index, playlist ->
+        val source = playlistKeys[index]
+        androidx.compose.runtime.key(source) {
+            ReadSource(source, refresh, reads) { fresh -> readPlaylist(playlist, fresh) }
+        }
     }
-    for (source in extensionKeys) androidx.compose.runtime.key(source) {
-        ReadSource(source, retry, reads) { readExtension(source.first, source.second) }
+    val extensionResults = extensionKeys.map { source ->
+        androidx.compose.runtime.key(source) {
+            ReadSource(source, refresh, reads) { readExtension(source.provider, source.profile) }
+        }
     }
-    val results = wanted.map { reads[it] }
-    val channels = remember(results) { results.flatMap { it?.channels.orEmpty() } }
-    val loading = results.any { it == null || it.loading }
-    val incomplete = results.any { it?.incomplete == true }
+    val results = playlistResults + extensionResults
+    val catalogs = results.map { it.result }
+    val channels = remember(catalogs) { catalogs.flatMap { it?.channels.orEmpty() } }
+    val loading = results.any { it.loading }
+    val incomplete = catalogs.any { it?.incomplete == true }
     val groups = remember(channels) { channels.mapNotNull { it.category.takeIf(String::isNotBlank) }.distinct() }
     var group by rememberEntryState("tvlivetv:group") { mutableStateOf<String?>(null) }
     val activeGroup = group?.takeIf { it in groups }
     val shown = remember(channels, activeGroup) { if (activeGroup == null) channels else channels.filter { it.category == activeGroup } }
-    val controls = remember(groups, incomplete) {
+    val controls = remember(groups) {
         buildList {
             add(TV_LIVE_GROUP_ALL)
+            add(REFRESH)
             groups.forEach { add(tvLiveGroupKey(it)) }
             add(SETTINGS)
-            if (incomplete) add(RETRY)
         }
     }
 
@@ -213,7 +237,7 @@ internal fun LiveTvScreen(tv: Boolean = false) {
                 tuneNote = null
                 Navigator.go(Route.Settings(if (tv) "iptv" else "stremio"))
             }
-            RETRY -> retry++
+            REFRESH -> refresh++
             else -> group = tvLiveGroupOf(id)
         }
     }
@@ -221,7 +245,7 @@ internal fun LiveTvScreen(tv: Boolean = false) {
     val status = tuneNote ?: when {
         wanted.isEmpty() -> "Enable a live provider or add a playlist in Sources."
         loading -> "Reading sources…"
-        incomplete -> "Some sources could not finish. Retry to load them again."
+        incomplete -> "Some sources could not finish. Use Refresh to try again."
         else -> null
     }
 
@@ -235,7 +259,7 @@ internal fun LiveTvScreen(tv: Boolean = false) {
         var previousLines by remember { mutableStateOf(lines) }
         fun pick(id: String) {
             pickControl(id)
-            if (id != SETTINGS && id != RETRY) enterGroup = true
+            if (id != SETTINGS && id != REFRESH) enterGroup = true
         }
         SideEffect {
             val keep = cursor.item?.takeIf { cursor.row?.startsWith("$GRID:") == true && previousLines !== lines }
@@ -307,7 +331,7 @@ private fun groupSelected(id: String, group: String?): Boolean = id == (group?.l
 
 private fun controlLabel(id: String): String = when (id) {
     SETTINGS -> "Sources"
-    RETRY -> "Retry"
+    REFRESH -> "Refresh"
     TV_LIVE_GROUP_ALL -> "All"
     else -> tvLiveGroupOf(id).orEmpty()
 }

@@ -67,7 +67,7 @@ internal fun IptvCards(initialFocus: FocusRequester? = null, startOnXtream: Bool
 internal fun LiveProviderSwitches() {
     val providers = rememberLiveTvProviders()
     if (providers.isEmpty()) return
-    val revision by ExtensionLiveTv.settingsRevision.collectAsState()
+    val revision by ExtensionLiveTv.settingsRevisions.collectAsState()
     val disabled = remember(revision) { ExtensionLiveTv.disabled() }
     Column(
         Modifier.fillMaxWidth().cardSurface(RoundedCornerShape(FluentShapes.card)).padding(16.dp),

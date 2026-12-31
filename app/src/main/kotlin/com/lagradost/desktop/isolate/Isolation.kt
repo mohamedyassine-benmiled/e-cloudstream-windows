@@ -290,5 +290,6 @@ object Isolation {
         com.lagradost.cloudstream3.utils.extractorApis.withLock { com.lagradost.cloudstream3.utils.extractorApis.removeAll { it.sourcePlugin == path && it is RemoteExtractorApi } }
         inApp.remove(path)
         blocked.remove(path)
+        com.lagradost.desktop.net.PluginLoadState.onPluginsChanged()
     }
 }

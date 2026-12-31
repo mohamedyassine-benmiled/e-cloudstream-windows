@@ -941,6 +941,8 @@ object PluginManager {
             if (tryLoadPlugin(file, data.copy(version = version))) {
                 // desktop: repository installers in the sandbox cannot update the host's list.
                 com.lagradost.desktop.net.RepositoryIndex.onAdded(data.url)
+                // The sandbox has published its proxy providers. Runtime installs do not go through startup's onPluginFinished.
+                com.lagradost.desktop.net.PluginLoadState.onPluginsChanged()
                 Log.i(TAG, "Loaded plugin ${data.internalName} into the sandbox")
                 return true
             }
@@ -987,6 +989,9 @@ object PluginManager {
                 pluginInstance.load(context)
             } else {
                 pluginInstance.load()
+            }
+            if (System.getProperty("cloudstream.worker") == null) {
+                com.lagradost.desktop.net.PluginLoadState.onPluginsChanged()
             }
             Log.i(TAG, "Loaded plugin ${data.internalName} successfully")
             true
@@ -1105,7 +1110,6 @@ object PluginManager {
         synchronized(loadedMeta) { loadedMeta.remove(absolutePath) }
         if (com.lagradost.desktop.isolate.IsolatedHost.owns(absolutePath)) {
             kotlinx.coroutines.runBlocking { com.lagradost.desktop.isolate.Isolation.unload(absolutePath) }
-            com.lagradost.desktop.net.PluginLoadState.onPluginsChanged()
             return
         }
         val plugin = plugins[absolutePath]

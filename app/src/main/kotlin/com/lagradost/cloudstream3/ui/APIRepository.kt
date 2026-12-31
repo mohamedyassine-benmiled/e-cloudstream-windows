@@ -24,6 +24,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 class APIRepository(val api: MainAPI) {
     companion object {
@@ -82,21 +83,20 @@ class APIRepository(val api: MainAPI) {
     val hasQuickSearch = api.hasQuickSearch
     val vpnStatus = api.vpnStatus
 
-    suspend fun load(url: String): Resource<LoadResponse> = load(url, useCache = true)
-
     /** A live tune may generate a short-lived token even before loadLinks is called. */
-    internal suspend fun loadFresh(url: String): Resource<LoadResponse> = load(url, useCache = false)
+    internal suspend fun loadFresh(url: String): LoadResponse? =
+        withTimeoutOrNull(getTimeout(api.loadTimeoutMs)) {
+            if (isInvalidData(url)) return@withTimeoutOrNull null
+            api.load(api.fixUrl(url))?.also { response ->
+                response.tags = response.tags?.filter { it.isNotBlank() }
+            }
+        }
 
-    private suspend fun load(url: String, useCache: Boolean): Resource<LoadResponse> {
+    suspend fun load(url: String): Resource<LoadResponse> {
         return safeApiCall {
             withTimeout(getTimeout(api.loadTimeoutMs)) {
                 if (isInvalidData(url)) throw ErrorLoadingException()
                 val fixedUrl = api.fixUrl(url)
-                if (!useCache) {
-                    return@withTimeout api.load(fixedUrl)?.also { response ->
-                        response.tags = response.tags?.filter { it.isNotBlank() }
-                    } ?: throw ErrorLoadingException()
-                }
                 val lookingForHash = Pair(api.name, fixedUrl)
 
                 val cached = cache.withLock {
@@ -174,10 +174,18 @@ class APIRepository(val api: MainAPI) {
     suspend fun getMainPage(page: Int, data: com.lagradost.cloudstream3.MainPageData): Resource<List<HomePageResponse?>> =
         safeApiCall {
             withTimeout(getTimeout(api.getMainPageTimeoutMs)) {
-                api.lastHomepageRequest = unixTimeMS
-                listOf(api.getMainPage(page, MainPageRequest(data.name, data.data, data.horizontalImages)))
+                listOf(requestMainPage(page, data))
             }
         }
+
+    /** The catalog owns cancellation and reports partial failures without treating navigation as an API error. */
+    internal suspend fun fetchMainPage(page: Int, data: com.lagradost.cloudstream3.MainPageData): HomePageResponse? =
+        withTimeoutOrNull(getTimeout(api.getMainPageTimeoutMs)) { requestMainPage(page, data) }
+
+    private suspend fun requestMainPage(page: Int, data: com.lagradost.cloudstream3.MainPageData): HomePageResponse? {
+        api.lastHomepageRequest = unixTimeMS
+        return api.getMainPage(page, MainPageRequest(data.name, data.data, data.horizontalImages))
+    }
 
     // Home can display art from a completed row while siblings are still fetching.
     // Keep the existing public JVM signature and return rows in provider order.
