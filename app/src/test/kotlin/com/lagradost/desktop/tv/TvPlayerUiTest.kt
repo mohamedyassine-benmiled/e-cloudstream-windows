@@ -115,7 +115,9 @@ class TvPlayerUiTest {
         override fun stepVolume(dir: Int) { log += "volume:$dir"; hud = Hud(Icons.Volume, "${80 + dir * 5}%", 0.4f) }
         override fun toggleMute() { log += "mute"; hud = Hud(Icons.Mute, "Muted") }
         override fun restartPlayback() { log += "retry" }
-        override fun subtitlesMenu(): TvPlayerMenuData = TvPlayerMenuData("Subtitles", listOf(TvPlayerMenuOption("off", "Off", checked = true) { log += "sub:off" }), 0)
+        var subtitles: TvPlayerMenuData = TvPlayerMenuData("Subtitles", listOf(TvPlayerMenuOption("off", "Off", checked = true) { log += "sub:off" }), 0)
+        override var subtitleStatus: com.lagradost.desktop.ui.screens.player.SubtitleStatus? by mutableStateOf(null)
+        override fun subtitlesMenu(): TvPlayerMenuData = subtitles
         override fun audioMenu(): TvPlayerMenuData = TvPlayerMenuData("Audio", listOf(TvPlayerMenuOption("none", "No audio tracks yet", enabled = false)), 0)
         override fun sourcesMenu(): TvPlayerMenuData = sources
         override fun episodesMenu(): TvPlayerMenuData = TvPlayerMenuData("Episodes", emptyList(), 0)
@@ -407,5 +409,59 @@ class TvPlayerUiTest {
         frames(2)
         assertEquals(listOf("skip"), host.log, "when the countdown ends the segment is skipped")
         assertNull(host.activeStamp)
+    }
+
+    @Test
+    fun subtitleMenuStaysOpenWhileTheChosenSubtitleLoadsShowsTheTickOrAClearError() {
+        val host = FakeHost()
+        fun menu(note: String?, hint: String?, checked: Boolean) = TvPlayerMenuData(
+            "Subtitles",
+            listOf(
+                TvPlayerMenuOption("off", "Off", checked = !checked) { host.log += "sub:off" },
+                TvPlayerMenuOption("sub0", "English 1", hint, checked = checked) { host.log += "sub:1" },
+            ),
+            1, note,
+        )
+        host.subtitles = menu(note = null, hint = "en", checked = false)
+        start(host)
+        ui.showBar()
+        ui.openMenu(com.lagradost.desktop.tv.TvPlayerButton.Subtitles)
+        frames(2)
+        // move to English 1 and choose it: the list stays open (its pick runs, the cursor stays on the line)
+        ui.cursor.focus("pm:1", "sub0")
+        ui.pickMenu(1)
+        frames(2)
+        assertEquals("sub:1", host.log.last(), "OK on a subtitle chooses it")
+        assertTrue(ui.menu != null, "the subtitle list stays open to show how the choice is going")
+        assertEquals("sub0", ui.cursor.item, "the cursor stays on the chosen line")
+
+        // the player reports the subtitle loading: the line says Loading… and the note under the title says what is loading
+        compose.runOnIdle {
+            host.subtitles = menu(note = "Loading subtitles · English 1", hint = "Loading…", checked = false)
+            host.subtitleStatus = com.lagradost.desktop.ui.screens.player.SubtitleStatus(com.lagradost.desktop.player.SubtitleLoadState.Loading, "Loading subtitles · English 1")
+        }
+        frames(3)
+        assertEquals("Loading…", ui.menu?.options?.get(1)?.hint, "the chosen line shows Loading…")
+        assertEquals("Loading subtitles · English 1", ui.menu?.note)
+        compose.onNodeWithTag("tv-player-menu-note").assertExists()
+
+        // loaded: the tick is on the chosen line and there is no loading note any more
+        compose.runOnIdle {
+            host.subtitles = menu(note = null, hint = "en", checked = true)
+            host.subtitleStatus = com.lagradost.desktop.ui.screens.player.SubtitleStatus(com.lagradost.desktop.player.SubtitleLoadState.Loaded, "Subtitles on · English 1")
+        }
+        frames(3)
+        assertTrue(ui.menu?.options?.get(1)?.checked == true, "the chosen line has the tick when the subtitle is on")
+        assertNull(ui.menu?.note, "no loading note once the subtitle is on")
+
+        // failed: the line and the note say clearly that it could not be loaded
+        compose.runOnIdle {
+            host.subtitles = menu(note = "Couldn't load subtitles · English 1", hint = "Couldn't load this subtitle", checked = true)
+            host.subtitleStatus = com.lagradost.desktop.ui.screens.player.SubtitleStatus(com.lagradost.desktop.player.SubtitleLoadState.Failed, "Couldn't load subtitles · English 1")
+        }
+        frames(3)
+        assertEquals("Couldn't load this subtitle", ui.menu?.options?.get(1)?.hint)
+        assertTrue(ui.menu?.note?.contains("Couldn't load") == true, "a clear error is shown in the subtitle list")
+        compose.onNodeWithTag("tv-player-menu-note").assertExists()
     }
 }

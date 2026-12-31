@@ -65,8 +65,8 @@ internal class TvPlayerMenuOption(
     val id: String, val label: String, val hint: String? = null, val checked: Boolean = false, val enabled: Boolean = true, val pick: () -> Unit = {},
 )
 
-/** A menu of the player: its title, its lines and the line of what is playing or chosen now */
-internal class TvPlayerMenuData(val title: String, val options: List<TvPlayerMenuOption>, val currentIndex: Int)
+/** A menu of the player: its title, its lines, the line of what is playing or chosen now and a note under the title (loading, an error) */
+internal class TvPlayerMenuData(val title: String, val options: List<TvPlayerMenuOption>, val currentIndex: Int, val note: String? = null)
 
 /** What a remote does on a player menu: the lines are keyed by the options' own ids, and it starts on the playing/chosen line */
 internal object TvPlayerMenus {
@@ -101,6 +101,8 @@ internal interface TvPlayerHost {
     val hasChannels: Boolean
     /** Changes when another episode or source plays: a seek preview of the old one is dropped */
     val mediaKey: Any?
+    /** The subtitle the player is loading / has loaded / could not load (the subtitle menu shows it and refreshes as it changes) */
+    val subtitleStatus: SubtitleStatus? get() = null
     fun clearHud(h: Hud)
     fun showHud(glyph: String, text: String, fraction: Float? = null)
     fun leave()
@@ -288,11 +290,33 @@ internal class TvPlayerUi(val host: TvPlayerHost, private val scope: CoroutineSc
         }
     }
 
+    /** Rebuilds the open subtitle menu (the player reported a subtitle loading, loaded or failed) keeping the cursor on the same line */
+    fun refreshMenu() {
+        if (menu == null || menuButtonOf != TvPlayerButton.Subtitles) return
+        val data = host.subtitlesMenu()
+        val keep = cursor.item
+        menu = data
+        cursor.sync(TvPlayerMenus.lines(data.options))
+        val at = TvPlayerMenus.indexOf(data.options, keep)
+        if (at >= 0) cursor.focus("pm:$at", keep)
+        else {
+            val start = TvPlayerMenus.startIndex(data.options, data.currentIndex)
+            cursor.focus("pm:$start", data.options.getOrNull(start)?.id)
+        }
+    }
+
     fun pickMenu(index: Int) {
         val m = menu ?: return
         val item = m.options.getOrNull(index) ?: return
         if (!item.enabled) return
         val fromEpisodes = menuButtonOf == TvPlayerButton.Episodes
+        // subtitles: the list stays open, the chosen line shows Loading…, then the tick (or the error the player reports)
+        if (menuButtonOf == TvPlayerButton.Subtitles) {
+            item.pick()
+            refreshMenu()
+            activity++
+            return
+        }
         // a chosen item closes the list and does its work; the bar keeps the focus unless it started another episode
         menu = null
         item.pick()

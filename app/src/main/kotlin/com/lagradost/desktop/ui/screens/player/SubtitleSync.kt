@@ -236,7 +236,7 @@ object SubtitleSync {
         val text = when {
             source.startsWith("http://") || source.startsWith("https://") -> com.lagradost.cloudstream3.app.get(source).text
             source.startsWith("memory://") -> source.removePrefix("memory://")
-            else -> java.io.File(source.removePrefix("file:///").removePrefix("file://")).takeIf { it.isFile }?.readText(Charsets.ISO_8859_1)
+            else -> java.io.File(com.lagradost.desktop.player.MediaPath.normalise(source.removePrefix("file:///").removePrefix("file://"))).takeIf { it.isFile }?.readText(Charsets.ISO_8859_1)
         } ?: return null
         return parseCues(text)
     }

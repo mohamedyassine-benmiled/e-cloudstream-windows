@@ -65,7 +65,8 @@ object AndroidRuntime {
     }
 
     fun init(dataDir: File = System.getProperty("cloudstream.data")?.let { File(it) } ?: defaultDataDir()) {
-        this.dataDir = dataDir.absoluteFile
+        // absolute and normalised (no ".." or "."): saved paths and the paths the player reports must have one spelling
+        this.dataDir = runCatching { dataDir.toPath().toAbsolutePath().normalize().toFile() }.getOrDefault(dataDir.absoluteFile)
         this.dataDir.mkdirs()
         this.externalStorageDir = File(this.dataDir, "storage").also { it.mkdirs() }
         val prefsDir = File(this.dataDir, "shared_prefs")

@@ -384,22 +384,27 @@ open class MpvPlayer internal constructor(
             }
         }
 
+        /** The files of the subtitle tracks mpv has, as [MediaPath.key]s so ".." and mixed slashes or case compare equal */
         internal fun existingSubtitleFiles(getProperty: (String) -> String?): MutableSet<String> =
             readMpvTracks(getProperty).asSequence()
                 .filter { it.type == "sub" }
                 .mapNotNull { it.externalFile }
+                .map { MediaPath.key(it) }
                 .toMutableSet()
 
         /**
          * Reverse-scans `track-list` from the tail to locate the most recently added subtitle track matching [file].
          * Reads only `type`, `external-filename` (for sub tracks), and `id` on the first match, making the common append case O(1).
+         * The file mpv reports is compared as a local path ([MediaPath.same]): normalised and case-insensitive on Windows, URLs unchanged.
          */
         internal fun findAddedSubtitleTrackId(file: String, getProperty: (String) -> String?): Int? {
             val count = getProperty("track-list/count")?.toIntOrNull() ?: return null
+            val wanted = MediaPath.key(file)
             for (i in count - 1 downTo 0) {
                 val p = "track-list/$i/"
                 if (getProperty(p + "type") != "sub") continue
-                if (getProperty(p + "external-filename") != file) continue
+                val reported = getProperty(p + "external-filename") ?: continue
+                if (MediaPath.key(reported) != wanted) continue
                 return getProperty(p + "id")?.toIntOrNull()
             }
             return null
@@ -413,7 +418,8 @@ open class MpvPlayer internal constructor(
             subAdd: (String) -> Int,
             onFailure: (Int) -> Unit = {},
         ): Boolean {
-            if (file in existingFiles) return false
+            val key = MediaPath.key(file)
+            if (key in existingFiles) return false
             val rc = subAdd(file)
             if (rc < 0) {
                 onFailure(rc)
@@ -422,7 +428,7 @@ open class MpvPlayer internal constructor(
             val trackId = findAddedSubtitleTrackId(file, getProperty)
             if (trackId != null) {
                 streamSubtitleTracks.add(trackId)
-                existingFiles.add(file)
+                existingFiles.add(key)
                 return true
             }
             onFailure(rc)
@@ -2831,7 +2837,8 @@ open class MpvPlayer internal constructor(
             if (generation != fileGeneration) return null // another file is playing now
             if (result < 0) { externalTracks[sub.getId()] = -1; externalFailedAt[sub.getId()] = System.currentTimeMillis(); return null }
             val taken = externalTracks.values.toSet()
-            val track = tracks().lastOrNull { it.type == "sub" && it.external && it.externalFile == url && it.id !in taken } ?: run {
+            // the path mpv reports is the cleaned one: compare local paths normalised (and case-insensitively on Windows), URLs as they are
+            val track = tracks().lastOrNull { it.type == "sub" && it.external && it.externalFile != null && MediaPath.same(it.externalFile, url) && it.id !in taken } ?: run {
                 externalTracks[sub.getId()] = -1
                 externalFailedAt[sub.getId()] = System.currentTimeMillis()
                 return null
@@ -3368,7 +3375,7 @@ open class MpvPlayer internal constructor(
                 "audio" -> {
                     val channels = getMpvPropertyString("track-list/$i/demux-channel-count")?.toIntOrNull()
                     val extFile = getMpvPropertyString("track-list/$i/external-filename")
-                    val meta = extFile?.let { currentOnDemandAudioMeta[it] }
+                    val meta = extFile?.let { f -> currentOnDemandAudioMeta[f] ?: currentOnDemandAudioMeta.entries.firstOrNull { MediaPath.same(it.key, f) }?.value }
                     val resolvedLang = lang ?: meta?.language
                     val resolvedTitle = title ?: meta?.label ?: meta?.language
                     val track = AudioTrack(id, resolvedTitle, resolvedLang, codec, channels, i)

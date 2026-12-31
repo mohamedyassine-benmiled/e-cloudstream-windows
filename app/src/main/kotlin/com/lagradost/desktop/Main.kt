@@ -56,9 +56,9 @@ internal fun resolveStartupInstance(
 
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 fun main(args: Array<String>) {
-    // an empty -Dcloudstream.data= is no data folder: File("") is the folder the app was started from, and the app then wrote its whole profile
-    // there (seen in a test run) and "Reset app" would delete in it. Every reader of the property falls back to the normal folder once it is gone
-    if (System.getProperty("cloudstream.data")?.isBlank() == true) System.clearProperty("cloudstream.data")
+    // an empty -Dcloudstream.data= is no data folder (cleared); folders with ".." or mixed slashes are made absolute and normalised once, here,
+    // before any reader sees them (a data folder `...\app\..\data` broke the comparison of saved subtitle paths with what the player reports)
+    com.lagradost.desktop.platform.AppPaths.normaliseStartupProperties()
     com.lagradost.desktop.tv.TvMode.readArguments(args)
     // Java2D starts a Direct3D 9 pipeline of its own for every AWT window. Skia draws this app's window itself, so it is not needed, and creating that
     // device is a known cause of the whole screen flickering for a moment when a Java window opens on a PC with an old graphics driver. Must be set

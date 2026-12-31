@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.ui.player.CSPlayerLoading
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.core.Navigator
+import com.lagradost.desktop.player.SubtitleLoadState
 import com.lagradost.desktop.tv.TvInput
 import com.lagradost.desktop.tv.TvLayer
 import com.lagradost.desktop.tv.TvPlayerButton
@@ -90,17 +91,35 @@ internal class SessionTvPlayerHost(private val s: PlayerSession) : TvPlayerHost 
     override fun toggleMute() = s.toggleMute()
     override fun restartPlayback() = s.restartPlayback()
 
+    override val subtitleStatus: SubtitleStatus? get() = s.subtitleStatus
+
     override fun subtitlesMenu(): TvPlayerMenuData {
         val current = runCatching { s.currentSubtitle() }.getOrNull()
+        val status = s.subtitleStatus
+        val loading = status?.state == SubtitleLoadState.Loading
+        val failed = status?.state == SubtitleLoadState.Failed
         val list = buildList {
-            add(TvPlayerMenuOption("off", "Off", checked = current == null) { s.selectSubtitle(null) })
+            add(TvPlayerMenuOption("off", "Off", if (loading && current == null) "Loading…" else null, checked = current == null) { s.selectSubtitle(null) })
             runCatching { s.subtitles() }.getOrDefault(emptyList()).forEachIndexed { i, sub ->
                 val name = runCatching { sub.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: sub.originalName.ifBlank { "Subtitle ${i + 1}" }
                 val sel = current != null && runCatching { current.getId() == sub.getId() }.getOrDefault(false)
-                add(TvPlayerMenuOption("sub$i", name + if (sub.nameSuffix.isNotBlank()) " · ${sub.nameSuffix}" else "", sub.languageCode, checked = sel) { s.selectSubtitle(sub) })
+                // the status text names the subtitle it is about ("Loading subtitles · Name", "Subtitles on · Name", "Couldn't load subtitles · Name")
+                val mine = status != null && (runCatching { status.text.contains(name.trim().lineSequence().first()) }.getOrDefault(false) || (loading && sel) || (failed && sel))
+                val hint = when {
+                    status == null || !mine -> sub.languageCode
+                    loading -> "Loading…"
+                    failed -> "Couldn't load this subtitle"
+                    else -> sub.languageCode
+                }
+                add(TvPlayerMenuOption("sub$i", name + if (sub.nameSuffix.isNotBlank()) " · ${sub.nameSuffix}" else "", hint, checked = sel) { s.selectSubtitle(sub) })
             }
         }
-        return TvPlayerMenuData("Subtitles", list, list.indexOfFirst { it.checked })
+        val note = when {
+            loading -> status?.text?.takeIf { it.isNotBlank() } ?: "Loading subtitles…"
+            failed -> status?.text?.takeIf { it.isNotBlank() } ?: "Couldn't load the subtitles"
+            else -> null
+        }
+        return TvPlayerMenuData("Subtitles", list, list.indexOfFirst { it.checked }, note)
     }
 
     override fun audioMenu(): TvPlayerMenuData {
@@ -168,6 +187,9 @@ internal fun TvPlayerOverlayUi(ui: TvPlayerUi, host: TvPlayerHost, modifier: Mod
     LaunchedEffect(stamp) { ui.onStampChanged(stamp) }
     // another episode or source: a pending seek preview of the old one is dropped
     LaunchedEffect(host.mediaKey) { ui.onMediaChanged() }
+    // the player reported the chosen subtitle loading, loaded or failed: the open subtitle menu shows it at once (Loading…, the tick, the error)
+    val subtitleStatus = host.subtitleStatus
+    LaunchedEffect(subtitleStatus) { if (ui.menu != null) ui.refreshMenu() }
 
     // the controls go away after a few seconds without a key while the video plays (not while paused, in a menu or seeking)
     val playing = host.showsPause
@@ -299,6 +321,13 @@ internal fun TvPlayerOverlayUi(ui: TvPlayerUi, host: TvPlayerHost, modifier: Mod
                             .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(12.dp)).padding(vertical = 8.dp).testTag("tv-player-menu"),
                     ) {
                         TvText(openMenu.title, size = 15f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp))
+                        openMenu.note?.takeIf { it.isNotBlank() }?.let { note ->
+                            val error = host.subtitleStatus?.state == SubtitleLoadState.Failed
+                            TvText(
+                                note, size = 12f, color = if (error) Color(0xFFFFB74D) else c.textSecondary, maxLines = 2,
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp).testTag("tv-player-menu-note"),
+                            )
+                        }
                         if (options.isEmpty()) TvText("Nothing to choose here yet", size = 13f, color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
                         LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().height(if (options.size <= 4) (44 * options.size.coerceAtLeast(1)).dp else 220.dp)) {
                             itemsIndexed(options, key = { _, it -> it.id }) { index, item ->

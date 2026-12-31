@@ -24,13 +24,13 @@ object DataKeep {
 
     private val explicit: Boolean get() = System.getProperty("cloudstream.data") != null
 
-    /** `-Dcloudstream.keep=<folder>` names another place (the tests) */
+    /** `-Dcloudstream.keep=<folder>` names another place (the tests); always absolute and normalised */
     internal val folder: File?
         get() {
-            System.getProperty("cloudstream.keep")?.let { return File(it) }
+            System.getProperty("cloudstream.keep")?.takeIf { it.isNotBlank() }?.let { return File(AppPaths.normalise(it)) }
             val base = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }?.let { File(it) }
                 ?: File(System.getProperty("user.home"), if (System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")) "AppData/Local" else ".local/share")
-            return File(base, "CloudStream-keep")
+            return File(AppPaths.normalise(File(base, "CloudStream-keep").path))
         }
 
     private fun versionOf(keep: File): String? = runCatching { File(keep, "version.txt").readText().trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
