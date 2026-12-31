@@ -1747,7 +1747,9 @@ fun patchLinuxLauncherOptions(root: File) {
         val text = launcher.readText()
         if (text.startsWith("#!") && !text.contains(option)) {
             val lines = text.lines().toMutableList()
-            lines.add(1, "JAVA_TOOL_OPTIONS=\"\${'$'}{JAVA_TOOL_OPTIONS:+${'$'}JAVA_TOOL_OPTIONS }$option\"; export JAVA_TOOL_OPTIONS")
+            // written with a plain dollar variable: the old escaped form put a backslash before the dollar into the shell script
+            val dollar = "$"
+            lines.add(1, "JAVA_TOOL_OPTIONS=\"${dollar}{JAVA_TOOL_OPTIONS:+${dollar}JAVA_TOOL_OPTIONS }$option\"; export JAVA_TOOL_OPTIONS")
             launcher.writeText(lines.joinToString("\n"))
             launcher.setExecutable(true, false)
         }
@@ -2304,3 +2306,4 @@ tasks.register<JavaExec>("runEmbedProto") {
     jvmArgs((project.findProperty("jvm") as String?)?.split(" ")?.filter { it.isNotBlank() } ?: emptyList<String>())
     args = (project.findProperty("args") as String?)?.split(" ")?.filter { it.isNotBlank() } ?: emptyList()
 }
+

@@ -2,6 +2,7 @@ package com.lagradost.desktop.platform
 
 import java.io.File
 import kotlin.test.Test
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -24,6 +25,14 @@ class LinuxLauncherOptionsTest {
         assertTrue(build.contains("fun patchLinuxLauncherOptions(root: File)"), "linuxImage patches the launcher options")
         assertTrue(build.contains("java-options=\$option"), "a jpackage cfg gets the option as a java-options line")
         assertTrue(build.contains("JAVA_TOOL_OPTIONS="), "the Linux launcher script exports JAVA_TOOL_OPTIONS (read by every java launcher)")
+        // the line written into bin/CloudStream must be real shell: the old form had a backslash before the dollar ("\${'$'}{JAVA_TOOL_OPTIONS..."),
+        // which bash rejects (bad substitution) or which exports a literal backslash. It is built with a plain dollar variable now.
+        assertTrue(build.contains("val dollar = \"${'$'}\""), "the launcher line is written with a plain dollar variable")
+        assertFalse(build.contains("\\${'$'}{JAVA_TOOL_OPTIONS"), "no backslash before the dollar template: the generated line must be valid shell")
+        assertTrue(
+            build.contains("JAVA_TOOL_OPTIONS=\\\"${'$'}{dollar}{JAVA_TOOL_OPTIONS:+${'$'}{dollar}JAVA_TOOL_OPTIONS }${'$'}option\\\"; export JAVA_TOOL_OPTIONS"),
+            "the generated line is JAVA_TOOL_OPTIONS=\"\${JAVA_TOOL_OPTIONS:+\$JAVA_TOOL_OPTIONS }<option>\"; export JAVA_TOOL_OPTIONS",
+        )
         assertTrue(build.contains("patchLinuxLauncherOptions(root)"), "linuxImage calls the patcher on the staged app image")
         // the AppImage AppRun exports it too (covers AppImage even without the patched script)
         assertTrue(build.contains("export JAVA_TOOL_OPTIONS"), "AppRun exports JAVA_TOOL_OPTIONS")
