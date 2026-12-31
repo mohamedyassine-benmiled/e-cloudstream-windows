@@ -278,6 +278,7 @@ fun main(args: Array<String>) {
         com.lagradost.desktop.notify.UpdateNotices.unread
         com.lagradost.desktop.ui.screens.home.HomeLayout.mixed()
         com.lagradost.desktop.tmdb.Tmdb.matchVersion
+        com.lagradost.desktop.core.GlobalState.warm()
         // A deep link on the command line is handled on the EDT like an intent
         args.firstOrNull(isLink)?.let { NativeLinks.open(it) }
     }
@@ -306,6 +307,8 @@ fun main(args: Array<String>) {
 private object UiExceptionHandlerFactory : androidx.compose.ui.window.WindowExceptionHandlerFactory {
     override fun exceptionHandler(window: java.awt.Window) = androidx.compose.ui.window.WindowExceptionHandler { throwable ->
         android.util.Log.e("UI", "Uncaught exception in the window", throwable)
+        // TV mode: the page in front failed; the shell shows an error page with Reload and Home the remote can use (the window stays up)
+        if (com.lagradost.desktop.tv.TvMode.active) runCatching { com.lagradost.desktop.ui.tv.TvErrors.report(throwable) }
         com.lagradost.cloudstream3.mvvm.logError(throwable)
         noteFailure(throwable)
     }

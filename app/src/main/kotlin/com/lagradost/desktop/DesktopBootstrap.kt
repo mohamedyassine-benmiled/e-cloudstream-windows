@@ -196,6 +196,8 @@ object DesktopBootstrap {
         com.lagradost.desktop.isolate.ExtensionKeyRegistry.install()
         // Windows Hello availability requires a PowerShell run on Windows: warm it in the background only when app lock is enabled.
         maybeWarmWindowsHello(AndroidRuntime.context)
+        // the global Compose states (IPTV, TV shell, navigation) exist before the first composition: background threads touch them too
+        com.lagradost.desktop.core.GlobalState.warm()
         // work the window's thread would otherwise do the first time a page needs it, and Chromium when the last run needed it
         Warmups.start()
     }
@@ -229,6 +231,7 @@ object DesktopBootstrap {
         act.getWindow().attachToWindow()
         activity = act
         CommonActivity.setActivityInstance(act)
+        com.lagradost.desktop.core.GlobalState.warm()
         return act
     }
 

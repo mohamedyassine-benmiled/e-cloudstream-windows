@@ -112,6 +112,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
 
         internal const val COMPACT_MAX_BYTES = 64L * 1024L
         internal const val COMPACT_MAX_RECORDS = 200
+        private const val RETRY_WRITE_MS = 600L
 
         private val writer = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "shared-prefs-writer").also { it.isDaemon = false }
@@ -385,17 +386,37 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         /** Runs [block] with [file]'s per-file lock held across threads and processes (when the OS lock cannot be had it runs with the in-process lock) */
         fun <T> withFileLock(file: File, block: () -> T): T = withFileLock(file, lockKeyFor(file), block)
 
+        /** How long a preference file lock waits for another thread or process before giving up (the write stays pending and is retried) */
+        internal const val LOCK_WAIT_MS = 1_500L
+
         internal fun <T> withFileLock(file: File, lockKey: String, block: () -> T): T = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier {
             val processFileLock = fileLockFor(lockKey)
-            processFileLock.lock()
+            // bounded: an unbounded lock() let one held lock (another process, a hung worker) block the single prefs writer for every store,
+            // so a new login or watched position never reached the disk until the app was closed
+            if (!processFileLock.tryLock(LOCK_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                throw IOException("preferences file is busy: ${file.name}")
+            }
             var channel: FileChannel? = null
             var held: java.nio.channels.FileLock? = null
             try {
+                var lockUnsupported = false
                 try {
                     val lockFile = lockFileFor(file)
                     lockFile.parentFile?.mkdirs()
                     channel = FileChannel.open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
-                    held = channel.lock()
+                    val deadline = System.currentTimeMillis() + LOCK_WAIT_MS
+                    while (true) {
+                        held = try { channel.tryLock() } catch (e: java.nio.channels.OverlappingFileLockException) { null } catch (_: IOException) {
+                            // the file system does not lock files (or the lock file cannot be used): run with the in-process lock only
+                            lockUnsupported = true
+                            null
+                        }
+                        if (held != null || lockUnsupported) break
+                        if (System.currentTimeMillis() >= deadline) throw IOException("preferences file is locked by another process: ${file.name}")
+                        try { Thread.sleep(20) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); throw IOException("interrupted waiting for ${file.name}") }
+                    }
+                } catch (e: IOException) {
+                    throw e
                 } catch (_: Throwable) {
                 }
                 block()
@@ -999,12 +1020,13 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             android.util.Log.e("SharedPreferences", "Failed to write ${file.name}: ${t.message}")
         }
         if (!written) {
-            // keep the changes for the next try
+            // keep the changes for the next try and come back to them by ourselves (the lock may have been held by another process)
             lock.write {
                 if (delta.clear) pendingClear = true
                 for ((k, v) in delta.put) if (!pendingDel.contains(k) && !pendingPut.containsKey(k)) pendingPut[k] = v
                 for (k in delta.del) if (!pendingPut.containsKey(k)) pendingDel.add(k)
             }
+            scheduleWrite(RETRY_WRITE_MS)
         }
         if (changedByOthers.isNotEmpty()) externalMutationEpoch.incrementAndGet()
         notifyListeners(changedByOthers)
@@ -1071,10 +1093,10 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         notifyListeners(changed)
     }
 
-    private fun scheduleWrite() {
+    private fun scheduleWrite(delayMs: Long = 250L) {
         synchronized(this) {
             pendingWrite?.cancel(false)
-            pendingWrite = writer.schedule({ writeToDiskIfDirty() }, 250, TimeUnit.MILLISECONDS)
+            pendingWrite = writer.schedule({ writeToDiskIfDirty() }, delayMs, TimeUnit.MILLISECONDS)
         }
     }
 

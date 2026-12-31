@@ -32,6 +32,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
@@ -154,6 +157,22 @@ fun TvShell() {
         if (route is Route.Player || route is Route.Setup) TvNav.leave()
     }
     val pageActive = !navFocused && !overlayOpen && !dialogsOpen && !isPlayer && !isSetup
+    // a page that failed while it was drawn: an error page with Reload and Home takes its place (the remote still works)
+    val pageError = com.lagradost.desktop.ui.tv.TvErrors.forEntry(entry.id)
+    val showError = pageError != null && !isPlayer && !isSetup
+    var errorReload by remember { mutableStateOf(0) }
+    val errorCursor = remember(entry.id) { com.lagradost.desktop.tv.TvCursor() }
+    androidx.compose.runtime.SideEffect { com.lagradost.desktop.ui.tv.TvErrors.entryId = entry.id }
+    LaunchedEffect(showError) { if (showError) com.lagradost.desktop.ui.fluent.InputMode.keyboard = true }
+    val reloadError: () -> Unit = {
+        errorReload++
+        com.lagradost.desktop.ui.tv.TvErrors.clear()
+        runCatching { Navigator.retryCurrent() }
+    }
+    val goHomeFromError: () -> Unit = {
+        com.lagradost.desktop.ui.tv.TvErrors.clear()
+        Navigator.goTab(Tab.Home)
+    }
 
     Box(Modifier.fillMaxSize().background(if (isPlayer) Color.Black else c.bg)) {
         if (isPlayer || isSetup) {
@@ -163,8 +182,12 @@ fun TvShell() {
                 Column(Modifier.fillMaxSize()) {
                     TvNavBar()
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                        key(entry.id) {
-                            CompositionLocalProvider(LocalTvPageActive provides pageActive) { TvPageBody(entry) }
+                        if (showError) {
+                            TvErrorPage(pageError!!, errorCursor, pageActive, onReload = reloadError, onHome = goHomeFromError)
+                        } else {
+                            key(entry.id, errorReload) {
+                                CompositionLocalProvider(LocalTvPageActive provides pageActive) { TvPageBody(entry) }
+                            }
                         }
                     }
                 }
@@ -183,6 +206,17 @@ fun TvShell() {
     }
 
     if (!isPlayer && !isSetup) {
+        if (showError) TvLayer(TvInput.PAGE, enabled = pageActive) { press ->
+            when (press.key) {
+                TvKey.Left, TvKey.Right -> { errorCursor.move(press.key.move!!); true }
+                TvKey.Up -> { if (press.key.move == TvMove.Up && errorCursor.rowIndex == 0) { TvNav.focus(tvNavSelected()); true } else false }
+                TvKey.Ok -> {
+                    if (errorCursor.item == "reload") reloadError() else goHomeFromError()
+                    true
+                }
+                else -> false
+            }
+        }
         TvLayer(TvInput.SHELL) { press ->
             if (TvNav.focused && press.key != TvKey.Back) {
                 when (press.key) {
@@ -195,6 +229,36 @@ fun TvShell() {
             } else when (press.key) {
                 TvKey.Back -> { handleTvBack(); true }
                 else -> false
+            }
+        }
+    }
+}
+
+/** The error page of TV mode: the page in front failed; Reload composes it again (and calls its retry handler), Home goes back to Home */
+@Composable
+internal fun TvErrorPage(error: TvErrors.PageError, cursor: com.lagradost.desktop.tv.TvCursor, active: Boolean, onReload: () -> Unit, onHome: () -> Unit) {
+    val c = Fluent.colors
+    val ids = remember { listOf("reload", "home") }
+    androidx.compose.runtime.SideEffect { cursor.sync(listOf(com.lagradost.desktop.tv.TvLine("error", ids))) }
+    Box(Modifier.fillMaxSize().testTag("tv-error-page"), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp), modifier = Modifier.padding(horizontal = TvGutter)) {
+            TvText(error.title, size = 24f, heading = true, weight = FontWeight.Bold, maxLines = 2)
+            TvText(error.detail, size = 13f, color = c.textSecondary, maxLines = 3)
+            Row(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(14.dp)) {
+                for ((id, label) in listOf("reload" to "Reload", "home" to "Home")) {
+                    val focused by remember(cursor, id, active) { derivedStateOf { active && cursor.isAt("error", id) } }
+                    val primary = id == "reload"
+                    Box(
+                        Modifier.height(44.dp).width(180.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.04f).clip(RoundedCornerShape(8.dp))
+                            .background(if (primary) (if (focused) c.button else c.button.copy(alpha = 0.8f)) else if (focused) Color(0xFF3A3A3A) else c.card)
+                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus("error", id); if (primary) onReload() else onHome() }
+                            .semantics { selected = focused }
+                            .testTag("tv-error-$id"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TvText(label, size = 15f, weight = FontWeight.SemiBold, color = if (primary) c.onButton else Color.White, maxLines = 1, softWrap = false)
+                    }
+                }
             }
         }
     }

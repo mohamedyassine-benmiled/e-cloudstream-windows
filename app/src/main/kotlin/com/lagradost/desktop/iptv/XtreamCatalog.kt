@@ -1,8 +1,8 @@
 package com.lagradost.desktop.iptv
 
 import android.util.Log
-import androidx.compose.runtime.mutableStateMapOf
 import com.lagradost.desktop.runtime.AndroidRuntime
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -333,8 +333,18 @@ internal object XtreamLists {
     /** How long one category request of that fallback may take */
     internal var categorySeconds: Long = 60
 
-    /** Titles read so far of the lists being read now, by "playlist/kind" (Settings shows it) */
-    val progress = mutableStateMapOf<String, Int>()
+    /**
+     * Titles read so far of the lists being read now, by "playlist/kind" (Settings collects [progressFlow]).
+     *
+     * A StateFlow, not Compose snapshot state: the reads run on IO threads and update it while the UI composes, and snapshot state created or
+     * changed on a background thread inside a running composition is what crashed the playlist card ("Reading a state that was created after
+     * the snapshot was taken"). [progress] is the plain map of the moment for callers that just read it.
+     */
+    private val progressState = kotlinx.coroutines.flow.MutableStateFlow<Map<String, Int>>(emptyMap())
+    val progressFlow: kotlinx.coroutines.flow.StateFlow<Map<String, Int>> get() = progressState
+    val progress: Map<String, Int> get() = progressState.value
+    private fun setProgress(k: String, n: Int) { progressState.update { it + (k to n) } }
+    private fun removeProgress(k: String) { progressState.update { it - k } }
 
     // not the scope of who asks: leaving Home while a long list is read must not throw away what is already here
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -402,7 +412,7 @@ internal object XtreamLists {
             } finally {
                 // (a read of an old revision must not wipe the progress of the one that took its place; a removed playlist keeps none, even if
                 // the read set its progress just after the removal cleared it)
-                if (IptvPlaylists.isCurrent(p.id, rev) || IptvPlaylists.find(p.id) == null) progress.remove(k)
+                if (IptvPlaylists.isCurrent(p.id, rev) || IptvPlaylists.find(p.id) == null) removeProgress(k)
                 synchronized(running) { running.remove(run) }
             }
         }.also { running[run] = it }
@@ -413,7 +423,7 @@ internal object XtreamLists {
         val stillWanted = { IptvPlaylists.isCurrent(p.id, rev) }
         currentCoroutineContext().ensureActive()
         if (!stillWanted()) throw CancellationException("The playlist changed")
-        progress[k] = 0
+        setProgress(k, 0)
         // without the names of the categories the titles are still worth showing
         val categories = try { Xtream.categories(p, kind.categories) } catch (e: XtreamException) {
             if (e.problem != XtreamProblem.ServerError && e.problem != XtreamProblem.NotXtream) throw e
@@ -422,7 +432,7 @@ internal object XtreamLists {
         val fields = setOf(kind.idField, "name", "title", kind.pictureField, "category_id", "container_extension", "rating", "year", "releaseDate", "release_date", "added", "last_modified")
         val at = System.currentTimeMillis()
         val target = File(folder(p.id), "${kind.name}-$at.list")
-        suspend fun file(produce: suspend ((Map<String, String>) -> Unit) -> Unit) = XtreamCatalog.write(target, kind, categories, at, { progress[k] = it }, produce)
+        suspend fun file(produce: suspend ((Map<String, String>) -> Unit) -> Unit) = XtreamCatalog.write(target, kind, categories, at, { setProgress(k, it) }, produce)
         val list = try {
             file { row -> Xtream.call(p, mapOf("action" to kind.list), seconds = wholeListSeconds) { Xtream.readRows(it, fields, row) } }
         } catch (e: XtreamException) {
@@ -506,7 +516,7 @@ internal object XtreamLists {
             XtreamKind.entries.forEach { kind -> running.remove("${key(id, kind)}@$oldRev")?.let { jobs += kind to it } }
         }
         jobs.forEach { it.second.cancel() }
-        jobs.forEach { progress.remove(key(id, it.first)) }
+        jobs.forEach { removeProgress(key(id, it.first)) }
         synchronized(lock) {
             XtreamKind.entries.forEach { kind -> open[key(id, kind)]?.takeIf { it.rev == oldRev }?.rev = newRev }
         }
@@ -514,7 +524,7 @@ internal object XtreamLists {
     }
 
     fun forget(id: String) {
-        progress.keys.removeIf { it.startsWith("$id/") }
+        progressState.update { m -> m.filterKeys { !it.startsWith("$id/") } }
         val jobs = ArrayList<Deferred<XtreamCatalog>>()
         synchronized(running) { running.keys.filter { it.startsWith("$id/") }.forEach { running.remove(it)?.let(jobs::add) } }
         jobs.forEach { it.cancel() }

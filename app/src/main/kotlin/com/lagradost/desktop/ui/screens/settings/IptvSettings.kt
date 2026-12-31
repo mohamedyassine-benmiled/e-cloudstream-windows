@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -194,6 +195,8 @@ private fun AddPlaylistCard(initialFocus: FocusRequester?, startOnXtream: Boolea
 private fun PlaylistCard(p: IptvPlaylist) {
     val c = Fluent.colors
     val scope = rememberCoroutineScope()
+    // the reads run on IO threads: their progress is a StateFlow collected here (not snapshot state made on a background thread)
+    val readProgress by XtreamLists.progressFlow.collectAsState()
     var busy by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
     fun refresh() {
@@ -218,7 +221,7 @@ private fun PlaylistCard(p: IptvPlaylist) {
                 p.account?.summary()?.let { FText(it, style = Fluent.type.caption, color = c.textSecondary, maxLines = 2, translate = false) }
                 for (kind in XtreamKind.entries) {
                     val some = if (kind == XtreamKind.Movies) p.movies != false else p.series != false
-                    val n = XtreamLists.progress[XtreamLists.key(p.id, kind)]?.takeIf { some } ?: continue
+                    val n = readProgress[XtreamLists.key(p.id, kind)]?.takeIf { some } ?: continue
                     FText(
                         Tr.f(if (kind == XtreamKind.Movies) "Reading movies… {0} titles" else "Reading series… {0} titles", n),
                         style = Fluent.type.caption, color = c.accent, maxLines = 1,

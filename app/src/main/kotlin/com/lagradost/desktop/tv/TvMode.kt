@@ -39,29 +39,31 @@ object TvMode {
     /** The command line, a property or the environment decided for this run (Settings says so) */
     val decidedAtStart: Boolean get() = forced != null
 
+    /** Compose state may be written from any thread only inside a snapshot of its own (a second start asks for TV mode from the IPC thread) */
+    private fun edit(block: () -> Unit) {
+        androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot(block)
+    }
+
     /** Reads the command line; the setting follows in [load], once the preferences exist */
     fun readArguments(args: Array<String>) {
-        forced = forcedBy(args, System.getProperty(PROPERTY), System.getenv(ENVIRONMENT))
-        active = resolve(forced, choice, System.getenv())
+        val f = forcedBy(args, System.getProperty(PROPERTY), System.getenv(ENVIRONMENT))
+        edit { forced = f; active = resolve(f, choice, System.getenv()) }
     }
 
     fun load() {
-        choice = runCatching { TvChoice.entries.firstOrNull { it.name == prefs().getString(PREF_KEY, null) } }.getOrNull() ?: TvChoice.Auto
-        active = resolve(forced, choice, System.getenv())
+        val c = runCatching { TvChoice.entries.firstOrNull { it.name == prefs().getString(PREF_KEY, null) } }.getOrNull() ?: TvChoice.Auto
+        edit { choice = c; active = resolve(forced, c, System.getenv()) }
     }
 
     /** The setting; it also ends what the start asked for, so the switch in Settings always does what it says */
     fun choose(value: TvChoice) {
-        choice = value
-        forced = null
-        active = resolve(null, value, System.getenv())
+        edit { choice = value; forced = null; active = resolve(null, value, System.getenv()) }
         runCatching { prefs().edit().putString(PREF_KEY, value.name).apply() }
     }
 
     /** `--tv` handed over by a second start while the app runs */
     fun turnOnForThisRun() {
-        forced = true
-        active = true
+        edit { forced = true; active = true }
     }
 
     /** An argument of the TV launcher, not a link or a file */

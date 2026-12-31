@@ -346,10 +346,18 @@ internal fun TvLiveTv() {
     LaunchedEffect(Unit) { tvCatching { IptvPlaylists.load() } }
     // only a login that offers live TV: a films/series-only login has no live source and nothing to tune here
     val playlists = IptvPlaylists.playlists.filter { it.enabled && it.live != false }
-    var loading by remember { mutableStateOf(true) }
-    var channels by remember { mutableStateOf<List<TvChannel>>(emptyList()) }
-    var group by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(playlists.map { it.id }) {
+    val wanted = playlists.map { it.id }
+    // kept with the page's entry: coming Back from a channel returns to the same list, the same group and without reading the playlists again
+    var loading by rememberEntryState("tvlivetv:loading") { mutableStateOf(true) }
+    var channels by rememberEntryState("tvlivetv:channels") { mutableStateOf<List<TvChannel>>(emptyList()) }
+    var loadedFor by rememberEntryState("tvlivetv:loaded") { mutableStateOf<List<String>?>(null) }
+    var group by rememberEntryState("tvlivetv:group") { mutableStateOf<String?>(null) }
+    LaunchedEffect(wanted) {
+        if (loadedFor == wanted) {
+            // the same live logins as when the list was read: keep the channels (the live list of a login only changes when it is added or edited)
+            loading = false
+            return@LaunchedEffect
+        }
         loading = true
         // the channels of every live login (Xtream and M3U), made off the UI thread: a big login has thousands of them
         val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -366,6 +374,7 @@ internal fun TvLiveTv() {
             out
         }
         channels = out
+        loadedFor = wanted
         loading = false
     }
     val groups = remember(channels) { channels.map { it.group }.filter { it.isNotBlank() }.distinct() }

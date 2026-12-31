@@ -324,13 +324,19 @@ object IptvPlaylists {
 
     private fun prefs() = androidx.preference.PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
 
+    /**
+     * Changes the list from any thread (sign-in, refreshes and account updates run on IO threads, while the pages compose): a mutable snapshot
+     * of its own applies the change atomically and wakes the composition; touching snapshot state directly on another thread is not safe.
+     */
+    private inline fun <T> editPlaylists(block: () -> T): T = androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot(block)
+
     fun load() {
         if (loaded) return
         synchronized(listLock) {
             if (loaded) return
             // (the message of a JSON error quotes the text, which has the logins in it: only its kind is logged)
             runCatching {
-                playlists.addAll(read(prefs().getString(PREF, "[]") ?: "[]"))
+                editPlaylists { playlists.addAll(read(prefs().getString(PREF, "[]") ?: "[]")) }
             }.onFailure { Log.w(TAG, "playlists not read: ${it.javaClass.simpleName}") }
             hideLogins()
             loaded = true
@@ -485,8 +491,8 @@ object IptvPlaylists {
                 val kept = if (editing != null) {
                     if (at < 0) return Result.failure(IllegalStateException("This playlist was removed"))
                     // (server, user name and name were checked above; the saved spelling of the address stays too)
-                    filled.copy(enabled = playlists[at].enabled, name = playlists[at].name, url = playlists[at].url, user = playlists[at].user).also { playlists[at] = it }
-                } else filled.copy(name = freeName(wantedName?.trim()?.ifBlank { null } ?: defaultName(probe.url, true))).also { playlists.add(it) }
+                    filled.copy(enabled = playlists[at].enabled, name = playlists[at].name, url = playlists[at].url, user = playlists[at].user).also { filledNow -> editPlaylists { playlists[at] = filledNow } }
+                } else filled.copy(name = freeName(wantedName?.trim()?.ifBlank { null } ?: defaultName(probe.url, true))).also { filledNow -> editPlaylists { playlists.add(filledNow) } }
                 newRev = bump(id)
                 save()
                 kept
@@ -524,7 +530,7 @@ object IptvPlaylists {
             val i = playlists.indexOfFirst { it.id == id }
             if (i < 0) return
             val next = playlists[i].copy(account = account)
-            (next != playlists[i]).also { if (it) { playlists[i] = next; save() } }
+            (next != playlists[i]).also { if (it) { editPlaylists { playlists[i] = next }; save() } }
         }
         if (changed) syncProviders()
     }
@@ -549,7 +555,7 @@ object IptvPlaylists {
             if (i < 0) return
             val p = playlists[i]
             val next = if (kind == XtreamKind.Movies) p.copy(movies = some) else p.copy(series = some)
-            (next != p).also { if (it) { playlists[i] = next; save() } }
+            (next != p).also { if (it) { editPlaylists { playlists[i] = next }; save() } }
         }
         if (changed) syncProviders()
     }
@@ -588,7 +594,7 @@ object IptvPlaylists {
             if (playlists.any { it.url == url && !it.xtream }) return Result.failure(IllegalStateException("This playlist is already added"))
             val name = freeName(base)
             val added = if (name == probe.name) probe else probe.copy(name = name)
-            playlists.add(added)
+            editPlaylists { playlists.add(added) }
             rev = bump(added.id)
             save()
             added
@@ -621,7 +627,7 @@ object IptvPlaylists {
     fun remove(id: String) {
         load()
         val changed = synchronized(listLock) {
-            playlists.removeAll { it.id == id }.also {
+            editPlaylists { playlists.removeAll { it.id == id } }.also {
                 // the revision goes first: reads and guide lookups still on their way find it gone and land nowhere
                 revisions.remove(id)
                 if (it) save()
@@ -639,7 +645,8 @@ object IptvPlaylists {
         val changed = synchronized(listLock) {
             val i = playlists.indexOfFirst { it.id == id }
             if (i < 0) return@synchronized false
-            playlists[i] = playlists[i].copy(enabled = enabled)
+            val next = playlists[i].copy(enabled = enabled)
+            editPlaylists { playlists[i] = next }
             save()
             true
         }
