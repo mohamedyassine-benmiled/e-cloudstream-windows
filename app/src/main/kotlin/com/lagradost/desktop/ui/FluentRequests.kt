@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui
 
+import com.lagradost.desktop.ui.tv.tvScrollArea
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import androidx.compose.foundation.background
@@ -129,7 +130,10 @@ private fun showSelection(r: DesktopDialogs.Request.Selection) {
                     Box(Modifier.fillMaxWidth().height(140.dp).clip(RoundedCornerShape(6.dp))) { RemoteImage(r.poster, null, null, Modifier.fillMaxWidth(), ContentScale.Crop) }
                     Box(Modifier.height(8.dp))
                 }
-                LazyColumn(Modifier.heightIn(max = 420.dp)) {
+                val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+                val listArea = com.lagradost.desktop.ui.tv.rememberTvLazyScrollArea(listState)
+                androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvScrollArea provides listArea) {
+                LazyColumn(Modifier.heightIn(max = 420.dp).tvScrollArea(listArea), state = listState) {
                     itemsIndexed(r.items, key = { index, item -> "$index:$item" }) { index, item ->
                         val source = rememberInteraction()
                         val hovered by source.collectIsHoveredAsState()
@@ -155,6 +159,7 @@ private fun showSelection(r: DesktopDialogs.Request.Selection) {
                             FText(item, Modifier.weight(1f), color = if (on && !instant) c.accentText else c.text, maxLines = 2)
                         }
                     }
+                }
                 }
             }
         },

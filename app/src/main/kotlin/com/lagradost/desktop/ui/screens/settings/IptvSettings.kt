@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.screens.settings
 
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -231,8 +232,8 @@ private fun PlaylistCard(p: IptvPlaylist) {
             note?.let { FText(it, style = Fluent.type.caption, color = c.critical, maxLines = 3, translate = false) }
         }
         if (p.xtream) {
-            Button("Refresh", ::refresh, kind = ButtonKind.Subtle, icon = Icons.Refresh, height = 30.dp, enabled = !busy)
-            Button("Edit", { showEditLogin(p) }, kind = ButtonKind.Subtle, icon = Icons.Edit, height = 30.dp, enabled = !busy)
+            Button("Refresh", ::refresh, Modifier.testTag("tv-iptv-refresh-${p.id}"), kind = ButtonKind.Subtle, icon = Icons.Refresh, height = 30.dp, enabled = !busy)
+            Button("Edit", { showEditLogin(p) }, Modifier.testTag("tv-iptv-edit-${p.id}"), kind = ButtonKind.Subtle, icon = Icons.Edit, height = 30.dp, enabled = !busy)
         }
         Button("Remove", {
             Overlays.show(
@@ -244,8 +245,8 @@ private fun PlaylistCard(p: IptvPlaylist) {
                     )
                 },
             )
-        }, kind = ButtonKind.Subtle, icon = Icons.Delete, height = 30.dp)
-        ToggleSwitch(p.enabled, { IptvPlaylists.setEnabled(p.id, it) })
+        }, Modifier.testTag("tv-iptv-remove-${p.id}"), kind = ButtonKind.Subtle, icon = Icons.Delete, height = 30.dp)
+        ToggleSwitch(p.enabled, { IptvPlaylists.setEnabled(p.id, it) }, Modifier.testTag("tv-iptv-toggle-${p.id}"))
     }
 }
 

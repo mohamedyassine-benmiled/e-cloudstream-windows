@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.screens.setup
 
+import com.lagradost.desktop.ui.tv.tvScrollArea
 import com.lagradost.desktop.ui.fluent.hairBorder
 
 import androidx.compose.foundation.background
@@ -172,6 +173,7 @@ private fun WelcomeStep() {
     var filter by remember { mutableStateOf("") }
     val langs = appLanguages.filter { filter.isBlank() || it.first.contains(filter, true) || it.second.contains(filter, true) }
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val listArea = com.lagradost.desktop.ui.tv.rememberTvLazyScrollArea(listState)
     val rowFocus = remember { HashMap<String, androidx.compose.ui.focus.FocusRequester>() }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val tv = com.lagradost.desktop.tv.TvMode.active
@@ -201,7 +203,8 @@ private fun WelcomeStep() {
         FText("Stream movies, series and anime from the extensions you add. First, pick the language of the app.", color = c.textSecondary)
         TextBox(filter, { filter = it }, Modifier.fillMaxWidth(), placeholder = "Search languages", leadingIcon = Icons.Language)
         LaunchedEffect(Unit) { langs.indexOfFirst { it.second == selected }.takeIf { it > 2 }?.let { listState.scrollToItem(it - 2) } }
-        LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 380.dp).scrollIndicator(listState, Fluent.colors.text.copy(alpha = 0.3f)), state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvScrollArea provides listArea) {
+        LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 380.dp).tvScrollArea(listArea).scrollIndicator(listState, Fluent.colors.text.copy(alpha = 0.3f)), state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             items(langs, key = { it.second }) { (name, tag) ->
                 val source = rememberInteraction()
                 val hovered by source.collectIsHoveredAsState()
@@ -225,6 +228,7 @@ private fun WelcomeStep() {
                     if (tag == selected) Icon(Icons.Check, size = 14.dp, tint = c.accent)
                 }
             }
+        }
         }
     }
 }
@@ -268,9 +272,11 @@ private fun ExtensionsStep() {
             if (items.isNotEmpty()) Button("Install all", { repoList.forEach { PluginsViewModel.downloadAll(ctx, it, plugins) } }, icon = Icons.Download)
         }
         val pluginState = androidx.compose.foundation.lazy.rememberLazyListState()
+        val pluginArea = com.lagradost.desktop.ui.tv.rememberTvLazyScrollArea(pluginState)
         // plugins across multiple repos can share a plugin url; deduplicate and include repo + internalName so LazyColumn keys stay unique
         val uniqueItems = remember(items) { items.distinctBy { "${it.pluginWrapper.repositoryData.url}|${it.pluginWrapper.plugin.internalName}|${it.pluginWrapper.plugin.url}" } }
-        LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 340.dp).scrollIndicator(pluginState, Fluent.colors.text.copy(alpha = 0.3f)), state = pluginState, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvScrollArea provides pluginArea) {
+        LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 340.dp).tvScrollArea(pluginArea).scrollIndicator(pluginState, Fluent.colors.text.copy(alpha = 0.3f)), state = pluginState, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             items(uniqueItems, key = { "${it.pluginWrapper.repositoryData.url}|${it.pluginWrapper.plugin.internalName}|${it.pluginWrapper.plugin.url}" }) { item ->
                 val p = item.pluginWrapper.plugin
                 Row(
@@ -285,6 +291,7 @@ private fun ExtensionsStep() {
                     else Button("Install", { plugins.handlePluginAction(ctx, repoList.toList(), item.pluginWrapper, false) }, icon = Icons.Download)
                 }
             }
+        }
         }
     }
 }
@@ -344,12 +351,18 @@ private fun ContentStep() {
             Column(Modifier.weight(1f)) {
                 FText("Media types", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 6.dp))
                 val typeState = androidx.compose.foundation.lazy.rememberLazyListState()
-                LazyColumn(Modifier.scrollIndicator(typeState, Fluent.colors.text.copy(alpha = 0.3f)), state = typeState) { items(types, key = { it.name }) { t -> CheckBox(t in chosenTypes, { on -> if (on) chosenTypes.add(t) else chosenTypes.remove(t); save() }, Modifier.fillMaxWidth().padding(vertical = 5.dp), label = com.lagradost.desktop.ui.fluent.tvTypeName(t)) } }
+                val typeArea = com.lagradost.desktop.ui.tv.rememberTvLazyScrollArea(typeState)
+                androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvScrollArea provides typeArea) {
+                    LazyColumn(Modifier.tvScrollArea(typeArea).scrollIndicator(typeState, Fluent.colors.text.copy(alpha = 0.3f)), state = typeState) { items(types, key = { it.name }) { t -> CheckBox(t in chosenTypes, { on -> if (on) chosenTypes.add(t) else chosenTypes.remove(t); save() }, Modifier.fillMaxWidth().padding(vertical = 5.dp), label = com.lagradost.desktop.ui.fluent.tvTypeName(t)) } }
+                }
             }
             Column(Modifier.weight(1f)) {
                 FText("Provider languages", style = Fluent.type.bodyStrong, modifier = Modifier.padding(bottom = 6.dp))
                 val langState = androidx.compose.foundation.lazy.rememberLazyListState()
-                LazyColumn(Modifier.scrollIndicator(langState, Fluent.colors.text.copy(alpha = 0.3f)), state = langState) { items(languages, key = { it.first }) { (tag, name) -> CheckBox(tag in chosenLangs, { on -> if (on) chosenLangs.add(tag) else chosenLangs.remove(tag); save() }, Modifier.fillMaxWidth().padding(vertical = 5.dp), label = name) } }
+                val langArea = com.lagradost.desktop.ui.tv.rememberTvLazyScrollArea(langState)
+                androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvScrollArea provides langArea) {
+                    LazyColumn(Modifier.tvScrollArea(langArea).scrollIndicator(langState, Fluent.colors.text.copy(alpha = 0.3f)), state = langState) { items(languages, key = { it.first }) { (tag, name) -> CheckBox(tag in chosenLangs, { on -> if (on) chosenLangs.add(tag) else chosenLangs.remove(tag); save() }, Modifier.fillMaxWidth().padding(vertical = 5.dp), label = name) } }
+                }
             }
         }
     }

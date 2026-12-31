@@ -1,5 +1,6 @@
 package com.lagradost.desktop.ui.tv
 
+import com.lagradost.desktop.ui.tv.tvScrollArea
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -146,11 +147,16 @@ internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = true) {
         ) {
             CompositionLocalProvider(LocalDensity provides Density(base.density * 1.3f, base.fontScale)) {
                 val scroll = rememberScrollState()
+                val scrollArea = com.lagradost.desktop.ui.tv.rememberTvScrollArea(scroll)
+                // the panel scrolls with the remote: controls below the visible part (the second and third playlist) are reached by
+                // scrolling the panel a step and looking again, not by leaving it
+                CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvScrollArea provides scrollArea) {
                 Column(
-                    Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 12.dp, vertical = 10.dp),
+                    Modifier.fillMaxSize().tvScrollArea(scrollArea).verticalScroll(scroll).padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     IptvCards(initialFocus = panelFocus, startOnXtream = startOnXtream)
+                }
                 }
             }
         }
