@@ -271,7 +271,7 @@ internal fun TvDetailsHero(model: TvDetailsModel, modifier: Modifier = Modifier)
         if (!hasBackdrop && poster != null) {
             TvArtImage(
                 poster, Modifier.align(Alignment.TopEnd).padding(top = TvEdgeTop, end = TvGutter).height(168.dp).width(112.dp).clip(RoundedCornerShape(10.dp)).testTag("tv-details-poster"),
-                ContentScale.Fit, headers = sameHostHeaders(poster, model.artSource, model.posterHeaders),
+                ContentScale.Crop, headers = sameHostHeaders(poster, model.artSource, model.posterHeaders),
             )
         }
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (!hasBackdrop && poster != null) 0.68f else 0.72f).padding(start = TvGutter, end = TvGutter, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -294,36 +294,17 @@ internal fun TvDetailsHero(model: TvDetailsModel, modifier: Modifier = Modifier)
 }
 
 /**
- * The big picture behind the whole title page: a wide backdrop fills the page from the top (16:9) and fades into the page towards the bottom
- * and the text side, so the text and rows lie over it as before and focus never moves. With only a portrait poster, the poster's soft enlarged
- * copy fills the page and the poster itself is shown whole at the right of the header (TvDetailsHero).
+ * The backdrop of a title page as the shell draws it behind the whole window (the top bar included): its wide backdrop, or with only a
+ * portrait poster the poster's soft enlarged copy (the poster itself is shown whole at the right of the header, TvDetailsHero).
  */
-@Composable
-private fun TvDetailsBackdrop(model: TvDetailsModel, modifier: Modifier = Modifier) {
-    val c = Fluent.colors
-    val backdrop = model.backdrop?.takeIf { it.isNotBlank() }
-    val poster = model.poster?.takeIf { it.isNotBlank() }
-    Box(modifier.fillMaxSize()) {
-        when {
-            backdrop != null -> {
-                TvArtImage(
-                    backdrop, Modifier.fillMaxWidth().aspectRatio(16f / 9f).align(Alignment.TopCenter), ContentScale.Crop, alpha = 0.72f,
-                    headers = sameHostHeaders(backdrop, model.artSource, model.posterHeaders),
-                )
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x33101010), 0.26f to Color(0x99101010), 0.46f to Color(0xE6101010), 0.63f to c.bg, 1f to c.bg)))
-                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xD9101010), 0.42f to Color(0x73101010), 0.72f to Color.Transparent)))
-            }
-            poster != null -> {
-                TvSoftImage(
-                    poster, sameHostHeaders(poster, model.artSource, model.posterHeaders),
-                    Modifier.fillMaxSize().graphicsLayer { scaleX = 1.35f; scaleY = 1.35f }, alpha = 0.5f,
-                )
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x4D101010), 0.30f to Color(0xA6101010), 0.60f to c.bg, 1f to c.bg)))
-                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.5f to Color(0x66101010), 1f to Color(0x1A101010))))
-            }
-            else -> Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF1A2E3B), Color(0xFF101010)))))
-        }
-    }
+internal fun tvDetailsBackdrop(model: TvDetailsModel): TvBackdropSpec? = when {
+    !model.backdrop.isNullOrBlank() -> TvBackdropSpec(
+        wide = model.backdrop, headers = sameHostHeaders(model.backdrop, model.artSource, model.posterHeaders),
+    )
+    !model.poster.isNullOrBlank() -> TvBackdropSpec(
+        poster = model.poster, headers = sameHostHeaders(model.poster, model.artSource, model.posterHeaders),
+    )
+    else -> null
 }
 
 /** One of the rows (lines) of the title page: the cursor's keys and what it draws */
@@ -592,8 +573,7 @@ internal fun TvDetailsContent(
     val scrollAt = scrollKeys.indexOf(cursor.row)
     LaunchedEffect(cursor.row, scrollKeys) { if (scrollAt >= 0) keepListIndex(state, scrollAt) }
     Box(modifier.fillMaxSize()) {
-        // the backdrop fills the page behind the content (16:9 at the top, fading to the page bottom and text side); the rows keep their places
-        TvDetailsBackdrop(model)
+        // the backdrop lies behind the whole window (the top bar included), drawn by the shell from tvDetailsBackdrop(model); the rows keep their places
         Column(Modifier.fillMaxSize()) {
             TvDetailsHero(model)
             for (row in layout.fixed) {
@@ -894,6 +874,7 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     Box(Modifier.fillMaxSize()) {
         when {
             d != null && model != null -> {
+                TvPageBackdrop(tvDetailsBackdrop(model))
                 // jump, menu and OK of the title page: the same layer the off-screen tests compose with the content
                 TvDetailsKeyLayer(
                     layout = layout, cursor = cursor, active = active, episodeRowKey = episodeRowKey,
@@ -925,6 +906,7 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
                 )
             }
             page is Resource.Failure -> {
+                TvPageBackdrop(null)
                 val ids = listOf("retry", "back")
                 SideEffect { cursor.sync(listOf(TvLine("error", ids))) }
                 val rowKey = "error"
@@ -960,8 +942,9 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
                         else -> false
                     }
                 }
+                // loading: the poster's soft copy behind the whole window while the details arrive (no picture overflowing the page)
+                TvPageBackdrop(route.poster?.takeIf { it.isNotBlank() }?.let { TvBackdropSpec(poster = it, alpha = 0.45f) })
                 Box(Modifier.fillMaxSize()) {
-                    if (!route.poster.isNullOrBlank()) RemoteImage(route.poster, null, null, Modifier.fillMaxSize(), ContentScale.Crop, alpha = 0.22f)
                     Column(Modifier.align(Alignment.Center).padding(horizontal = TvGutter), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         TvText(route.name.ifBlank { "Loading…" }, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 2, lineHeight = 34f)
                         TvText("Getting the details from ${route.apiName}…", size = 13.5f, color = Fluent.colors.textSecondary, maxLines = 1)

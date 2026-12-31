@@ -199,10 +199,29 @@ internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackTe
 }
 
 /**
+ * The backdrop of a Home featured slide for the shell: its wide backdrop, or with only a portrait poster the poster's soft copy, in a band
+ * from the top of the screen (behind the top bar and the slide, down behind the first row's heading); the plain header gradient when it has
+ * no art at all. The picture itself is drawn by [TvBackdropLayer] and clipped to that band; the slide draws only its text and poster.
+ */
+internal fun tvHomeFeaturedBackdrop(slide: LoadResponse): TvBackdropSpec {
+    val poster = slide.posterUrl?.takeIf { it.isNotBlank() }
+    val wide = slide.backgroundPosterUrl?.takeIf { it.isNotBlank() }
+    val headers = slide.posterHeaders
+    // the title's headers on its own host only (a backdrop from TMDB or another CDN does not get the site's headers)
+    fun artHeaders(url: String?): Map<String, String>? = sameHostHeaders(url, poster, headers)
+    return when {
+        wide != null -> TvBackdropSpec(wide = wide, headers = artHeaders(wide), bandHeight = TvHomeBackdropBand)
+        poster != null -> TvBackdropSpec(poster = poster, headers = artHeaders(poster), bandHeight = TvHomeBackdropBand)
+        else -> TvBackdropSpec(bandHeight = TvHomeBackdropBand, plain = true)
+    }
+}
+
+/**
  * The featured title of Home (one of the source's random preview slides, as in the desktop carousel): a large area of its own above the rows,
- * with its backdrop filling it and fading to the page (or, with only a portrait poster, the poster whole at the right over its soft enlarged
- * copy), title, facts, synopsis and the position dots. Only this slide's pictures are drawn: moving through the slides never loads more than
- * the one now shown.
+ * its text over the backdrop band the shell draws behind the whole window (from the top of the screen, behind the top bar), with only a
+ * portrait poster the poster whole at the right (rounded like the cards) over its soft copy, title, facts, synopsis and the position dots.
+ * Focused, a focus sign ("OK: open", framed) sits inside the safe area beside the dots instead of a frame along the screen edges that TV
+ * overscan would cut off. Only this slide's pictures are drawn: moving through the slides never loads more than the one now shown.
  */
 @Composable
 internal fun TvHomeFeatured(slide: LoadResponse, index: Int, count: Int, focused: Boolean, modifier: Modifier = Modifier) {
@@ -212,26 +231,12 @@ internal fun TvHomeFeatured(slide: LoadResponse, index: Int, count: Int, focused
     val headers = slide.posterHeaders
     // the title's headers on its own host only (a backdrop from TMDB or another CDN does not get the site's headers)
     fun artHeaders(url: String?): Map<String, String>? = sameHostHeaders(url, poster, headers)
-    Box(
-        modifier.fillMaxWidth().height(196.dp).testTag("tv-featured")
-            .then(if (focused) Modifier.border(2.dp, Color.White, RoundedCornerShape(10.dp)) else Modifier),
-    ) {
-        when {
-            backdrop != null -> {
-                TvArtImage(backdrop, Modifier.fillMaxSize(), ContentScale.Crop, alpha = 0.72f, headers = artHeaders(backdrop))
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x33101010), 0.48f to Color(0xB3101010), 1f to c.bg)))
-                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.55f to Color(0x66101010), 1f to Color.Transparent)))
-            }
-            poster != null -> {
-                TvSoftImage(poster, artHeaders(poster), Modifier.fillMaxSize().graphicsLayer { scaleX = 1.35f; scaleY = 1.35f }, alpha = 0.5f)
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x4D101010), 0.32f to Color(0xA6101010), 0.68f to c.bg, 1f to c.bg)))
-                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.58f to Color(0x66101010), 1f to Color(0x1A101010))))
-                TvArtImage(
-                    poster, Modifier.align(Alignment.TopEnd).padding(top = TvEdgeTop, end = TvGutter).height(168.dp).width(112.dp).clip(RoundedCornerShape(10.dp)).testTag("tv-featured-poster"),
-                    ContentScale.Fit, headers = artHeaders(poster),
-                )
-            }
-            else -> Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF152B3A), Color(0xFF101010)))))
+    Box(modifier.fillMaxWidth().height(196.dp).testTag("tv-featured")) {
+        if (backdrop == null && poster != null) {
+            TvArtImage(
+                poster, Modifier.align(Alignment.TopEnd).padding(top = TvEdgeTop, end = TvGutter).height(168.dp).width(112.dp).clip(RoundedCornerShape(10.dp)).testTag("tv-featured-poster"),
+                ContentScale.Crop, headers = artHeaders(poster),
+            )
         }
         Column(
             Modifier.align(Alignment.BottomStart).fillMaxWidth(if (backdrop == null && poster != null) 0.68f else 0.72f).padding(start = TvGutter, end = TvGutter, bottom = 8.dp),
@@ -254,8 +259,19 @@ internal fun TvHomeFeatured(slide: LoadResponse, index: Int, count: Int, focused
                 }
             }
             slide.plot?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 12.5f, color = Color(0xCCFFFFFF), maxLines = 2, lineHeight = 17f) }
-            if (count > 0) {
+            if (count > 0 || focused) {
                 Row(Modifier.padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (focused) {
+                        // the focus sign of the slide, inside the safe area: a framed "OK: open" button in the accent colour beside the dots
+                        val pill = RoundedCornerShape(13.dp)
+                        Box(
+                            Modifier.height(26.dp).clip(pill).background(c.accent).border(2.dp, Color.White, pill).padding(horizontal = 12.dp).testTag("tv-featured-open"),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            TvText("OK: open", size = 11f, weight = FontWeight.SemiBold, color = Color.White, maxLines = 1, softWrap = false)
+                        }
+                        Spacer(Modifier.width(4.dp))
+                    }
                     for (i in 0 until count) {
                         val current = i == index
                         Box(
@@ -536,6 +552,9 @@ internal fun TvHome() {
     val focusedRow = entries.firstOrNull { it.key == cursor.row }
     val onFeatured = cursor.row == TV_HOME_FEATURED && featured.isNotEmpty()
     val featuredIndex = if (onFeatured) tvFeaturedIndex(cursor, featured.size) else 0
+    // the backdrop behind the whole window (the top bar included): the featured slide's picture in its band from the top of the screen
+    val homeBackdrop: TvBackdropSpec? = if (onFeatured) tvHomeFeaturedBackdrop(featured[featuredIndex]) else null
+    TvPageBackdrop(homeBackdrop)
     val reload: () -> Unit = { HomeLayout.clearMixedCache(); vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) }
     fun activateCard(row: TvHomeEntry.Row, index: Int) {
         row.cards.getOrNull(index)?.let { openCard(it) }

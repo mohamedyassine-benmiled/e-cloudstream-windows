@@ -749,12 +749,14 @@ internal fun TvArtImage(
     contentScale: androidx.compose.ui.layout.ContentScale = androidx.compose.ui.layout.ContentScale.Crop,
     alpha: Float = 1f,
     headers: Map<String, String>? = null,
+    /** which part of the picture a crop keeps (Alignment.TopCenter / tvCropAlignment keep the subject at the top) */
+    alignment: androidx.compose.ui.Alignment = androidx.compose.ui.Alignment.Center,
 ) {
     val made = LocalTvArtwork.current?.invoke(url)
     if (made != null) {
-        androidx.compose.foundation.Image(made, null, modifier, contentScale = contentScale, alpha = alpha)
+        androidx.compose.foundation.Image(made, null, modifier, alignment = alignment, contentScale = contentScale, alpha = alpha)
     } else if (!url.isNullOrBlank()) {
-        com.lagradost.desktop.ui.components.RemoteImage(url, headers, null, modifier, contentScale, alpha)
+        com.lagradost.desktop.ui.components.RemoteImage(url, headers, null, modifier, contentScale, alpha, alignment = alignment)
     }
 }
 

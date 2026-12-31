@@ -181,15 +181,25 @@ fun TvShell() {
         if (isPlayer || isSetup) {
             key(entry.id) { TvPageBody(entry) }
         } else {
-            CompositionLocalProvider(LocalTvPageActive provides pageActive) {
-                Column(Modifier.fillMaxSize()) {
-                    TvNavBar()
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                        if (showError) {
-                            TvErrorPage(pageError!!, errorCursor, pageActive, onReload = reloadError, onHome = goHomeFromError)
-                        } else {
-                            key(entry.id, errorReload) {
-                                CompositionLocalProvider(LocalTvPageActive provides pageActive) { TvPageBody(entry) }
+            // the backdrop a page puts behind the whole window (the top bar included): the page in front registers it with TvPageBackdrop
+            val backdropHost = remember { com.lagradost.desktop.ui.tv.TvBackdropState() }
+            CompositionLocalProvider(
+                LocalTvPageActive provides pageActive,
+                com.lagradost.desktop.ui.tv.LocalTvBackdropState provides backdropHost,
+            ) {
+                Box(Modifier.fillMaxSize()) {
+                    val backdrop = backdropHost.spec
+                    // behind the top bar and the page: from the very top of the window, with the bar's own dark fade over it
+                    com.lagradost.desktop.ui.tv.TvBackdropLayer(backdrop)
+                    Column(Modifier.fillMaxSize()) {
+                        TvNavBar(overBackdrop = backdrop != null)
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            if (showError) {
+                                TvErrorPage(pageError!!, errorCursor, pageActive, onReload = reloadError, onHome = goHomeFromError)
+                            } else {
+                                key(entry.id, errorReload) {
+                                    CompositionLocalProvider(LocalTvPageActive provides pageActive) { TvPageBody(entry) }
+                                }
                             }
                         }
                     }
@@ -334,15 +344,19 @@ internal fun navProfileLabel(): String {
     return runCatching { ctx?.let { DataStoreHelper.getCurrentAccount() }?.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Profile"
 }
 
-/** The slim top navigation: text tabs, the source in use and the profile, all inside the safe area */
+/**
+ * The slim top navigation: text tabs, the source in use and the profile, all inside the safe area. [overBackdrop]: the page in front draws
+ * a backdrop behind the whole window ([TvBackdropLayer], with the bar's dark fade over it), so the bar has no solid colour of its own; on
+ * every other page it keeps its solid background.
+ */
 @Composable
-internal fun TvNavBar(previewSource: String? = null, previewProfile: String? = null) {
+internal fun TvNavBar(previewSource: String? = null, previewProfile: String? = null, overBackdrop: Boolean = false) {
     val c = Fluent.colors
     val selected = tvNavSelected()
     val sourceLabel = if (previewSource != null) previewSource else navSourceLabel()
     val profileLabel = if (previewProfile != null) previewProfile else navProfileLabel()
     Row(
-        Modifier.fillMaxWidth().height(TvNavHeight).background(c.bg).padding(horizontal = TvGutter),
+        Modifier.fillMaxWidth().height(TvNavHeight).background(if (overBackdrop) Color.Transparent else c.bg).padding(horizontal = TvGutter),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (id in TvNav.items) {

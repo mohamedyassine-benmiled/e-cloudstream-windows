@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.ImageComposeScene
@@ -41,8 +42,13 @@ import com.lagradost.desktop.ui.tv.LocalTvPageActive
 import com.lagradost.desktop.ui.tv.TV_ROW_CAST
 import com.lagradost.desktop.ui.tv.TV_ROW_EPISODES
 import com.lagradost.desktop.ui.tv.TV_ROW_SIMILAR
+import com.lagradost.desktop.ui.tv.TvBackdropLayer
+import com.lagradost.desktop.ui.tv.TvBackdropSpec
 import com.lagradost.desktop.ui.tv.TvCastModel
 import com.lagradost.desktop.ui.tv.TvDetailAction
+import com.lagradost.desktop.ui.tv.TvHomeBackdropBand
+import com.lagradost.desktop.ui.tv.tvDetailsBackdrop
+import com.lagradost.desktop.ui.tv.tvHomeFeaturedBackdrop
 import com.lagradost.desktop.ui.tv.TvDetailsContent
 import com.lagradost.desktop.ui.tv.TvDetailsModel
 import com.lagradost.desktop.ui.tv.TvDubModel
@@ -54,6 +60,7 @@ import com.lagradost.desktop.ui.tv.TvHomeRows
 import com.lagradost.desktop.ui.tv.TvIptvSettings
 import com.lagradost.desktop.ui.tv.TvNav
 import com.lagradost.desktop.ui.tv.TvNavBar
+import com.lagradost.desktop.ui.tv.TvNavHeight
 import com.lagradost.desktop.ui.tv.TvOverlayHost
 import com.lagradost.desktop.ui.tv.TvOverlays
 import com.lagradost.desktop.ui.tv.TvSearchContent
@@ -174,6 +181,35 @@ class TvUiRenderTest {
         }
     }
 
+    private val threeSizes = listOf(1366 to 768, 1920 to 1080, 2560 to 1440)
+
+    /** The new pictures of the backdrop work are drawn at all three sizes the user tests on, with the top bar in the picture */
+    private fun atThreeSizes(name: String, content: @Composable () -> Unit) {
+        for ((w, h) in threeSizes) render(name, w, h, content)
+        for ((w, h) in threeSizes) {
+            val f = File(outDir, "${name}_${w}x${h}.png")
+            assertTrue(f.isFile && f.length() > 8_000, "expected a picture in ${f.absolutePath}")
+            val img = ImageIO.read(f)
+            assertEquals(w, img.width)
+            assertEquals(h, img.height)
+        }
+    }
+
+    /**
+     * The TV window as TvShell lays it out: the page's backdrop behind the whole window (from the very top, the top bar included, with the
+     * bar's dark fade over it), the top bar with no solid colour over a backdrop, and the page below the bar.
+     */
+    @Composable
+    private fun TvFrame(backdrop: TvBackdropSpec?, page: @Composable () -> Unit) {
+        Box(Modifier.fillMaxSize()) {
+            TvBackdropLayer(backdrop)
+            Column(Modifier.fillMaxSize()) {
+                TvNavBar(previewSource = "DemoFlix", previewProfile = "Alex", overBackdrop = backdrop != null)
+                Box(Modifier.weight(1f).fillMaxWidth()) { page() }
+            }
+        }
+    }
+
     private fun movie(name: String, i: Int, type: TvType = TvType.Movie) = DemoApi.newMovieSearchResponse(name, "https://demo.test/title/$i", type) { posterUrl = "gen:poster:$name" }
     private fun live(name: String) = DemoApi.newLiveSearchResponse(name, "https://demo.test/live/$name", TvType.Live, false) { posterUrl = "gen:poster:$name" }
 
@@ -239,10 +275,44 @@ class TvUiRenderTest {
             featuredCursor.focus(TV_HOME_FEATURED, "f0")
             both("home-v5") {
                 CompositionLocalProvider(LocalTvPageActive provides true) {
-                    Column(Modifier.fillMaxSize()) {
-                        TvNavBar(previewSource = "DemoFlix", previewProfile = "Alex")
-                        TvHomeFeatured(featuredSlides[0], 0, featuredSlides.size, focused = true)
-                        TvHomeRows(featuredCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
+                    TvFrame(tvHomeFeaturedBackdrop(featuredSlides[0])) {
+                        Column(Modifier.fillMaxSize()) {
+                            TvHomeFeatured(featuredSlides[0], 0, featuredSlides.size, focused = true)
+                            TvHomeRows(featuredCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
+                        }
+                    }
+                }
+            }
+            // 1c. Home v6: the featured slide with only a portrait poster (its soft copy in the band behind bar and slide, never painting
+            // outside it; the poster whole at the right with rounded corners; the focus sign inside the safe area beside the dots) with
+            // the top bar and the first row in the picture, and the slide with a wide backdrop, at all three sizes
+            val posterOnlySlide = kotlinx.coroutines.runBlocking {
+                DemoApi.newMovieLoadResponse("Way of Choices", "https://demo.test/title/poster-only", TvType.TvSeries, "https://demo.test/title/poster-only") {
+                    posterUrl = "gen:poster:Way of Choices"
+                    year = 2026
+                    plot = "In a fictional world where humans, demons and monsters coexist, Chen Changsheng comes to the capital of gods with a marriage certificate in order to change his fate. Together with a group of young heroes he sets out to change the world."
+                }
+            }
+            val posterFeaturedCursor = TvCursor()
+            posterFeaturedCursor.sync(tvHomeLines(entries, listOf(posterOnlySlide, featuredSlides[1], featuredSlides[2])))
+            posterFeaturedCursor.focus(TV_HOME_FEATURED, "f0")
+            atThreeSizes("home-featured-poster-v6") {
+                CompositionLocalProvider(LocalTvPageActive provides true) {
+                    TvFrame(tvHomeFeaturedBackdrop(posterOnlySlide)) {
+                        Column(Modifier.fillMaxSize()) {
+                            TvHomeFeatured(posterOnlySlide, 0, 3, focused = true)
+                            TvHomeRows(posterFeaturedCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
+                        }
+                    }
+                }
+            }
+            atThreeSizes("home-featured-wide-v6") {
+                CompositionLocalProvider(LocalTvPageActive provides true) {
+                    TvFrame(tvHomeFeaturedBackdrop(featuredSlides[0])) {
+                        Column(Modifier.fillMaxSize()) {
+                            TvHomeFeatured(featuredSlides[0], 0, featuredSlides.size, focused = true)
+                            TvHomeRows(featuredCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
+                        }
                     }
                 }
             }
@@ -287,7 +357,9 @@ class TvUiRenderTest {
             // focus an episode that is in view, so the ring is seen
             detailsCursor.focus(TV_ROW_EPISODES, "e403")
             both("details-1000-episodes-v3") {
-                TvDetailsContent(detailModel, detailsCursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+                TvFrame(tvDetailsBackdrop(detailModel)) {
+                    TvDetailsContent(detailModel, detailsCursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+                }
             }
 
             // 2b. Title page v5: a landscape backdrop filling the page behind the content, and a title with only a portrait poster (whole at the
@@ -309,13 +381,33 @@ class TvUiRenderTest {
                 TvLine(TV_ROW_CAST, detailModel.cast.map { it.key }),
                 TvLine(TV_ROW_SIMILAR, detailModel.similar.indices.map { "m$it" }),
             )
+            val wideModel = detailWith("gen:backdrop:The Lantern Keepers", "gen:poster:The Lantern Keepers")
+            val posterModel = detailWith(null, "gen:poster:The Lantern Keepers")
             val detailsV5Cursor = TvCursor().also { it.sync(heroRows); it.focus("fixed:actions", "play") }
+            val detailsV6Cursor = TvCursor().also { it.sync(heroRows); it.focus("fixed:actions", "play") }
+            val detailsV6PosterCursor = TvCursor().also { it.sync(heroRows); it.focus("fixed:actions", "play") }
+            // the title page with the top bar in the picture: the backdrop runs from the very top behind the bar and fades into the page
+            // (never sticking out over the bar's lower half as the old 16:9 image did), with the whole poster rounded at the right
+            atThreeSizes("details-wide-v6") {
+                TvFrame(tvDetailsBackdrop(wideModel)) {
+                    TvDetailsContent(wideModel, detailsV6Cursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+                }
+            }
+            atThreeSizes("details-poster-v6") {
+                TvFrame(tvDetailsBackdrop(posterModel)) {
+                    TvDetailsContent(posterModel, detailsV6PosterCursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+                }
+            }
             both("details-v5") {
-                TvDetailsContent(detailWith("gen:backdrop:The Lantern Keepers", "gen:poster:The Lantern Keepers"), detailsV5Cursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+                TvFrame(tvDetailsBackdrop(wideModel)) {
+                    TvDetailsContent(wideModel, detailsV5Cursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+                }
             }
             val detailsPosterCursor = TvCursor().also { it.sync(heroRows); it.focus("fixed:actions", "play") }
             both("details-poster-v5") {
-                TvDetailsContent(detailWith(null, "gen:poster:The Lantern Keepers"), detailsPosterCursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+                TvFrame(tvDetailsBackdrop(posterModel)) {
+                    TvDetailsContent(posterModel, detailsPosterCursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+                }
             }
 
             // 3. Player controls over a made-up frame: the bar and the Skip prompt, and the source menu open on the playing line
@@ -416,6 +508,171 @@ class TvUiRenderTest {
             InputMode.keyboard = false
             TvOverlays.reset()
             TvNav.reset()
+            TvMode.setForTest(false)
+        }
+    }
+
+    // ------------------------------------------------------------------ backdrops over a white picture
+
+    /** A flat white picture for every address: the hardest backdrop for the top bar's text, and every edge of a fade or a box shows */
+    private val whiteArt: ImageBitmap by lazy {
+        val surface = Surface.makeRasterN32Premul(640, 360)
+        surface.canvas.drawRect(Rect.makeWH(640f, 360f), Paint().apply { color = Color.White.toArgb() })
+        org.jetbrains.skia.Bitmap.makeFromImage(surface.makeImageSnapshot()).asComposeImageBitmap()
+    }
+
+    @OptIn(InternalComposeUiApi::class)
+    private fun sceneImage(width: Int, height: Int, white: Boolean, content: @Composable () -> Unit): java.awt.image.BufferedImage {
+        val density = TvMetrics.density(width, height)
+        val scene = ImageComposeScene(width = width, height = height) {
+            CompositionLocalProvider(
+                LocalDensity provides Density(density, 1f),
+                LocalTvArtwork provides { url -> if (url == null) null else if (white) whiteArt else art(url) },
+            ) {
+                FluentTheme { Box(Modifier.fillMaxSize().background(Fluent.colors.bg)) { content() } }
+            }
+        }
+        try {
+            var nanos = 0L
+            var image = scene.render(nanos)
+            repeat(6) {
+                nanos += 20_000_000L
+                image = scene.render(nanos)
+            }
+            val data = image.encodeToData(EncodedImageFormat.PNG) ?: error("PNG could not be encoded")
+            return ImageIO.read(java.io.ByteArrayInputStream(data.bytes))
+        } finally {
+            scene.close()
+        }
+    }
+
+    private fun maxChannelDiff(a: Int, b: Int): Int = maxOf(
+        kotlin.math.abs(((a shr 16) and 0xFF) - ((b shr 16) and 0xFF)),
+        kotlin.math.abs(((a shr 8) and 0xFF) - ((b shr 8) and 0xFF)),
+        kotlin.math.abs((a and 0xFF) - (b and 0xFF)),
+    )
+
+    private fun srgbToLinear(channel: Int): Double {
+        val c = channel / 255.0
+        return if (c <= 0.03928) c / 12.92 else Math.pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    /** WCAG relative luminance of an opaque sRGB colour */
+    private fun relativeLuminance(argb: Int): Double =
+        0.2126 * srgbToLinear((argb shr 16) and 0xFF) + 0.7152 * srgbToLinear((argb shr 8) and 0xFF) + 0.0722 * srgbToLinear(argb and 0xFF)
+
+    private fun luminance(argb: Int): Double = relativeLuminance(argb)
+
+    /** The colour [fg] (with its alpha over [bg]) as it is drawn on screen, opaque */
+    private fun compositeOver(fg: Int, bg: Int): Int {
+        val a = ((fg ushr 24) and 0xFF) / 255.0
+        fun ch(shift: Int) = ((((fg ushr shift) and 0xFF) * a) + (((bg ushr shift) and 0xFF) * (1 - a))).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
+    }
+
+    /** The page colour of TV mode (Fluent.colors.bg is a composable value: read it through a tiny off-screen frame) */
+    @OptIn(InternalComposeUiApi::class)
+    private fun pageBackgroundColor(): Int {
+        var argb = 0
+        val scene = ImageComposeScene(width = 4, height = 4) { FluentTheme { argb = Fluent.colors.bg.toArgb() } }
+        try {
+            scene.render(0)
+        } finally {
+            scene.close()
+        }
+        return argb
+    }
+
+    /** WCAG contrast ratio: 1 (same) to 21 (black on white) */
+    private fun contrastRatio(a: Int, b: Int): Double {
+        val la = relativeLuminance(a)
+        val lb = relativeLuminance(b)
+        return (maxOf(la, lb) + 0.05) / (minOf(la, lb) + 0.05)
+    }
+
+    /**
+     * The backdrop layer over a pure white picture, at 1366x768, 1920x1080 and 2560x1440, for every kind of backdrop (title page wide and
+     * poster-only, Home band wide and poster-only):
+     *  - no hard edge anywhere in or below the bar: from the top of the screen down over the bar and the fade, two neighbouring rows (and
+     *    columns) differ by at most 8/255 (a solid bar over the picture, a picture ending at its box or a scaled poster sticking out shows
+     *    as a jump of tens or hundreds);
+     *  - the top bar's dark fade keeps even a white picture dark enough that white text and the unselected tabs (0xB3 white) have at
+     *    least 4.5:1 contrast on the brightest background pixel of the bar;
+     *  - the picture is really shown below the bar, fading into the page colour.
+     */
+    @Test
+    fun theBackdropsHaveNoHardEdgeInOrBelowTheBarAndKeepTheBarReadableOverAWhitePicture() {
+        ensureRuntime()
+        TvMode.setForTest(true)
+        try {
+            val white = "gen:white:backdrop"
+            val specs = listOf(
+                "title page wide" to TvBackdropSpec(wide = white),
+                "title page poster" to TvBackdropSpec(poster = white),
+                "home band wide" to TvBackdropSpec(wide = white, bandHeight = TvHomeBackdropBand),
+                "home band poster" to TvBackdropSpec(poster = white, bandHeight = TvHomeBackdropBand),
+            )
+            val pageBg = pageBackgroundColor()
+            val whiteText = 0xFFFFFFFF.toInt()
+            for ((w, h) in threeSizes) {
+                val density = TvMetrics.density(w, h)
+                val navPx = (TvNavHeight.value * density).toInt()
+                for ((name, spec) in specs) {
+                    val img = sceneImage(w, h, white = true) { TvBackdropLayer(spec) }
+                    var maxRowJump = 0
+                    var maxColJump = 0
+                    for (y in 1 until h) for (x in 0 until w) {
+                        val d = maxChannelDiff(img.getRGB(x, y), img.getRGB(x, y - 1))
+                        if (d > maxRowJump) maxRowJump = d
+                    }
+                    for (y in 0 until h) for (x in 1 until w) {
+                        val d = maxChannelDiff(img.getRGB(x, y), img.getRGB(x - 1, y))
+                        if (d > maxColJump) maxColJump = d
+                    }
+                    assertTrue(maxRowJump <= 8, "$name ${w}x$h: a smooth fade changes at most 8/255 from one row to the next, was $maxRowJump (a hard edge in or below the bar)")
+                    assertTrue(maxColJump <= 8, "$name ${w}x$h: a smooth fade changes at most 8/255 from one column to the next, was $maxColJump")
+
+                    // the picture shows below the bar and fades into the page colour (a white picture makes the picture area clearly lighter)
+                    val below = img.getRGB(w / 2, navPx + (h - navPx) / 8)
+                    assertTrue(luminance(below) > luminance(pageBg) + 0.03, "$name ${w}x$h: the picture is shown below the bar, was ${Integer.toHexString(below)}")
+                    val bottom = img.getRGB(w / 2, h - 2)
+                    assertTrue(maxChannelDiff(bottom, pageBg) <= 1, "$name ${w}x$h: the backdrop ends in the page colour at the bottom, was ${Integer.toHexString(bottom)}")
+
+                    // the bar over the white picture: the brightest background pixel of the bar region and the nav bar's own text colours
+                    var brightest = 0
+                    var brightestLum = -1.0
+                    for (y in 0 until navPx) for (x in 0 until w) {
+                        val c = img.getRGB(x, y)
+                        val l = relativeLuminance(c)
+                        if (l > brightestLum) {
+                            brightestLum = l
+                            brightest = c
+                        }
+                    }
+                    val cWhite = contrastRatio(whiteText, brightest)
+                    val cTab = contrastRatio(compositeOver(0xB3FFFFFF.toInt(), brightest), brightest)
+                    assertTrue(cWhite >= 4.5, "$name ${w}x$h: white bar text over the brightest bar pixel has $cWhite:1, needs 4.5:1")
+                    assertTrue(cTab >= 4.5, "$name ${w}x$h: unselected tab text (0xB3 white) over the brightest bar pixel has $cTab:1, needs 4.5:1")
+
+                    // the full picture: the real top bar with its tabs, Source and profile drawn over the white backdrop is readable too
+                    val full = sceneImage(w, h, white = true) {
+                        Box(Modifier.fillMaxSize()) {
+                            TvBackdropLayer(spec)
+                            Column(Modifier.fillMaxSize()) {
+                                TvNavBar(previewSource = "DemoFlix", previewProfile = "Alex", overBackdrop = true)
+                            }
+                        }
+                    }
+                    // the left gutter (inside the safe edge, before the first tab) shows the bar background without text over the white picture
+                    val gutter = full.getRGB((4 * density).toInt(), (navPx * 0.6f).toInt())
+                    assertTrue(contrastRatio(whiteText, gutter) >= 4.5, "$name ${w}x$h: the real top bar over the white picture keeps white text at 4.5:1 (gutter ${Integer.toHexString(gutter)})")
+                    // and the tabs themselves are drawn (white-ish text pixels exist in the bar)
+                    var bright = 0
+                    for (y in 0 until navPx) for (x in 0 until w) if (relativeLuminance(full.getRGB(x, y)) > 0.45) bright++
+                    assertTrue(bright > 50, "$name ${w}x$h: the top bar's text is drawn over the backdrop")
+                }
+            }
+        } finally {
             TvMode.setForTest(false)
         }
     }
