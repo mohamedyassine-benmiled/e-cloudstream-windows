@@ -74,6 +74,8 @@ import com.lagradost.desktop.ui.tv.tvHomeLines
 import com.lagradost.desktop.ui.tv.TV_HOME_FEATURED
 import com.lagradost.desktop.ui.tv.verticalLines
 import com.lagradost.desktop.ui.screens.player.TvPlayerPreview
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.swing.Swing
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect
@@ -145,31 +147,42 @@ class TvUiRenderTest {
         return org.jetbrains.skia.Bitmap.makeFromImage(snapshot).asComposeImageBitmap()
     }
 
+    /** Runs [block] on the UI thread and hands its result or its failure back to the test */
+    private fun <T> onUiThread(block: () -> T): T {
+        var result: Result<T>? = null
+        java.awt.EventQueue.invokeAndWait { result = runCatching(block) }
+        return result!!.getOrThrow()
+    }
+
+    /**
+     * Draws [frames] frames of 20 ms and returns the last one as a PNG. Composition, effects and drawing all stay on the UI thread, as in
+     * the app: by default a scene goes on with its effects on whichever thread woke them, and Compose refuses that during a drawing.
+     */
     @OptIn(InternalComposeUiApi::class)
+    private fun drawPng(width: Int, height: Int, frames: Int, content: @Composable () -> Unit): ByteArray {
+        val scene = onUiThread { ImageComposeScene(width = width, height = height, coroutineContext = Dispatchers.Swing, content = content) }
+        try {
+            // one turn of the UI thread per frame, so effects and posted work run between two frames
+            for (frame in 0 until frames) onUiThread { scene.render(frame * 20_000_000L) }
+            return onUiThread { scene.render(frames * 20_000_000L).encodeToData(EncodedImageFormat.PNG)?.bytes } ?: error("PNG could not be encoded")
+        } finally {
+            onUiThread { scene.close() }
+        }
+    }
+
     private fun render(name: String, width: Int, height: Int, content: @Composable () -> Unit) {
         val density = TvMetrics.density(width, height)
-        val scene = ImageComposeScene(width = width, height = height) {
+        // 600 ms: focus requests (the hosted IPTV panel asks for its address box after two frames), LaunchedEffects and the 110 ms focus
+        // animations all settle before the picture is taken
+        val png = drawPng(width, height, frames = 30) {
             CompositionLocalProvider(LocalDensity provides Density(density, 1f), LocalTvArtwork provides { url -> art(url) }) {
                 FluentTheme {
                     Box(Modifier.fillMaxSize().background(Fluent.colors.bg)) { content() }
                 }
             }
         }
-        try {
-            // frames of 20 ms, up to ~600 ms: focus requests (the hosted IPTV panel asks for its address box after two frames),
-            // LaunchedEffects and the 110 ms focus animations all settle before the picture is taken
-            var nanos = 0L
-            var image = scene.render(nanos)
-            repeat(30) {
-                nanos += 20_000_000L
-                image = scene.render(nanos)
-            }
-            val data = image.encodeToData(EncodedImageFormat.PNG) ?: error("PNG could not be encoded")
-            outDir.mkdirs()
-            File(outDir, "${name}_${width}x${height}.png").writeBytes(data.bytes)
-        } finally {
-            scene.close()
-        }
+        outDir.mkdirs()
+        File(outDir, "${name}_${width}x${height}.png").writeBytes(png)
     }
 
     private fun both(name: String, content: @Composable () -> Unit) {
@@ -565,10 +578,9 @@ class TvUiRenderTest {
         org.jetbrains.skia.Bitmap.makeFromImage(surface.makeImageSnapshot()).asComposeImageBitmap()
     }
 
-    @OptIn(InternalComposeUiApi::class)
     private fun sceneImage(width: Int, height: Int, white: Boolean, content: @Composable () -> Unit): java.awt.image.BufferedImage {
         val density = TvMetrics.density(width, height)
-        val scene = ImageComposeScene(width = width, height = height) {
+        val png = drawPng(width, height, frames = 6) {
             CompositionLocalProvider(
                 LocalDensity provides Density(density, 1f),
                 LocalTvArtwork provides { url -> if (url == null) null else if (white) whiteArt else art(url) },
@@ -576,18 +588,7 @@ class TvUiRenderTest {
                 FluentTheme { Box(Modifier.fillMaxSize().background(Fluent.colors.bg)) { content() } }
             }
         }
-        try {
-            var nanos = 0L
-            var image = scene.render(nanos)
-            repeat(6) {
-                nanos += 20_000_000L
-                image = scene.render(nanos)
-            }
-            val data = image.encodeToData(EncodedImageFormat.PNG) ?: error("PNG could not be encoded")
-            return ImageIO.read(java.io.ByteArrayInputStream(data.bytes))
-        } finally {
-            scene.close()
-        }
+        return ImageIO.read(java.io.ByteArrayInputStream(png))
     }
 
     private fun maxChannelDiff(a: Int, b: Int): Int = maxOf(

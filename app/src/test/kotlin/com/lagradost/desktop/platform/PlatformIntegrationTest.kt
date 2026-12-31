@@ -44,17 +44,19 @@ class PlatformIntegrationTest {
 
     @Test
     fun testSingleInstanceIpcForwarding() {
-        val testPort = 53535
+        // a free port: a fixed one can already be taken on the machine
+        val testPort = java.net.ServerSocket(0).use { it.localPort }
         System.setProperty("cloudstream.ipcport", testPort.toString())
 
         val latch = CountDownLatch(1)
         var receivedArgs: List<String>? = null
 
         try {
-            SingleInstanceIpc.startServer { args ->
+            val started = SingleInstanceIpc.startServer { args ->
                 receivedArgs = args
                 latch.countDown()
             }
+            assertTrue(started, "the server should bind port $testPort")
 
             val testArgs = arrayOf("cloudstreamrepo://https://example.com/repo", "test_query")
             val sent = SingleInstanceIpc.sendArgsToExistingInstance(testArgs)
