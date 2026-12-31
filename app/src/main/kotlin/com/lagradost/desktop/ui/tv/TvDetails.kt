@@ -186,6 +186,34 @@ internal fun tvPlayTarget(resumeTarget: ResultEpisode?, movieEpisode: ResultEpis
  * The episodes whose stills are open with spoilers hidden: null when spoilers are shown; otherwise the desktop rule of the title page
  * (every episode up to the furthest watched or started, or for the account's cloud progress what it knows better; see openEpisodeIds).
  */
+/**
+ * Everything the title page's model is rebuilt from (the keys of its remember). [openIds] is one of them: it is not only a function of the
+ * episodes (hide spoilers, the cloud progress that says how far the account watched), so it has to be named here on its own.
+ */
+internal fun tvDetailsModelKeys(
+    d: Any?,
+    eps: List<ResultEpisode>,
+    movieEp: Any?,
+    ranges: Any?,
+    selectedRangeIdx: Int?,
+    seasons: Any?,
+    selectedSeasonIdx: Int?,
+    resume: Any?,
+    recommendations: Any?,
+    watch: Any?,
+    trailers: Any?,
+    routeName: String?,
+    dubs: Any?,
+    dubIdx: Int?,
+    hideSpoilers: Boolean,
+    hideSpoilerTitles: Boolean,
+    revealed: Set<Int>,
+    openIds: Set<Int>?,
+): Array<Any?> = arrayOf(
+    d, eps, movieEp, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, routeName, dubs, dubIdx,
+    hideSpoilers, hideSpoilerTitles, revealed, openIds,
+)
+
 internal fun tvOpenEpisodeIds(eps: List<ResultEpisode>, hideSpoilers: Boolean, cloud: ((ResultEpisode) -> Boolean?)? = null): Set<Int>? = when {
     !hideSpoilers -> null
     cloud == null -> openEpisodeIds(eps)
@@ -609,7 +637,11 @@ internal fun TvDetailsKeyLayer(
     onSimilarMenu: (com.lagradost.cloudstream3.SearchResponse) -> Unit,
 ) {
     val rows = layout?.all.orEmpty()
-    TvLayer(TvInput.PAGE, enabled = active, longOk = { true }) { press ->
+    // a held OK is the Menu key only on the rows that have a menu (episodes and similar titles); elsewhere a held OK is a plain OK
+    TvLayer(TvInput.PAGE, enabled = active, longOk = {
+        val focused = rows.firstOrNull { it.line.key == cursor.row }
+        cursor.item != null && (focused is DetailRow.Episodes || focused is DetailRow.Similar)
+    }) { press ->
         val row = rows.firstOrNull { it.line.key == cursor.row }
         fun itemIndex(): Int {
             val item = cursor.item ?: return -1
@@ -732,7 +764,9 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     val nextKey: String? = if (playEp != null && (eps.size > 1 || TvEpisodes.chips(eps.size) != null)) tvEpisodeKey(playEp) else null
     // the spoiler rule of the desktop title page (openEpisodeIds), with the account's cloud progress when it knows better
     val openIds: Set<Int>? = tvOpenEpisodeIds(eps, hideSpoilers, if (vm.hasCloudProgress()) ({ ep -> vm.cloudEpisodeIsRevealed(ep) }) else null)
-    val model: TvDetailsModel? = remember(d, eps, movieEp, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, route.name, dubs, dubIdx, hideSpoilers, hideSpoilerTitles, revealed) {
+    // the open episodes come from the account's cloud progress when it is known; that progress can arrive after the episodes did (the same
+    // episode list), so the open set is a key of its own: without it an episode the cloud says was reached stayed covered
+    val model: TvDetailsModel? = remember(*tvDetailsModelKeys(d, eps, movieEp, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, route.name, dubs, dubIdx, hideSpoilers, hideSpoilerTitles, revealed, openIds)) {
         d?.let { data ->
             // the show's own artwork under episodes without a still (its headers go to stills on the same host only)
             val fallbackArt = data.backgroundPosterUrl ?: data.posterImage ?: route.poster

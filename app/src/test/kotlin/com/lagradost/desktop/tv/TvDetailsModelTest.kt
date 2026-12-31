@@ -17,6 +17,7 @@ import com.lagradost.desktop.ui.tv.TvDetailsModel
 import com.lagradost.desktop.ui.tv.TvDubModel
 import com.lagradost.desktop.ui.tv.TvEpisodeModel
 import com.lagradost.desktop.ui.tv.detailRows
+import com.lagradost.desktop.ui.tv.tvDetailsModelKeys
 import com.lagradost.desktop.ui.tv.tvEpisodeModels
 import com.lagradost.desktop.ui.tv.tvOpenEpisodeIds
 import com.lagradost.desktop.ui.tv.tvSeasonLabel
@@ -148,6 +149,27 @@ class TvDetailsModelTest {
         assertFalse(shown[3].covered)
         assertEquals("The Fourth", shown[3].title)
         assertTrue(shown[3].spoiler && shown[3].revealed, "the episode is still ahead, it is just revealed by the viewer")
+    }
+
+    @Test
+    fun theTitlePageModelIsRebuiltWhenCloudProgressChangesWhichEpisodesAreOpen() {
+        // the open episodes come from the account's cloud progress when it is known; that progress can arrive after the episodes did (the same
+        // episode list). The open set is a key of the model on its own: without it the episode the cloud says was reached stayed covered.
+        val eps = listOf(ep(1, 1, "Pilot", watched = true), ep(2, 2, "The Second"), ep(3, 3, "The Third"))
+        val local = tvOpenEpisodeIds(eps, hideSpoilers = true)
+        assertEquals(setOf(1), local, "local progress: only the pilot was reached")
+        val cloud = tvOpenEpisodeIds(eps, hideSpoilers = true) { ep -> if (ep.id == 2) true else null }
+        assertEquals(setOf(1, 2), cloud, "the cloud knows episode 2 was reached")
+        val a = tvDetailsModelKeys(null, eps, null, null, null, null, null, null, null, null, null, "Title", null, null, true, false, emptySet(), local)
+        val b = tvDetailsModelKeys(null, eps, null, null, null, null, null, null, null, null, null, "Title", null, null, true, false, emptySet(), cloud)
+        assertFalse(a.contentEquals(b), "the keys differ when only the open episodes changed (the cloud progress arrived later)")
+        val c = tvDetailsModelKeys(null, eps, null, null, null, null, null, null, null, null, null, "Title", null, null, true, false, emptySet(), cloud)
+        assertTrue(b.contentEquals(c), "the same open episodes give the same keys")
+        // and the episode models built from them really differ for the same list of episodes
+        val before = tvEpisodeModels(eps, null, 0L, local, emptySet(), hideSpoilerTitles = false)
+        val after = tvEpisodeModels(eps, null, 0L, cloud, emptySet(), hideSpoilerTitles = false)
+        assertTrue(before[1].covered, "episode 2 is covered with local progress only")
+        assertFalse(after[1].covered, "episode 2 is open once the cloud says it was reached")
     }
 
     @Test
