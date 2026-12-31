@@ -37,6 +37,31 @@ object HlsProxy {
     private val interceptorsById = ConcurrentHashMap<String, okhttp3.Interceptor>()
     // wrapped streams that must route segments, init segments, and keys through /seg so session headers are sent upstream
     private val proxyMediaIds = ConcurrentHashMap.newKeySet<String>()
+    private class IptvSession(val origin: PrivateNetworkHttp.PlaybackOrigin) {
+        private val tokens = ConcurrentHashMap<String, String>()
+        val addresses = ConcurrentHashMap<String, String>()
+
+        fun tokenFor(url: String): String = tokens.computeIfAbsent(url) {
+            PrivateNetworkHttp.newSessionId().also { token -> addresses[token] = url }
+        }
+    }
+    private val iptvSessions = ConcurrentHashMap<String, IptvSession>()
+
+    private fun playbackOrigin(id: String?) = id?.let { iptvSessions[it]?.origin }
+
+    private fun blockedStatus(id: String) =
+        if (iptvSessions.containsKey(id)) PrivateNetworkHttp.PLAYBACK_ADDRESS_BLOCKED_STATUS else 403
+
+    private fun resourceAddress(route: String, url: String, id: String): String {
+        val key = iptvSessions[id]?.tokenFor(url) ?: URLEncoder.encode(url, "UTF-8")
+        return "http://127.0.0.1:${server.address.port}/$route?h=$id&u=$key"
+    }
+
+    private fun resourceUrl(ex: HttpExchange, id: String): String? {
+        val key = query(ex, "u") ?: return null
+        val session = iptvSessions[id] ?: return key
+        return session.addresses[key]
+    }
     // cookies handed out by the CDN per session, shared via ProxyCookieStore
     private val cookiesById = ConcurrentHashMap<String, ProxyCookieStore>()
     // URLs authorized for /pl and /seg per active session (root playlist + rewritten playlist entries only)
@@ -58,13 +83,13 @@ object HlsProxy {
         allowedSegmentsById.computeIfAbsent(id) { ConcurrentHashMap.newKeySet() }.add(url)
     }
 
-    private fun isAllowedUrl(url: String): Boolean =
-        runCatching { PrivateNetworkHttp.isAllowedHttpUrl(toUri(url).toString()) }.getOrDefault(false)
+    private fun isAllowedUrl(url: String, id: String? = null): Boolean =
+        runCatching { PrivateNetworkHttp.isAllowedHttpUrl(toUri(url).toString(), playbackOrigin(id)) }.getOrDefault(false)
 
-    internal fun requireAllowedUrl(url: String): String {
+    internal fun requireAllowedUrl(url: String, id: String? = null): String {
         val normalized = runCatching { toUri(url).toString() }
             .getOrElse { throw PrivateNetworkBlockedException("Blocked malformed URL") }
-        PrivateNetworkHttp.requireAllowedHttpUrl(normalized)
+        PrivateNetworkHttp.requireAllowedHttpUrl(normalized, playbackOrigin(id))
         return normalized
     }
 
@@ -180,6 +205,7 @@ object HlsProxy {
         val interceptorHash: Int,
         val callTimeoutSec: Long,
         val readTimeoutSec: Long,
+        val playbackOrigin: PrivateNetworkHttp.PlaybackOrigin?,
     )
     private class CachedClient(
         val base: okhttp3.OkHttpClient,
@@ -193,8 +219,10 @@ object HlsProxy {
         interceptor: okhttp3.Interceptor?,
         callTimeoutSec: Long,
         readTimeoutSec: Long = -1L,
+        id: String? = null,
     ): okhttp3.OkHttpClient {
-        val key = ClientKey(System.identityHashCode(base), System.identityHashCode(interceptor), callTimeoutSec, readTimeoutSec)
+        val origin = playbackOrigin(id)
+        val key = ClientKey(System.identityHashCode(base), System.identityHashCode(interceptor), callTimeoutSec, readTimeoutSec, origin)
         clientCache[key]?.let { hit ->
             if (hit.base === base && hit.interceptor === interceptor) return hit.client
         }
@@ -204,7 +232,7 @@ object HlsProxy {
                 if (readTimeoutSec >= 0L) readTimeout(readTimeoutSec, java.util.concurrent.TimeUnit.SECONDS)
                 interceptor?.let { addInterceptor(it) }
             }
-        val built = PrivateNetworkHttp.guard(builder, base.dns).build()
+        val built = PrivateNetworkHttp.guard(builder, base.dns, origin).build()
         if (clientCache.size > 32) clientCache.clear()
         clientCache[key] = CachedClient(base, interceptor, built)
         return built
@@ -220,11 +248,11 @@ object HlsProxy {
     fun fetchSessionResource(address: String, url: String, maxBytes: Int): ByteArray? {
         val id = idOf(address) ?: return null
         val headers = headersById[id] ?: return null
-        if (allowedSegmentsById[id]?.contains(url) != true || !isAllowedUrl(url)) return null
-        requireAllowedUrl(url)
+        if (allowedSegmentsById[id]?.contains(url) != true || !isAllowedUrl(url, id)) return null
+        requireAllowedUrl(url, id)
         val interceptor = interceptorsById[id]
         val base = com.lagradost.cloudstream3.app.baseClient
-        val client = guardedClient(base, interceptor, callTimeoutSec = if (interceptor != null) 60L else 15L)
+        val client = guardedClient(base, interceptor, callTimeoutSec = if (interceptor != null) 60L else 15L, id = id)
         val call = client.newCall(requestFor(url, headers, id))
         activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
         return try {
@@ -446,6 +474,7 @@ object HlsProxy {
             headersById.remove(id)
             interceptorsById.remove(id)
             proxyMediaIds.remove(id)
+            iptvSessions.remove(id)
             cookiesById.remove(id)
             allowedPlaylistsById.remove(id)
             allowedSegmentsById.remove(id)
@@ -482,6 +511,7 @@ object HlsProxy {
         headersById.clear()
         interceptorsById.clear()
         proxyMediaIds.clear()
+        iptvSessions.clear()
         cookiesById.clear()
         allowedPlaylistsById.clear()
         allowedSegmentsById.clear()
@@ -512,7 +542,7 @@ object HlsProxy {
      * ~6 s). Each is handed out once, then dropped.
      */
     private fun prefetchSegment(url: String, id: String, headers: Map<String, String>): String {
-        requireAllowedUrl(url)
+        requireAllowedUrl(url, id)
         allowSegment(id, url)
         val key = "$id|$url"
         synchronized(firstSegmentsLock) {
@@ -521,7 +551,7 @@ object HlsProxy {
                 firstSegments[key] = download(url, headers, interceptorsById[id], id, cacheKey = key)
             }
         }
-        return "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(url, "UTF-8")}"
+        return resourceAddress("seg", url, id)
     }
 
     private const val SEGMENT_RETRIES = 3
@@ -534,11 +564,11 @@ object HlsProxy {
             sidePool.execute {
                 var call: okhttp3.Call? = null
                 try {
-                    requireAllowedUrl(url)
+                    requireAllowedUrl(url, id)
                     for (attempt in 1..SEGMENT_RETRIES) {
                         if (incoming.cancelled) break
                         val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-                        val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else 20L)
+                        val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else 20L, id = id)
                         call = client.newCall(requestFor(url, headers, id))
                         incoming.call = call
                         if (incoming.cancelled) { call.cancel(); break }
@@ -547,7 +577,7 @@ object HlsProxy {
                             call.execute().use { r ->
                                 rememberCookies(id, r)
                                 if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES && !incoming.cancelled) {
-                                    Log.w(TAG, "segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
+                                    Log.w(TAG, "segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying")
                                     Thread.sleep(250L * attempt)
                                     return@use
                                 }
@@ -575,12 +605,12 @@ object HlsProxy {
                                 return@execute
                             }
                         } catch (e: PrivateNetworkBlockedException) {
-                            incoming.answered(403, -1L)
+                            incoming.answered(blockedStatus(id), -1L)
                             throw e
                         } catch (t: Throwable) {
                             val stopped = incoming.cancelled || incoming.overflowed || t.message?.contains("cancel", ignoreCase = true) == true
                             if (!stopped && incoming.code == 0 && attempt < SEGMENT_RETRIES) {
-                                Log.w(TAG, "segment request failed (attempt $attempt/$SEGMENT_RETRIES), retrying: $t")
+                                Log.w(TAG, "segment request failed (attempt $attempt/$SEGMENT_RETRIES), retrying: ${t.javaClass.simpleName}")
                                 runCatching { Thread.sleep(250L * attempt) }
                                 continue
                             }
@@ -593,14 +623,14 @@ object HlsProxy {
                     }
                 } catch (e: PrivateNetworkBlockedException) {
                     incoming.failed = true
-                    if (incoming.code == 0) incoming.answered(403, -1L)
+                    if (incoming.code == 0) incoming.answered(blockedStatus(id), -1L)
                     Log.w(TAG, "segment download blocked: ${e.message}")
                 } catch (t: Throwable) {
                     if (!incoming.overflowed) {
                         incoming.failed = true
                         // cancelled: the player went away or the stream was closed (cancel / cancelAll)
                         val stopped = incoming.cancelled || t.message?.contains("cancel", ignoreCase = true) == true
-                        val line = "segment download ended (status ${incoming.code}, ${incoming.await(Int.MAX_VALUE, 0).size} bytes): $t"
+                        val line = "segment download ended (status ${incoming.code}, ${incoming.await(Int.MAX_VALUE, 0).size} bytes): ${t.javaClass.simpleName}"
                         if (stopped) Log.d(TAG, line) else Log.w(TAG, line)
                     }
                 } finally {
@@ -619,9 +649,9 @@ object HlsProxy {
         val id = query(ex, "h").orEmpty()
         val headers = if (id.isNotEmpty()) headersById[id] else null
         if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headers), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(headers))) return
-        val url = query(ex, "u")
-        if (headers == null || url.isNullOrEmpty() || allowedSegmentsById[id]?.contains(url) != true || !isAllowedUrl(url)) {
-            ex.sendResponseHeaders(403, -1)
+        val url = resourceUrl(ex, id)
+        if (headers == null || url.isNullOrEmpty() || allowedSegmentsById[id]?.contains(url) != true || !isAllowedUrl(url, id)) {
+            ex.sendResponseHeaders(blockedStatus(id), -1)
             ex.close()
             return
         }
@@ -701,12 +731,12 @@ object HlsProxy {
 
     /** Direct pass-through streaming for non-prefetched or >16 MiB segments, stripping any disguised header from the initial probe window without buffering the full segment in memory. */
     private fun passThrough(ex: HttpExchange, url: String, id: String) {
-        requireAllowedUrl(url)
+        requireAllowedUrl(url, id)
         val headers = headersById[id].orEmpty()
         val interceptor = interceptorsById[id]
         for (attempt in 1..SEGMENT_RETRIES) {
             val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-            val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else 20L)
+            val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else 20L, id = id)
             val call = client.newCall(requestFor(url, headers, id))
             activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
             var headersSent = false
@@ -714,7 +744,7 @@ object HlsProxy {
                 call.execute().use { r ->
                     rememberCookies(id, r)
                     if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES) {
-                        Log.w(TAG, "pass-through segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
+                        Log.w(TAG, "pass-through segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying")
                         Thread.sleep(250L * attempt)
                         return@use
                     }
@@ -773,12 +803,12 @@ object HlsProxy {
                     return
                 }
             } catch (e: PrivateNetworkBlockedException) {
-                if (!headersSent) { ex.sendResponseHeaders(403, -1); ex.close() }
+                if (!headersSent) { ex.sendResponseHeaders(blockedStatus(id), -1); ex.close() }
                 return
             } catch (t: Throwable) {
                 val cancelled = t.message?.contains("cancel", ignoreCase = true) == true
                 if (!headersSent && !cancelled && attempt < SEGMENT_RETRIES) {
-                    Log.w(TAG, "pass-through segment failed (attempt $attempt/$SEGMENT_RETRIES), retrying: $t")
+                    Log.w(TAG, "pass-through segment failed (attempt $attempt/$SEGMENT_RETRIES), retrying: ${t.javaClass.simpleName}")
                     runCatching { Thread.sleep(250L * attempt) }
                     continue
                 }
@@ -791,11 +821,11 @@ object HlsProxy {
 
     /** Continues streaming an unknown-length segment directly from upstream starting at byte offset [skipBytes]. */
     private fun resumePassThrough(url: String, id: String, skipBytes: Long, out: java.io.OutputStream) {
-        requireAllowedUrl(url)
+        requireAllowedUrl(url, id)
         val headers = headersById[id].orEmpty()
         val interceptor = interceptorsById[id]
         val base = com.lagradost.cloudstream3.app.baseClient
-        val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else 20L)
+        val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else 20L, id = id)
         val req = requestFor(url, headers, id).newBuilder().header("Range", "bytes=$skipBytes-").build()
         val call = client.newCall(req)
         activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
@@ -825,12 +855,12 @@ object HlsProxy {
     }
 
     private fun passRange(ex: HttpExchange, url: String, id: String, range: String) {
-        requireAllowedUrl(url)
+        requireAllowedUrl(url, id)
         val req = requestFor(url, headersById[id].orEmpty(), id).newBuilder().header("Range", range).build()
         val interceptor = interceptorsById[id]
         for (attempt in 1..SEGMENT_RETRIES) {
             val base = if (attempt > 1) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-            val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else -1L)
+            val client = guardedClient(base, interceptor, callTimeoutSec = 0L, readTimeoutSec = if (interceptor != null) 60L else -1L, id = id)
             val call = client.newCall(req)
             activeCalls.computeIfAbsent(id) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
             var headersSent = false
@@ -838,7 +868,7 @@ object HlsProxy {
                 call.execute().use { r ->
                     rememberCookies(id, r)
                     if (r.code in TRANSIENT_SEGMENT_STATUS && attempt < SEGMENT_RETRIES) {
-                        Log.w(TAG, "range segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying: ${url.take(100)}")
+                        Log.w(TAG, "range segment HTTP ${r.code} (attempt $attempt/$SEGMENT_RETRIES), retrying")
                         Thread.sleep(250L * attempt)
                         return@use
                     }
@@ -851,12 +881,12 @@ object HlsProxy {
                     return
                 }
             } catch (e: PrivateNetworkBlockedException) {
-                if (!headersSent) { ex.sendResponseHeaders(403, -1); ex.close() }
+                if (!headersSent) { ex.sendResponseHeaders(blockedStatus(id), -1); ex.close() }
                 return
             } catch (t: Throwable) {
                 val cancelled = t.message?.contains("cancel", ignoreCase = true) == true
                 if (!headersSent && !cancelled && attempt < SEGMENT_RETRIES) {
-                    Log.w(TAG, "range segment failed (attempt $attempt/$SEGMENT_RETRIES), retrying: $t")
+                    Log.w(TAG, "range segment failed (attempt $attempt/$SEGMENT_RETRIES), retrying: ${t.javaClass.simpleName}")
                     runCatching { Thread.sleep(250L * attempt) }
                     continue
                 }
@@ -953,7 +983,7 @@ object HlsProxy {
         onCall: ((okhttp3.Call) -> Unit)? = null,
     ): String? = runCatching {
         if (Thread.currentThread().isInterrupted) return null
-        if (!isAllowedUrl(url)) return null
+        if (!isAllowedUrl(url, id)) return null
         val (code, bytes, finalUrl) = getFull(url, headers, interceptorsById[id], id, onCall = onCall)
         if (code !in 200..299) return null
         val text = String(bytes, Charsets.UTF_8)
@@ -961,7 +991,7 @@ object HlsProxy {
         val segments = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.toList()
         segments.singleOrNull()?.let {
             val resolved = resolve(finalUrl, it)
-            if (!isAllowedUrl(resolved)) return null
+            if (!isAllowedUrl(resolved, id)) return null
             allowSegment(id, resolved)
             return resolved
         }
@@ -1149,11 +1179,14 @@ object HlsProxy {
         startBehindSeconds: Double = 0.0,
         audioLanguage: String? = null,
         proxyMedia: Boolean = false,
+        playbackOrigin: PrivateNetworkHttp.PlaybackOrigin? = null,
     ): String {
-        require(isAllowedUrl(url)) { "Blocked private-network URL" }
+        if (playbackOrigin == null) require(isAllowedUrl(url)) { "Blocked private-network URL" }
+        else PrivateNetworkHttp.requireAllowedHttpUrl(toUri(url).toString(), playbackOrigin)
         syncResourceBudget()
         val normalizedUrl = toUri(url).toString()
         val id = PrivateNetworkHttp.newSessionId()
+        if (playbackOrigin != null) iptvSessions[id] = IptvSession(playbackOrigin)
         headersById[id] = headers
         // the audio language chosen before (see oneAudio); none for a live channel, which keeps its own
         if (audioLanguage != null) audioWantedById[id] = audioLanguage
@@ -1191,7 +1224,7 @@ object HlsProxy {
             }
             val keep = (cut.cutSeq - seq0 + 1).toInt()
             if (keep >= n) return@runCatching text
-            Log.i(TAG, "live start: ${n - keep} newest segments of ${n} left out of the first copy of the playlist (${url.substringBefore('?').takeLast(40)}), playback starts about ${cut.seconds.toInt()} s behind live (or at the oldest picture when the channel keeps less)")
+            Log.i(TAG, "live start: ${n - keep} newest segments of ${n} left out of the first copy of the playlist, playback starts about ${cut.seconds.toInt()} s behind live (or at the oldest picture when the channel keeps less)")
             lines.subList(0, extinfLines[keep]).joinToString("\n") + "\n"
         }.getOrDefault(text)
     }
@@ -1285,7 +1318,7 @@ object HlsProxy {
 
     private fun playlistAddress(url: String, id: String): String {
         allowPlaylist(id, url)
-        return "http://127.0.0.1:${server.address.port}/pl?h=$id&u=${URLEncoder.encode(url, "UTF-8")}"
+        return resourceAddress("pl", url, id)
     }
 
     private fun fail(ex: HttpExchange, t: Throwable) {
@@ -1293,14 +1326,14 @@ object HlsProxy {
         val blocked = t is PrivateNetworkBlockedException || t.cause is PrivateNetworkBlockedException
         if (blocked) {
             Log.w(TAG, "$what request blocked: ${t.message ?: t.cause?.message}")
-            runCatching { ex.sendResponseHeaders(403, -1) }
+            runCatching { ex.sendResponseHeaders(blockedStatus(query(ex, "h").orEmpty()), -1) }
             ex.close()
             return
         }
         // the player closed the connection (a seek, a quality switch, the player closed): normal, not a failure (65 of the 72 warnings of a real log)
         val playerLeft = t is java.io.IOException && listOf("aborted by the software", "Socket closed", "insufficient bytes written", "Broken pipe")
             .any { t.message?.contains(it, ignoreCase = true) == true }
-        if (playerLeft) Log.d(TAG, "$what request ended by the player: ${t.message}") else Log.w(TAG, "$what request failed: ${t.message ?: t.javaClass.simpleName}")
+        if (playerLeft) Log.d(TAG, "$what request ended by the player") else Log.w(TAG, "$what request failed: ${t.javaClass.simpleName}")
         runCatching { ex.sendResponseHeaders(502, -1) }
         ex.close()
     }
@@ -1364,6 +1397,7 @@ object HlsProxy {
      * read timeout ("SocketTimeoutException: timeout", an HTTP/2 stream) while the others came in 15-900 ms from the same server: 14 s of nothing, twice.
      */
     private fun getHedged(url: String, headers: Map<String, String>, interceptor: okhttp3.Interceptor?, id: String): Triple<Int, ByteArray, String> {
+        if (iptvSessions.containsKey(id)) return getFull(url, headers, interceptor, id)
         val firstCall = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>()
         val secondCall = java.util.concurrent.atomic.AtomicReference<okhttp3.Call?>()
         val first = java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id, onCall = { firstCall.set(it) }) }, hedgePool)
@@ -1373,11 +1407,11 @@ object HlsProxy {
         } catch (e: java.util.concurrent.ExecutionException) {
             throw e.cause ?: e
         }
-        Log.i(TAG, "playlist slow (${hedgeAfterMs} ms): asking again on a new connection: ${url.take(100)}")
+        Log.i(TAG, "playlist slow (${hedgeAfterMs} ms): asking again on a new connection")
         val second = try {
             java.util.concurrent.CompletableFuture.supplyAsync({ getFull(url, headers, interceptor, id, fresh = true, onCall = { secondCall.set(it) }) }, hedgePool)
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            Log.w(TAG, "hedge pool saturated, continuing to wait on first playlist request: ${url.take(100)}")
+            Log.w(TAG, "hedge pool saturated, continuing to wait on first playlist request")
             try {
                 return first.get(60, java.util.concurrent.TimeUnit.SECONDS)
             } catch (e: java.util.concurrent.ExecutionException) {
@@ -1410,9 +1444,9 @@ object HlsProxy {
         fresh: Boolean = false,
         onCall: ((okhttp3.Call) -> Unit)? = null,
     ): Triple<Int, ByteArray, String> {
-        requireAllowedUrl(url)
+        requireAllowedUrl(url, id)
         val base = if (fresh) freshBaseClient() else com.lagradost.cloudstream3.app.baseClient
-        val client = guardedClient(base, interceptor, callTimeoutSec = if (interceptor != null) 60L else 20L)
+        val client = guardedClient(base, interceptor, callTimeoutSec = if (interceptor != null) 60L else 20L, id = id)
         val call = client.newCall(requestFor(url, headers, id))
         onCall?.invoke(call)
         if (id != null) {
@@ -1442,13 +1476,13 @@ object HlsProxy {
         val (code, bytes, finalUrl) = getHedged(url, headers, interceptorsById[id], id)
         if (code !in 200..299) {
             upstreamStatusById[id] = code
-            Log.w(TAG, "playlist $code: ${url.take(120)}")
+            Log.w(TAG, "playlist HTTP $code")
             Fetched(code, ByteArray(0), false)
         } else {
             upstreamStatusById.remove(id)
-            requireAllowedUrl(finalUrl)
+            requireAllowedUrl(finalUrl, id)
             val text = String(bytes, Charsets.UTF_8)
-            if (finalUrl.substringBefore('?') != url.substringBefore('?')) Log.i(TAG, "playlist redirected: segments come from ${finalUrl.substringBefore('?').take(100)}")
+            if (finalUrl.substringBefore('?') != url.substringBefore('?')) Log.i(TAG, "playlist redirected")
             val isLive = text.contains("#EXTINF") && !text.contains("#EXT-X-ENDLIST")
             // what the player is given may start behind the live edge (see [wrap]); everything known about the window is taken from the whole playlist
             val served = if (isLive) startBehindCut(id, url, text) else text
@@ -1466,9 +1500,9 @@ object HlsProxy {
         val id = query(ex, "h").orEmpty()
         val headers = if (id.isNotEmpty()) headersById[id] else null
         if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(headers), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(headers))) return
-        val url = query(ex, "u")
-        if (headers == null || url.isNullOrEmpty() || allowedPlaylistsById[id]?.contains(url) != true || !isAllowedUrl(url)) {
-            ex.sendResponseHeaders(403, -1)
+        val url = resourceUrl(ex, id)
+        if (headers == null || url.isNullOrEmpty() || allowedPlaylistsById[id]?.contains(url) != true || !isAllowedUrl(url, id)) {
+            ex.sendResponseHeaders(blockedStatus(id), -1)
             ex.close()
             return
         }
@@ -1480,7 +1514,7 @@ object HlsProxy {
             ex.close()
             return
         }
-        Log.i(TAG, "playlist ${System.currentTimeMillis() - started} ms: ${url.take(100)}")
+        Log.i(TAG, "playlist ${System.currentTimeMillis() - started} ms")
         val body = result.body
         ex.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
         ex.sendResponseHeaders(200, body.size.toLong())
@@ -1550,11 +1584,12 @@ object HlsProxy {
 
     private fun rewrite(text: String, playlistUrl: String, id: String, headers: Map<String, String>): String {
         val base = playlistBase(playlistUrl)
-        fun checkedAddress(ref: String) = requireAllowedUrl(resolve(playlistUrl, ref, base))
+        fun checkedAddress(ref: String) = requireAllowedUrl(resolve(playlistUrl, ref, base), id)
+        val iptv = iptvSessions.containsKey(id)
         val master = text.contains("#EXT-X-STREAM-INF")
         // subtitle renditions that are one whole file: left out of the master, the player adds them as subtitle files (streamSubtitles)
         val wholeFile = HashMap<String, StreamSubtitle>()
-        if (master) {
+        if (master && !iptv) {
             val subtitleLines = text.lineSequence().map { it.trim() }.filter { it.startsWith("#EXT-X-MEDIA") && it.contains("TYPE=SUBTITLES") }.toList()
             // (the copies of the playlists that stay in the master are kept for the player, see singleSubtitleFile)
             val checks = subtitleLines
@@ -1572,7 +1607,7 @@ object HlsProxy {
                                 }
                             })
                         } catch (_: java.util.concurrent.RejectedExecutionException) {
-                            Log.w(TAG, "side pool saturated, skipping subtitle probe: ${resolved.take(100)}")
+                            Log.w(TAG, "side pool saturated, skipping subtitle probe")
                             return@let null
                         }
                         Triple(line, future, Runnable {
@@ -1631,14 +1666,14 @@ object HlsProxy {
         // fetched dozens of files next to the first picture)
         val subtitleSegments = text.lineSequence().firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim()?.substringBefore('?')
             ?.let { subtitleSegmentExtRx.containsMatchIn(it) } == true
-        var prefetchFirst = System.getProperty("cloudstream.noprefetch") == null && !master && !subtitleSegments && text.contains("#EXT-X-ENDLIST") && text.contains("#EXTINF") && !text.contains("#EXT-X-BYTERANGE") &&
+        var prefetchFirst = !iptv && System.getProperty("cloudstream.noprefetch") == null && !master && !subtitleSegments && text.contains("#EXT-X-ENDLIST") && text.contains("#EXTINF") && !text.contains("#EXT-X-BYTERANGE") &&
             // a film listed as one long segment is not held in memory (the prefetched segment is kept whole: 1.5 GB ran out of memory)
             (extInf.find(text)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0) <= 60.0
         // a LIVE media playlist, the first time it is read: the segment the player starts on (ffmpeg starts 3 from the end) is fetched now. All the
         // qualities are read at the same moment (see the end of this function), so their first segments come in parallel; the player opened them one
         // after the other, ~4.6 s of a 8.3 s start of a live channel with 5 qualities (Android plays one quality and starts in ~2 s). Once per playlist:
         // later reloads of the playlist are segments the player already has.
-        val liveStart = if (System.getProperty("cloudstream.noprefetch") == null && !master && !text.contains("#EXT-X-ENDLIST") && text.contains("#EXTINF") &&
+        val liveStart = if (!iptv && System.getProperty("cloudstream.noprefetch") == null && !master && !text.contains("#EXT-X-ENDLIST") && text.contains("#EXTINF") &&
             !text.contains("#EXT-X-BYTERANGE") && liveFirstRead.add("$id|${playlistUrl.substringBefore('?')}")) {
             (text.lineSequence().count { it.isNotBlank() && !it.startsWith("#") } - 3).coerceAtLeast(0)
         } else -1
@@ -1650,11 +1685,11 @@ object HlsProxy {
         // with the extension's interceptor every address goes through it (it decodes segments, answers key requests)
         val intercepted = interceptorsById.containsKey(id)
         val hasSessionCookies = cookiesById[id]?.isNotEmpty() == true
-        val proxyMedia = id in proxyMediaIds
+        val proxyMedia = iptv || id in proxyMediaIds
         // Every caller passes the normalized result of checkedAddress.
         val viaProxy = { validated: String ->
             allowSegment(id, validated)
-            "http://127.0.0.1:${server.address.port}/seg?h=$id&u=${URLEncoder.encode(validated, "UTF-8")}"
+            resourceAddress("seg", validated, id)
         }
         // what the player will ask for next, in the order it is needed: video variants, audio, subtitles
         val variants = ArrayList<String>()
@@ -1662,6 +1697,11 @@ object HlsProxy {
         val subtitles = ArrayList<String>()
         for (raw in text.lineSequence()) {
             var line = raw.trimEnd('\r')
+            if (iptv) {
+                line = line.trimStart().removePrefix("\uFEFF")
+                // The steering JSON can direct the native player away from the guarded proxy.
+                if (line.startsWith("#EXT-X-CONTENT-STEERING:")) continue
+            }
             if (wholeFile.isNotEmpty() && line in wholeFile) continue
             if (audioOut.isNotEmpty() && audioOut.containsKey(line.trim())) line = audioOut[line.trim()] ?: continue
             when {
@@ -1699,7 +1739,17 @@ object HlsProxy {
                             else -> uriAttribute.replace(line) { m ->
                                 val rawUri = m.groupValues[1]
                                 if (rawUri.isBlank() || rawUri.startsWith("data:", true)) m.value
-                                else "URI=\"" + checkedAddress(rawUri) + "\""
+                                else {
+                                    val absolute = checkedAddress(rawUri)
+                                    val target = when {
+                                        !iptv -> absolute
+                                        line.startsWith("#EXT-X-RENDITION-REPORT:") ||
+                                            line.startsWith("#EXT-X-I-FRAME-STREAM-INF:") ||
+                                            line.startsWith("#EXT-X-IMAGE-STREAM-INF:") -> playlistAddress(absolute, id)
+                                        else -> viaProxy(absolute)
+                                    }
+                                    "URI=\"$target\""
+                                }
                             }
                         },
                     )
@@ -1737,7 +1787,7 @@ object HlsProxy {
                 val probing = fetch(variants[pick], id, headers, forPlayer = false, runner = sidePool)
                 // the audio and subtitle playlists are needed either way: they load while the quality is looked at (they came after it, the player
                 // then waited for the audio playlist: 0.8 s of a 6 s start of RUV)
-                for (url in audio + subtitles) fetch(url, id, headers, forPlayer = false)
+                if (!iptv) for (url in audio + subtitles) fetch(url, id, headers, forPlayer = false)
                 val probe = runCatching { probing.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
                 // a recorded film too (-Dcloudstream.vodtrim=off: all qualities): ffmpeg opens the first segments of EVERY quality before it plays (four
                 // qualities: 6 s to the first picture) and keeps those connections, so a server that allows few connections at a time held the next segment
@@ -1751,7 +1801,7 @@ object HlsProxy {
         }
         // The player opens every variant and rendition one after the other (a master of a big service lists dozens of
         // subtitle playlists, which took ~10 s). They all load now, at the same time.
-        for (url in variants + audio + subtitles) fetch(url, id, headers, forPlayer = false)
+        if (!iptv) for (url in variants + audio + subtitles) fetch(url, id, headers, forPlayer = false)
         return out.toString()
     }
 

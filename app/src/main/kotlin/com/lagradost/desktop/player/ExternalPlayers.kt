@@ -155,11 +155,11 @@ object ExternalPlayers {
         val referer = resolveReferer(link.headers, link.referer)
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val isPlaylist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
-        val allowHttpProxy = com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)
+        val allowHttpProxy = VideoProxyRouter.mayProxy(link)
         val probedType = if (!isPlaylist && allowHttpProxy) {
             VideoProxyRouter.probeManifestType(link, VideoProxyRouter.normalizeHeaders(link), interceptor)
         } else null
-        val proxied = isPlaylist || ((interceptor != null || probedType != null) && allowHttpProxy)
+        val proxied = isPlaylist || VideoProxyRouter.isIptv(link) || ((interceptor != null || probedType != null) && allowHttpProxy)
         val address = if (proxied) {
             VideoProxyRouter.wrap(
                 link,
@@ -221,7 +221,7 @@ object ExternalPlayers {
         val effectiveArgs = if (ipcPath != null) extraArgs + "--input-ipc-server=$ipcPath" else extraArgs
         val command = mpvCommand(mpv, link, title, subtitleFiles(subtitles, 4), startSeconds, effectiveArgs)
         return try {
-            Log.i(TAG, "mpv: ${command.drop(1).joinToString(" ").take(400)}")
+            Log.i(TAG, "starting external mpv")
             val proc = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
             if (ipcPath != null && onProgress != null) {
                 ExternalMpvSync.trackProcess(proc, ipcPath, onProgress = onProgress)
@@ -322,11 +322,12 @@ object ExternalPlayers {
         val others = link.headers.filterKeys { !it.equals("User-Agent", true) && !it.equals("Referer", true) }
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val isPlaylist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
-        val allowHttpProxy = com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)
+        val allowHttpProxy = VideoProxyRouter.mayProxy(link)
         val probedType = if (!isPlaylist && allowHttpProxy) {
             VideoProxyRouter.probeManifestType(link, VideoProxyRouter.normalizeHeaders(link), interceptor)
         } else null
-        val address = if (isPlaylist || ((others.isNotEmpty() || interceptor != null || probedType != null) && allowHttpProxy)) {
+        val iptv = VideoProxyRouter.isIptv(link)
+        val address = if (isPlaylist || iptv || ((others.isNotEmpty() || interceptor != null || probedType != null) && allowHttpProxy)) {
             VideoProxyRouter.wrap(
                 link,
                 interceptor = interceptor,
@@ -336,7 +337,7 @@ object ExternalPlayers {
         } else {
             encoded
         }
-        return vlcCommand(vlc, address, ua, referer, title, subtitleFile, startSeconds, extraArgs)
+        return vlcCommand(vlc, address, if (iptv) "" else ua, referer.takeUnless { iptv }, title, subtitleFile, startSeconds, extraArgs)
     }
 
     /**
@@ -357,7 +358,7 @@ object ExternalPlayers {
         if (!vlcCanPlay(link)) return Outcome(false, "VLC can not play this kind of link (DASH or protected streams). Use the in-app player.")
         val command = vlcCommand(vlc, link, title, subtitleFile(subtitles), startSeconds, extraArgs)
         return try {
-            Log.i(TAG, "VLC: ${command.drop(1).joinToString(" ").take(300)}")
+            Log.i(TAG, "starting VLC")
             ProcessBuilder(command).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
             Outcome(true)
         } catch (t: Throwable) {
@@ -367,6 +368,7 @@ object ExternalPlayers {
     }
 
     fun openInPotPlayer(link: ExtractorLink): Outcome {
+        if (!isAllowedPlaybackLink(link)) return Outcome(false, com.lagradost.desktop.net.PrivateNetworkHttp.PLAYBACK_ADDRESS_BLOCKED)
         if (!vlcCanPlay(link)) return Outcome(false, "PotPlayer needs a video or HLS link")
         val exe = listOfNotNull(System.getenv("ProgramFiles"), System.getenv("ProgramFiles(x86)"))
             .flatMap { root -> listOf("PotPlayerMini64.exe", "PotPlayerMini.exe").map { File(root, "DAUM/PotPlayer/$it") } }
@@ -473,11 +475,11 @@ object ExternalPlayers {
         val interceptor = VideoProxyRouter.resolveInterceptor(link)
         val encoded = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val isPlaylist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
-        val allowHttpProxy = com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(encoded)
+        val allowHttpProxy = VideoProxyRouter.mayProxy(link)
         val probedType = if (!isPlaylist && allowHttpProxy) {
             VideoProxyRouter.probeManifestType(link, VideoProxyRouter.normalizeHeaders(link), interceptor)
         } else null
-        val address = if (isPlaylist || ((needsHeaders(link) || interceptor != null || probedType != null) && allowHttpProxy)) {
+        val address = if (isPlaylist || VideoProxyRouter.isIptv(link) || ((needsHeaders(link) || interceptor != null || probedType != null) && allowHttpProxy)) {
             if (!energyLoopbackCheck()) return Outcome(false, ENERGY_LOOPBACK)
             VideoProxyRouter.wrap(
                 link,
@@ -491,7 +493,7 @@ object ExternalPlayers {
         return try {
             val name = title?.replace('\n', ' ')?.replace('\r', ' ')?.takeIf { it.isNotBlank() } ?: "CloudStream"
             val playlist = File.createTempFile("energy-", ".m3u").apply { deleteOnExit(); writeText("#EXTM3U\r\n#EXTINF:-1,$name\r\n$address\r\n", Charsets.UTF_8) }
-            Log.i(TAG, "Energy: ${address.take(300)}")
+            Log.i(TAG, "starting Energy Media Player")
             energyActivator(energyAumid(energyFamily() ?: ENERGY_FAMILY), playlist.absolutePath)
             Outcome(true)
         } catch (t: Throwable) {

@@ -1149,7 +1149,9 @@ class PlayerSession(
         } else {
             vm.forceClearCache = true
             loadingText = null
-            failure = "Playback failed: $message" + if (live) "\nLive events only have a stream while they are on; if this one has not started yet (or its link expired), try again closer to the start time." + com.lagradost.desktop.net.VpnHint.noteForLive() else ""
+            val addressBlocked = message == com.lagradost.desktop.net.PrivateNetworkHttp.PLAYBACK_ADDRESS_BLOCKED ||
+                message.startsWith("Blocked disallowed ")
+            failure = "Playback failed: $message" + if (live && !addressBlocked) "\nLive events only have a stream while they are on; if this one has not started yet (or its link expired), try again closer to the start time." + com.lagradost.desktop.net.VpnHint.noteForLive() else ""
         }
     }
 

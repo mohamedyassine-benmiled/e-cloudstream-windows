@@ -1612,6 +1612,17 @@ class IptvApi(val playlistId: String, displayName: String, val section: IptvSect
 
     override suspend fun loadLinks(data: String, isCasting: Boolean, subtitleCallback: (SubtitleFile) -> Unit, callback: (ExtractorLink) -> Unit): Boolean {
         val p = playlist()
+        if (!p.enabled) return false
+        val revision = IptvPlaylists.revision(p.id)
+        val emit: (ExtractorLink) -> Unit = { link ->
+            val scope = PrivateNetworkHttp.PlaybackOrigin(p.url, {
+                val saved = IptvPlaylists.find(p.id)
+                saved?.enabled == true && saved.url == p.url && saved.user == p.user && saved.pass == p.pass &&
+                    IptvPlaylists.isCurrent(p.id, revision)
+            }, live = section == IptvSection.Live)
+            playbackOrigins[link] = scope
+            callback(link)
+        }
         val address = IptvAddress.parse(data)
         if (address != null) {
             val kind = when (section) {
@@ -1620,7 +1631,7 @@ class IptvApi(val playlistId: String, displayName: String, val section: IptvSect
                 IptvSection.Series -> IptvAddress.EPISODE
             }
             // only what this source offers, of this playlist: data of a film is not played by the series source, nor anything of another login
-            return if (p.xtream && belongs(p, address, kind)) xtreamLink(p, address, callback) else false
+            return if (p.xtream && belongs(p, address, kind)) xtreamLink(p, address, emit) else false
         }
         val c = runCatching { IptvChannel.fromJson(data) }.getOrNull() ?: return false
         if (p.xtream) {
@@ -1628,7 +1639,7 @@ class IptvApi(val playlistId: String, displayName: String, val section: IptvSect
             // login as it is now (today's password), and only when that address was on this login's own server
             val id = IptvAddress.oldChannel(c.url) ?: return false
             if (section != IptvSection.Live || !onOwnServer(p, c.url, "live")) return false
-            return xtreamLink(p, IptvAddress(p.id, IptvAddress.LIVE, id), callback)
+            return xtreamLink(p, IptvAddress(p.id, IptvAddress.LIVE, id), emit)
         }
         val lower = c.url.lowercase().substringBefore('?')
         val type = when {
@@ -1643,13 +1654,13 @@ class IptvApi(val playlistId: String, displayName: String, val section: IptvSect
             else k.substringBefore(',').takeIf { ':' in it }?.split(':')
         }
         if (keyParts != null || c.licenseUrl != null) {
-            callback(newDrmExtractorLink(name, c.name, c.url, type, CLEARKEY_UUID) {
+            emit(newDrmExtractorLink(name, c.name, c.url, type, CLEARKEY_UUID) {
                 this.referer = referer; headers = c.headers
                 if (keyParts != null) { kid = keyParts[0].trim(); key = keyParts[1].trim() }
                 licenseUrl = c.licenseUrl
             })
         } else {
-            callback(newExtractorLink(name, c.name, c.url, type) { this.referer = referer; headers = c.headers })
+            emit(newExtractorLink(name, c.name, c.url, type) { this.referer = referer; headers = c.headers })
         }
         return true
     }
@@ -1679,8 +1690,18 @@ class IptvApi(val playlistId: String, displayName: String, val section: IptvSect
         throw e
     }
 
-    private companion object {
-        const val ROW = "row"
-        val FIRST_ROWS = listOf("first", "second", "third", "others").map { MainPageData(it, "list:$it", false) }
+    companion object {
+        private const val ROW = "row"
+        private val FIRST_ROWS = listOf("first", "second", "third", "others").map { MainPageData(it, "list:$it", false) }
+        private val playbackOrigins = java.util.Collections.synchronizedMap(
+            java.util.WeakHashMap<ExtractorLink, PrivateNetworkHttp.PlaybackOrigin>()
+        )
+
+        // These two concrete link classes use object identity; don't consult a plugin's equals/hashCode.
+        internal fun playbackOrigin(link: ExtractorLink): PrivateNetworkHttp.PlaybackOrigin? =
+            when (link.javaClass) {
+                ExtractorLink::class.java, com.lagradost.cloudstream3.utils.DrmExtractorLink::class.java -> playbackOrigins[link]
+                else -> null
+            }
     }
 }

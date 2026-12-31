@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.PlayListItem
+import com.lagradost.desktop.iptv.IptvApi
 import com.lagradost.desktop.net.PrivateNetworkBlockedException
 import com.lagradost.desktop.net.PrivateNetworkHttp
 import com.lagradost.desktop.net.RawHeaders
@@ -37,6 +38,11 @@ object VideoProxyRouter {
 
     fun isDashUrl(url: String): Boolean = url.substringBefore('?').endsWith(".mpd", ignoreCase = true)
 
+    internal fun isIptv(link: ExtractorLink): Boolean = IptvApi.playbackOrigin(link) != null
+
+    internal fun mayProxy(link: ExtractorLink): Boolean =
+        PrivateNetworkHttp.isAllowedHttpUrl(UrlFix.encode(link.url), IptvApi.playbackOrigin(link))
+
     /**
      * Validates [link] for playback, recording, or external player launch.
      * For [ExtractorLinkPlayList], requires a non-empty playlist where every item URL passes both
@@ -50,7 +56,8 @@ object VideoProxyRouter {
                     PrivateNetworkHttp.isAllowedHttpUrl(UrlFix.encode(item.url))
             }
         }
-        return PrivateNetworkHttp.isAllowedPlaybackUrl(link.url, allowOwnTorrent = allowOwnTorrent)
+        val origin = IptvApi.playbackOrigin(link)
+        return PrivateNetworkHttp.isAllowedPlaybackUrl(link.url, allowOwnTorrent && origin == null, origin)
     }
 
     /**
@@ -93,7 +100,7 @@ object VideoProxyRouter {
 
     /** Resolves the extension's video interceptor for [link], or null when none is defined or resolution fails. */
     fun resolveInterceptor(link: ExtractorLink): Interceptor? =
-        runCatching {
+        if (isIptv(link)) null else runCatching {
             APIHolder.getApiFromNameNull(link.source)?.getVideoInterceptor(link)
         }.onFailure {
             Log.w(TAG, "getVideoInterceptor of ${link.source} failed: ${it.message}")
@@ -198,21 +205,22 @@ object VideoProxyRouter {
         url: String,
         headers: Map<String, String> = emptyMap(),
         interceptor: Interceptor? = null,
+        playbackOrigin: PrivateNetworkHttp.PlaybackOrigin? = null,
     ): ExtractorLinkType? {
         val encoded = UrlFix.encode(url)
         if (isHlsUrl(encoded)) return ExtractorLinkType.M3U8
         if (isDashUrl(encoded)) return ExtractorLinkType.DASH
         if (isKnownDirectMediaUrl(encoded)) return null
-        if (!PrivateNetworkHttp.isAllowedHttpUrl(encoded)) return null
+        if (!PrivateNetworkHttp.isAllowedHttpUrl(encoded, playbackOrigin)) return null
         return runCatching {
-            val httpUrl = PrivateNetworkHttp.requireAllowedHttpUrl(encoded)
+            val httpUrl = PrivateNetworkHttp.requireAllowedHttpUrl(encoded, playbackOrigin)
             val base = com.lagradost.cloudstream3.app.baseClient
             val builder = base.newBuilder()
                 .connectTimeout(PROBE_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .readTimeout(PROBE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .callTimeout(PROBE_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            if (interceptor != null) builder.addInterceptor(interceptor)
-            val client = PrivateNetworkHttp.guard(builder, base.dns).build()
+            if (interceptor != null && playbackOrigin == null) builder.addInterceptor(interceptor)
+            val client = PrivateNetworkHttp.guard(builder, base.dns, playbackOrigin).build()
 
             val reqBuilder = Request.Builder().url(httpUrl).get()
             var hasUa = false
@@ -246,7 +254,7 @@ object VideoProxyRouter {
             if (err is PrivateNetworkBlockedException) {
                 Log.w(TAG, "manifest probe blocked: ${err.message}")
             } else {
-                Log.d(TAG, "manifest probe skipped/failed for ${encoded.take(100)}: ${err.message}")
+                Log.d(TAG, "manifest probe skipped: ${err.javaClass.simpleName}")
             }
         }.getOrNull()
     }
@@ -263,7 +271,7 @@ object VideoProxyRouter {
         if (link is ExtractorLinkPlayList) return null
         if (isHls(link) || isDash(link)) return null
         if (link.type == ExtractorLinkType.TORRENT || link.type == ExtractorLinkType.MAGNET) return null
-        return probeManifestType(link.url, headers, interceptor)
+        return probeManifestType(link.url, headers, interceptor, IptvApi.playbackOrigin(link))
     }
 
     /** Sniffs HLS (`#EXTM3U`) or DASH (`<MPD`) manifest types from HTTP `Content-Type` and/or leading response bytes. */
@@ -309,6 +317,8 @@ object VideoProxyRouter {
             )
         }
         val address = UrlFix.encode(link.url)
+        val origin = IptvApi.playbackOrigin(link)
+        val upstreamInterceptor = interceptor.takeIf { origin == null }
         return when {
             forcedType == ExtractorLinkType.DASH || isDash(link) -> DashProxy.wrap(
                 url = address,
@@ -316,21 +326,24 @@ object VideoProxyRouter {
                 maxBandwidth = dashMaxBandwidth,
                 startBehindSeconds = startBehindSeconds,
                 exactBandwidth = dashExactBandwidth,
-                interceptor = interceptor,
+                interceptor = upstreamInterceptor,
                 clearKeys = clearKeys,
+                playbackOrigin = origin,
             )
             forcedType == ExtractorLinkType.M3U8 || isHls(link) -> HlsProxy.wrap(
                 url = address,
                 headers = headers,
-                interceptor = interceptor,
+                interceptor = upstreamInterceptor,
                 startBehindSeconds = startBehindSeconds,
                 audioLanguage = audioLanguage,
                 proxyMedia = proxyMedia,
+                playbackOrigin = origin,
             )
             else -> RangeProxy.wrap(
                 url = address,
                 headers = headers,
-                interceptor = interceptor,
+                interceptor = upstreamInterceptor,
+                playbackOrigin = origin,
             )
         }
     }

@@ -134,7 +134,7 @@ class RepoLinkGenerator(
                 }
         }
         val onLink: (ExtractorLink) -> Unit = onLink@{ link ->
-                Log.d(TAG, "Loaded ExtractorLink: $link")
+                Log.d(TAG, "Loaded ${link.type} ExtractorLink")
                 if (link.url.isBlank() || !currentLinksUrls.add(link.url)) {
                     return@onLink
                 }

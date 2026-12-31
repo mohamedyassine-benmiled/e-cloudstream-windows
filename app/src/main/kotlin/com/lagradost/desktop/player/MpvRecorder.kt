@@ -34,6 +34,9 @@ object MpvRecorder {
         audioLanguage: String? = null,
         isWindows: Boolean = com.lagradost.desktop.DesktopPlatform.isWindows,
     ): PreparedRecording {
+        if (!VideoProxyRouter.isAllowedLink(link)) {
+            return PreparedRecording("", null, null, emptyList(), error = com.lagradost.desktop.net.PrivateNetworkHttp.PLAYBACK_ADDRESS_BLOCKED)
+        }
         val interceptor = VideoProxyRouter.resolveInterceptor(link)
         val drm = link as? com.lagradost.cloudstream3.utils.DrmExtractorLink
         if (drm != null && drm.uuid != com.lagradost.cloudstream3.utils.CLEARKEY_DRM_UUID) {
@@ -63,7 +66,7 @@ object MpvRecorder {
                         interceptor = interceptor,
                         explicitKid = drm.kid,
                     )
-                }.onFailure { Log.w(TAG, "license server not asked: ${it.message}") }.getOrDefault(emptyList())
+                }.onFailure { Log.w(TAG, "license server not asked: ${it.javaClass.simpleName}") }.getOrDefault(emptyList())
                 ClearKeyLicense.remember(cacheKey, fetched)
                 licensed = fetched
             }
@@ -75,17 +78,17 @@ object MpvRecorder {
 
         val address = com.lagradost.desktop.net.UrlFix.encode(link.url)
         val playlist = link is com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
-        val allowProxy = playlist || com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedHttpUrl(address)
+        val allowProxy = playlist || VideoProxyRouter.mayProxy(link)
         val proxyDecrypt = !isWindows && drm != null && resolvedClearKey.keyHex != null && effectiveDash && allowProxy
         val clearKeys = if (proxyDecrypt) resolvedClearKey.clearKeysMap() else emptyMap()
 
         val proxied = if (allowProxy) {
             runCatching { proxyUrlFor(link, headers, audioLanguage, clearKeys, forcedType = probedType) }.getOrNull()
         } else null
-        val target = proxied ?: if (!playlist && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
+        val target = proxied ?: if (!playlist && !VideoProxyRouter.isIptv(link) && com.lagradost.desktop.net.PrivateNetworkHttp.isAllowedPlaybackUrl(link.url)) {
             address
         } else {
-            return PreparedRecording("", null, null, emptyList(), error = "blocked disallowed playback URL")
+            return PreparedRecording("", null, null, emptyList(), error = com.lagradost.desktop.net.PrivateNetworkHttp.PLAYBACK_ADDRESS_BLOCKED)
         }
         val demuxerLavfOptions = if (resolvedClearKey.keyHex != null) {
             MpvPlayer.buildDemuxerLavfOptions(
@@ -111,8 +114,8 @@ object MpvRecorder {
      */
     fun record(link: ExtractorLink, out: File, progress: (done: Double, total: Double) -> Unit, control: () -> String): Result {
         if (!VideoProxyRouter.isAllowedLink(link)) {
-            Log.w(TAG, "refused disallowed recording URL (${link.name}): ${link.url.take(120).replace('\n', ' ').replace('\r', ' ')}")
-            return Result(false, reason = "blocked disallowed playback URL")
+            Log.w(TAG, "refused disallowed recording URL")
+            return Result(false, reason = com.lagradost.desktop.net.PrivateNetworkHttp.PLAYBACK_ADDRESS_BLOCKED)
         }
         val headers = VideoProxyRouter.normalizeHeaders(link)
         // the sound language the viewer plays in (the playlist server gives mpv one of them): a title watched in Hindi was saved with the default English

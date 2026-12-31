@@ -111,16 +111,16 @@ object DashProxy {
             val resolved = if (rawBase.startsWith("//") || !URL_SCHEME.containsMatchIn(rawBase)) {
                 entry.baseDir.toHttpUrlOrNull()?.resolve(rawBase)?.toString() ?: rawBase
             } else rawBase
-            PrivateNetworkHttp.requireAllowedHttpUrl(resolved)
+            PrivateNetworkHttp.requireAllowedHttpUrl(resolved, entry.playbackOrigin)
         }
         for (t in TEMPLATE_URL_ATTR.findAll(text)) {
             val rawAttr = t.groupValues[3].trim().replace("&amp;", "&")
             val split = splitAbsoluteTemplateUrl(rawAttr, entry.baseDir)
             if (split != null) {
-                PrivateNetworkHttp.requireAllowedHttpUrl(split.first)
+                PrivateNetworkHttp.requireAllowedHttpUrl(split.first, entry.playbackOrigin)
             } else if (rawAttr.startsWith("http://", ignoreCase = true) || rawAttr.startsWith("https://", ignoreCase = true) || rawAttr.startsWith("//")) {
                 val resolved = if (rawAttr.startsWith("//")) entry.baseDir.toHttpUrlOrNull()?.resolve(rawAttr)?.toString() ?: rawAttr else rawAttr
-                PrivateNetworkHttp.requireAllowedHttpUrl(resolved)
+                PrivateNetworkHttp.requireAllowedHttpUrl(resolved, entry.playbackOrigin)
             }
         }
         val m = HEX_NUMBER.find(text)
@@ -140,7 +140,7 @@ object DashProxy {
             splitAbsoluteTemplateUrl(t.groupValues[3], entry.baseDir) != null
         }
         if (m == null && entry.interceptor == null && !isLive && !hasAbsoluteBase && !hasAbsoluteTemplate && entry.clearKeys.isEmpty()) {
-            return if (text === raw) bytes else text.toByteArray(Charsets.UTF_8)
+            return checkedManifest(entry, text, if (text === raw) bytes else text.toByteArray(Charsets.UTF_8))
         }
         // Route absolute <BaseURL> and absolute <SegmentTemplate initialization/media> URLs through this proxy so live manifests
         // (e.g. Jio TV+ CDNs with full https:// template URLs) get parallel readAhead, waitForListing, repeat-segment refusal, and
@@ -154,14 +154,14 @@ object DashProxy {
                 rawAddress.startsWith("//") -> entry.baseDir.toHttpUrlOrNull()?.resolve(rawAddress)?.toString() ?: return@replace b.value
                 else -> return@replace b.value
             }
-            PrivateNetworkHttp.requireAllowedHttpUrl(address)
+            PrivateNetworkHttp.requireAllowedHttpUrl(address, entry.playbackOrigin)
             val i = registerBase(entry, address)
             val suffix = if (address.endsWith("/") && '?' !in address) "/" else ""
             "${b.groupValues[1]}b$i$suffix</BaseURL>"
         }
         val withTemplates = TEMPLATE_URL_ATTR.replace(withBases) { t ->
             val (base, suffix) = splitAbsoluteTemplateUrl(t.groupValues[3], entry.baseDir) ?: return@replace t.value
-            PrivateNetworkHttp.requireAllowedHttpUrl(base)
+            PrivateNetworkHttp.requireAllowedHttpUrl(base, entry.playbackOrigin)
             val i = registerBase(entry, base)
             val prefix = if (hasBaseUrl) "/d/${entry.id}/b$i/" else "b$i/"
             val escapedSuffix = suffix.replace("&", "&amp;")
@@ -170,7 +170,42 @@ object DashProxy {
         if (entry.clearKeys.isNotEmpty()) {
             entry.trackPatterns = parseTrackPatterns(withTemplates)
         }
-        return withTemplates.toByteArray(Charsets.UTF_8)
+        return checkedManifest(entry, withTemplates, withTemplates.toByteArray(Charsets.UTF_8))
+    }
+
+    private val dashUrlAttributes = setOf("initialization", "media", "sourceURL", "index", "href", "base", "bitstreamSwitching")
+    private val dashUrlElements = setOf("BaseURL", "Location", "PatchLocation")
+
+    /** Refuse URL forms the normalizer cannot route instead of giving them to the native client. */
+    private fun checkedManifest(entry: Entry, xml: String, bytes: ByteArray): ByteArray {
+        if (entry.playbackOrigin == null) return bytes
+        val document = try {
+            javax.xml.parsers.DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            }.newDocumentBuilder().apply {
+                setErrorHandler(org.xml.sax.helpers.DefaultHandler())
+            }.parse(org.xml.sax.InputSource(xml.reader()))
+        } catch (_: org.xml.sax.SAXException) {
+            throw PrivateNetworkBlockedException("Blocked invalid IPTV DASH manifest")
+        }
+        fun check(value: String) {
+            val path = value.trim()
+            if (URL_SCHEME.containsMatchIn(path) || path.startsWith("//") || '\\' in path) {
+                throw PrivateNetworkBlockedException("Blocked an unrouted URL in the IPTV DASH manifest")
+            }
+        }
+        val elements = document.getElementsByTagName("*")
+        for (i in 0 until elements.length) {
+            val element = elements.item(i)
+            if (element.localName in dashUrlElements) check(element.textContent)
+            for (j in 0 until element.attributes.length) {
+                val attribute = element.attributes.item(j)
+                if (attribute.localName in dashUrlAttributes) check(attribute.nodeValue)
+                if (element.localName == "UTCTiming" && attribute.localName == "value") check(attribute.nodeValue)
+            }
+        }
+        return bytes
     }
 
     internal data class TrackPattern(val key: String, val initSuffix: String?, val mediaRegex: Regex?)
@@ -636,7 +671,7 @@ object DashProxy {
     /** The whole segment at [url] (no Range), or null when the CDN does not answer with it at once (then the player's own request takes the usual way) */
     private fun fetchWhole(entry: Entry, url: String, askedPath: String = ""): Cached? {
         if (entry.cancelled) return null
-        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url)
+        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url, entry.playbackOrigin)
         val builder = Request.Builder().url(targetUrl)
         var userAgent = false
         for ((k, v) in entry.headers) {
@@ -650,7 +685,7 @@ object DashProxy {
         entry.activeCalls.add(call)
         try {
             call.execute().use { r ->
-                if (r.code != 200 || entry.cancelled) { if (System.getProperty("cloudstream.dashtrace") != null) Log.i(TAG, "TRACE ahead answered ${r.code} ${url.takeLast(30)}"); return null }
+                if (r.code != 200 || entry.cancelled) { if (System.getProperty("cloudstream.dashtrace") != null) Log.i(TAG, "TRACE ahead answered ${r.code}"); return null }
                 entry.cookies.rememberFromResponse(r)
                 val raw = readBoundedBytes(r.body, aheadMaxBytes) ?: return null
                 val body = if (entry.clearKeys.isNotEmpty()) decryptSegment(entry, askedPath, raw) else raw
@@ -697,6 +732,7 @@ object DashProxy {
         val name: String,
         val interceptor: okhttp3.Interceptor? = null,
         val clearKeys: Map<String, ByteArray> = emptyMap(),
+        val playbackOrigin: PrivateNetworkHttp.PlaybackOrigin? = null,
     ) {
         val trackInfoLock = Any()
         val trackInfoByTrackId = ConcurrentHashMap<Int, CencDecryptor.TrackEncryptionInfo>()
@@ -706,21 +742,21 @@ object DashProxy {
         @Volatile
         var trackPatterns: List<TrackPattern> = emptyList()
         val httpClient: okhttp3.OkHttpClient by lazy {
-            interceptor?.let {
-                PrivateNetworkHttp.guard(
-                    client.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).addInterceptor(it),
-                    client.dns,
-                ).build()
-            } ?: client
+            guardedClient(client)
         }
 
         val freshHttpClient: okhttp3.OkHttpClient by lazy {
-            interceptor?.let {
-                PrivateNetworkHttp.guard(
-                    freshClient.newBuilder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).addInterceptor(it),
-                    freshClient.dns,
-                ).build()
-            } ?: freshClient
+            guardedClient(freshClient)
+        }
+
+        val blockedStatus: Int
+            get() = if (playbackOrigin == null) 403 else PrivateNetworkHttp.PLAYBACK_ADDRESS_BLOCKED_STATUS
+
+        private fun guardedClient(base: okhttp3.OkHttpClient): okhttp3.OkHttpClient {
+            if (interceptor == null && playbackOrigin == null) return base
+            val builder = base.newBuilder()
+            interceptor?.let { builder.connectTimeout(15, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS).addInterceptor(it) }
+            return PrivateNetworkHttp.guard(builder, base.dns, playbackOrigin).build()
         }
         /**
          * The address the relative segment addresses of the manifest are resolved against: where the manifest came from, after its
@@ -1002,11 +1038,11 @@ object DashProxy {
 
     /** Where the manifest really came from (after redirects) is where its segments are, and its token and cookies go with them */
     private fun followManifest(entry: Entry, r: okhttp3.Response) {
-        val finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url)
+        val finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url, entry.playbackOrigin)
         entry.cookies.rememberFromResponse(r)
         if (finalUrl.toString().substringBefore('?') != entry.url.substringBefore('?')) {
             val base = dirOf(finalUrl.toString())
-            if (entry.baseDir != base) Log.i(TAG, "manifest redirected: segments come from ${base.take(100)}")
+            if (entry.baseDir != base) Log.i(TAG, "manifest redirected")
             entry.baseDir = base
             entry.tokenQuery = finalUrl.encodedQuery
         }
@@ -1019,7 +1055,7 @@ object DashProxy {
             if (entry.cancelled) return
             if (System.currentTimeMillis() - entry.manifestAt < 1000) return
             runCatching {
-                val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(entry.url)
+                val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(entry.url, entry.playbackOrigin)
                 val builder = Request.Builder().url(targetUrl)
                 for ((k, v) in entry.headers) if (!k.equals("Host", true) && !k.equals("Range", true) && !k.equals("Accept-Encoding", true) && !k.equals("Content-Length", true) && !k.equals("Cookie", true)) com.lagradost.desktop.net.RawHeaders.set(builder, k, v)
                 entry.cookies.cookieFor(targetUrl, entry.headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value)?.let { com.lagradost.desktop.net.RawHeaders.set(builder, "Cookie", it) }
@@ -1216,12 +1252,15 @@ object DashProxy {
         exactBandwidth: Long = 0L,
         interceptor: okhttp3.Interceptor? = null,
         clearKeys: Map<String, String> = emptyMap(),
+        playbackOrigin: PrivateNetworkHttp.PlaybackOrigin? = null,
     ): String {
-        require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
+        if (playbackOrigin == null) require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
+        else PrivateNetworkHttp.requireAllowedHttpUrl(url, playbackOrigin)
         syncResourceBudget()
         if (entries.size > 50) entries.clear()
         val id = PrivateNetworkHttp.newSessionId()
-        val name = url.substringBefore('?').substringAfterLast('/').replace(SAFE_NAME_CHARS, "_").takeLast(80).ifEmpty { "manifest.mpd" }
+        val name = if (playbackOrigin != null) "manifest.mpd"
+            else url.substringBefore('?').substringAfterLast('/').replace(SAFE_NAME_CHARS, "_").takeLast(80).ifEmpty { "manifest.mpd" }
         val keyMap = buildMap<String, ByteArray> {
             for ((kid, keyHex) in clearKeys) {
                 val keyBytes = CencDecryptor.hexToBytes(keyHex) ?: continue
@@ -1229,7 +1268,7 @@ object DashProxy {
                 put(normKid, keyBytes)
             }
         }
-        entries[id] = Entry(id, url, headers, name, interceptor, keyMap).also {
+        entries[id] = Entry(id, url, headers, name, interceptor, keyMap, playbackOrigin).also {
             it.maxBandwidth = maxBandwidth
             it.exactBandwidth = exactBandwidth
             // a live channel opened at a given distance behind its live edge (the player's seek past its memory, or another source): 0 is the default, 30 s
@@ -1240,7 +1279,7 @@ object DashProxy {
 
     private inline fun <T> upstream(entry: Entry, url: String, ex: HttpExchange, fresh: Boolean, forwardRange: Boolean = true, block: (okhttp3.Response) -> T): T {
         if (entry.cancelled) throw IOException("cancelled")
-        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url)
+        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(url, entry.playbackOrigin)
         val builder = Request.Builder().url(targetUrl)
         var userAgent = false
         for ((k, v) in entry.headers) {
@@ -1278,6 +1317,10 @@ object DashProxy {
         val entry = entries[path.substringBefore('/')]
         if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(entry?.headers), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(entry?.headers))) return
         if (entry == null) { ex.sendResponseHeaders(404, -1); return }
+        if (entry.playbackOrigin?.active() == false) {
+            ex.sendResponseHeaders(entry.blockedStatus, -1)
+            return
+        }
         if (entry.cancelled) {
             ex.sendResponseHeaders(503, -1)
             return
@@ -1460,8 +1503,8 @@ object DashProxy {
                     return
                 }
             } catch (e: PrivateNetworkBlockedException) {
-                Log.w(TAG, "blocked private-network target for ${rest.takeLast(60)}: ${e.message}")
-                if (!started) runCatching { ex.sendResponseHeaders(403, -1) }
+                Log.w(TAG, "blocked DASH request: ${e.message}")
+                if (!started) runCatching { ex.sendResponseHeaders(entry.blockedStatus, -1) }
                 return
             } catch (e: IOException) {
                 failure = e

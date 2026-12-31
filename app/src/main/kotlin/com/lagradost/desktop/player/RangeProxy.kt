@@ -40,6 +40,7 @@ object RangeProxy {
         val interceptor: okhttp3.Interceptor? = null,
         val cookies: ProxyCookieStore = ProxyCookieStore(),
         val allowedResources: Set<String> = emptySet(),
+        val playbackOrigin: PrivateNetworkHttp.PlaybackOrigin? = null,
     ) {
         @Volatile
         var total = -1L
@@ -68,14 +69,20 @@ object RangeProxy {
         val activeCalls = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Call>()
 
         val guardedSharedClient: okhttp3.OkHttpClient by lazy {
-            interceptor?.let {
-                PrivateNetworkHttp.guard(sharedClient.newBuilder().readTimeout(60, TimeUnit.SECONDS).addInterceptor(it), sharedClient.dns).build()
-            } ?: sharedClient
+            guardedClient(sharedClient)
         }
         val guardedFreshClient: okhttp3.OkHttpClient by lazy {
-            interceptor?.let {
-                PrivateNetworkHttp.guard(freshClient.newBuilder().readTimeout(60, TimeUnit.SECONDS).addInterceptor(it), freshClient.dns).build()
-            } ?: freshClient
+            guardedClient(freshClient)
+        }
+
+        val blockedStatus: Int
+            get() = if (playbackOrigin == null) 403 else PrivateNetworkHttp.PLAYBACK_ADDRESS_BLOCKED_STATUS
+
+        private fun guardedClient(base: okhttp3.OkHttpClient): okhttp3.OkHttpClient {
+            if (interceptor == null && playbackOrigin == null) return base
+            val builder = base.newBuilder()
+            interceptor?.let { builder.readTimeout(60, TimeUnit.SECONDS).addInterceptor(it) }
+            return PrivateNetworkHttp.guard(builder, base.dns, playbackOrigin).build()
         }
 
         fun cancel() {
@@ -113,7 +120,7 @@ object RangeProxy {
                 name = "RangeProxy",
                 queueCapacity = 128,
             )
-            createContext("/m") { ex -> runCatching { handle(ex) }.onFailure { Log.w(TAG, "request failed: ${it.message}") }; ex.close() }
+            createContext("/m") { ex -> runCatching { handle(ex) }.onFailure { Log.w(TAG, "request failed: ${it.javaClass.simpleName}") }; ex.close() }
             start()
             com.lagradost.desktop.net.NetProxy.allowLocalPort(address.port)
         }
@@ -147,11 +154,16 @@ object RangeProxy {
         interceptor: okhttp3.Interceptor? = null,
         cookies: ProxyCookieStore? = null,
         allowedResources: Set<String> = emptySet(),
+        playbackOrigin: PrivateNetworkHttp.PlaybackOrigin? = null,
     ): String {
-        require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
+        if (playbackOrigin == null) require(PrivateNetworkHttp.isAllowedHttpUrl(url)) { "Blocked private-network URL" }
+        val target = PrivateNetworkHttp.requireAllowedHttpUrl(url, playbackOrigin)
         if (entries.size > 50) entries.clear()
         val id = PrivateNetworkHttp.newSessionId()
-        val name = url.substringBefore('?').substringAfterLast('/').replace(SAFE_NAME_CHARS, "_").takeLast(80).ifEmpty { "video" }
+        val fileName = target.encodedPath.substringAfterLast('/')
+        val extension = fileName.substringAfterLast('.', "").takeIf { fileName.contains('.') && it.matches(Regex("[A-Za-z0-9]{1,8}")) }
+        val name = if (playbackOrigin != null) "video" + extension?.let { ".$it" }.orEmpty()
+            else fileName.replace(SAFE_NAME_CHARS, "_").takeLast(80).ifEmpty { "video" }
         val validatedResources = allowedResources.mapNotNull { res ->
             runCatching { PrivateNetworkHttp.requireAllowedHttpUrl(res).toString() }.getOrNull()
         }.toSet()
@@ -162,6 +174,7 @@ object RangeProxy {
             interceptor = interceptor,
             cookies = cookies?.copy() ?: ProxyCookieStore(),
             allowedResources = validatedResources,
+            playbackOrigin = playbackOrigin,
         )
         return "http://127.0.0.1:${server.address.port}/m/$id/$name"
     }
@@ -208,7 +221,7 @@ object RangeProxy {
         head: Boolean = false,
     ): UpstreamResult {
         if (entry.cancelled) throw IOException("cancelled")
-        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(target)
+        val targetUrl = PrivateNetworkHttp.requireAllowedHttpUrl(target, entry.playbackOrigin)
         val builder = Request.Builder().url(targetUrl)
         var userAgent = false
         var ownCookie: String? = null
@@ -237,6 +250,17 @@ object RangeProxy {
                 throw IOException("cancelled")
             }
             val response = call.execute()
+            if (entry.playbackOrigin != null && response.isSuccessful && !head) {
+                try {
+                    val prefix = response.peekBody(512).bytes()
+                    if (VideoProxyRouter.sniffManifestType(response.header("Content-Type"), prefix) != null) {
+                        throw PrivateNetworkBlockedException("Blocked manifest on the direct media route")
+                    }
+                } catch (t: Throwable) {
+                    response.close()
+                    throw t
+                }
+            }
             entry.cookies.rememberFromResponse(response)
             Log.i(TAG, "upstream ${range ?: "whole file"}${if (fresh) " (new connection)" else ""}: HTTP ${response.code} after ${(System.nanoTime() - started) / 1_000_000} ms")
             return UpstreamResult(entry, call, response)
@@ -256,7 +280,7 @@ object RangeProxy {
                 upstream(entry, "bytes=0-511", fresh = attempt > 1).use { res ->
                     val r = res.response
                     if (r.code == 206) {
-                        entry.finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url)
+                        entry.finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url, entry.playbackOrigin)
                         entry.total = r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
                         entry.contentType = r.header("Content-Type")
                         val head = runCatching { r.body.byteStream().readNBytes(512) }.getOrNull()
@@ -265,7 +289,7 @@ object RangeProxy {
                     }
                     if (r.code == 200) {
                         // no range support: the whole file comes on one connection
-                        entry.finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url)
+                        entry.finalUrl = PrivateNetworkHttp.requireAllowedHttpUrl(r.request.url, entry.playbackOrigin)
                         entry.ranges = false
                         entry.total = r.header("Content-Length")?.toLongOrNull() ?: -1L
                         entry.contentType = r.header("Content-Type")
@@ -278,10 +302,10 @@ object RangeProxy {
                 }
             } catch (e: PrivateNetworkBlockedException) {
                 Log.w(TAG, "probe blocked: ${e.message}")
-                return 403
+                return entry.blockedStatus
             } catch (e: IOException) {
                 if (entry.cancelled) return 502
-                Log.w(TAG, "probe attempt $attempt: ${e.javaClass.simpleName} ${e.message}")
+                Log.w(TAG, "probe attempt $attempt: ${e.javaClass.simpleName}")
             }
         }
         return if (refused != 0) refused else 502
@@ -308,13 +332,17 @@ object RangeProxy {
             ex.sendResponseHeaders(403, -1)
             return
         }
+        relay(ex, entry, resolved.toString())
+    }
+
+    private fun relay(ex: HttpExchange, entry: Entry, target: String) {
         val reqRange = ex.requestHeaders.getFirst("Range")
         val isHead = ex.requestMethod.equals("HEAD", true)
         var started = false
         for (attempt in 1..RETRIES) {
             if (entry.cancelled) return
             try {
-                upstream(entry, range = reqRange, fresh = attempt > 1, target = resolved.toString(), head = isHead).use { res ->
+                upstream(entry, range = reqRange, fresh = attempt > 1, target = target, head = isHead).use { res ->
                     val r = res.response
                     if (r.code !in 200..299) {
                         ex.sendResponseHeaders(r.code, -1)
@@ -343,11 +371,11 @@ object RangeProxy {
                 }
             } catch (e: PrivateNetworkBlockedException) {
                 Log.w(TAG, "relative request blocked: ${e.message}")
-                if (!started) runCatching { ex.sendResponseHeaders(403, -1) }
+                if (!started) runCatching { ex.sendResponseHeaders(entry.blockedStatus, -1) }
                 return
             } catch (e: IOException) {
                 if (entry.cancelled || started) return
-                Log.w(TAG, "relative request attempt $attempt failed: ${e.message}")
+                Log.w(TAG, "media request attempt $attempt failed: ${e.javaClass.simpleName}")
             }
         }
         if (!started && !entry.cancelled) runCatching { ex.sendResponseHeaders(502, -1) }
@@ -359,11 +387,20 @@ object RangeProxy {
         val entry = entries[id]
         if (!PrivateNetworkHttp.validateLoopbackRequest(ex, PrivateNetworkHttp.sessionOrigin(entry?.headers), PrivateNetworkHttp.sessionAllowsCrossSiteSecFetch(entry?.headers))) return
         if (entry == null) { ex.sendResponseHeaders(404, -1); return }
+        if (entry.playbackOrigin?.active() == false) {
+            ex.sendResponseHeaders(entry.blockedStatus, -1)
+            return
+        }
         val suffix = rawPath.substringAfter('/', "")
         val rawQuery = ex.requestURI.rawQuery
         val isRoot = (suffix.isEmpty() || suffix == entry.name) && rawQuery.isNullOrEmpty()
         if (!isRoot) {
-            handleRelative(ex, entry, suffix, rawQuery)
+            if (entry.playbackOrigin != null) ex.sendResponseHeaders(403, -1)
+            else handleRelative(ex, entry, suffix, rawQuery)
+            return
+        }
+        if (entry.playbackOrigin?.live == true) {
+            relay(ex, entry, entry.url)
             return
         }
         // the host refused this file a moment ago: say so again at once, mpv would only start another round of retries
@@ -420,12 +457,12 @@ object RangeProxy {
                 if (r.code == 206 || r.code == 200) { first = res; firstLast = last } else { firstCode = r.code; res.close(); throw IOException("HTTP ${r.code}") }
             } catch (e: PrivateNetworkBlockedException) {
                 Log.w(TAG, "first piece blocked: ${e.message}")
-                ex.sendResponseHeaders(403, -1)
+                ex.sendResponseHeaders(entry.blockedStatus, -1)
                 return
             } catch (e: IOException) {
                 if (entry.cancelled) return
                 firstFailures++
-                Log.w(TAG, "first piece at $start: ${e.message} (attempt $firstFailures)")
+                Log.w(TAG, "first piece at $start: ${e.javaClass.simpleName} (attempt $firstFailures)")
                 if (firstFailures >= RETRIES) {
                     entry.refusedCode = if (firstCode in 400..499) firstCode else 502
                     entry.refusedUntil = System.currentTimeMillis() + 20_000
@@ -534,7 +571,7 @@ object RangeProxy {
                 } catch (e: IOException) {
                     if (entry.cancelled) return
                     failures++
-                    Log.w(TAG, "continuing at $position after ${e.javaClass.simpleName} ${e.message} (attempt $failures)")
+                    Log.w(TAG, "continuing at $position after ${e.javaClass.simpleName} (attempt $failures)")
                     if (failures >= RETRIES) return // closing the connection early tells the player
                 }
             }
