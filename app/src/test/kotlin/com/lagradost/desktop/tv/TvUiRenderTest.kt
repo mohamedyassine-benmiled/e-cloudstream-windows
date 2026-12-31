@@ -44,11 +44,13 @@ import com.lagradost.desktop.ui.tv.TV_ROW_EPISODES
 import com.lagradost.desktop.ui.tv.TV_ROW_SIMILAR
 import com.lagradost.desktop.ui.tv.TvBackdropLayer
 import com.lagradost.desktop.ui.tv.TvBackdropSpec
+import com.lagradost.desktop.ui.tv.TvCardWideArt
 import com.lagradost.desktop.ui.tv.TvCastModel
 import com.lagradost.desktop.ui.tv.TvDetailAction
 import com.lagradost.desktop.ui.tv.TvHomeBackdropBand
 import com.lagradost.desktop.ui.tv.tvDetailsBackdrop
 import com.lagradost.desktop.ui.tv.tvHomeFeaturedBackdrop
+import com.lagradost.desktop.ui.tv.tvHomeHeroBackdrop
 import com.lagradost.desktop.ui.tv.TvDetailsContent
 import com.lagradost.desktop.ui.tv.TvDetailsModel
 import com.lagradost.desktop.ui.tv.TvDubModel
@@ -249,12 +251,50 @@ class TvUiRenderTest {
             TvNav.sync(listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile"))
             TvNav.reset()
             TvNav.sync(listOf("home", "search", "library", "livetv", "downloads", "settings", "source", "profile"))
+            val homeHeroCard = (entries[0] as TvHomeEntry.Row).cards[0]
             both("home-v3") {
                 CompositionLocalProvider(LocalTvPageActive provides true) {
-                    Column(Modifier.fillMaxSize()) {
-                        TvNavBar(previewSource = "DemoFlix", previewProfile = "Alex")
-                        TvHomeHero((entries[0] as TvHomeEntry.Row).cards[0], "CloudStream", null, previewInfo = lanternInfo)
-                        TvHomeRows(homeCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
+                    TvFrame(tvHomeHeroBackdrop(homeHeroCard, lanternInfo)) {
+                        Column(Modifier.fillMaxSize()) {
+                            TvHomeHero(homeHeroCard, "CloudStream", null, info = lanternInfo)
+                            TvHomeRows(homeCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
+                        }
+                    }
+                }
+            }
+            // 1a. Home v6, a card in a row focused (Continue watching): the header picture is a tall band from the top of the screen behind the
+            // top bar, the header and the first row's heading, fading out, cropped from the top (a fifth) instead of the centre; the title's
+            // wide backdrop is used when one is already known (TMDB / looked up before: TvCardWideArt), so the Continue watching card shows
+            // it too, and a Continue watching card without one crops its episode still from the top. And a focused card with only a portrait
+            // poster: the soft copy in the band, the whole poster rounded at the right (never blown up into the strip). At all three sizes.
+            fun rowLines(): List<TvLine> = entries.map { e -> TvLine(e.key, (e as TvHomeEntry.Row).cards.indices.map { tvCardKey(it, e.cards[it]) }) }
+            val continueRow = entries[1] as TvHomeEntry.Row
+            val continueCard = continueRow.cards[0]
+            val continueCursor = TvCursor().also { it.sync(rowLines()); it.focus("continue", tvCardKey(0, continueCard)) }
+            TvCardWideArt.clearForTest()
+            TvCardWideArt.put(continueCard, "gen:backdrop:Harbor Lights")
+            try {
+                atThreeSizes("home-hero-continue-wide-v6") {
+                    CompositionLocalProvider(LocalTvPageActive provides true) {
+                        TvFrame(tvHomeHeroBackdrop(continueCard, null)) {
+                            Column(Modifier.fillMaxSize()) {
+                                TvHomeHero(continueCard, "CloudStream", null, info = null)
+                                TvHomeRows(continueCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                TvCardWideArt.clearForTest()
+            }
+            val posterHeroCursor = TvCursor().also { it.sync(rowLines()); it.focus("mylist", tvCardKey(0, homeHeroCard)) }
+            atThreeSizes("home-hero-poster-v6") {
+                CompositionLocalProvider(LocalTvPageActive provides true) {
+                    TvFrame(tvHomeHeroBackdrop(homeHeroCard, null)) {
+                        Column(Modifier.fillMaxSize()) {
+                            TvHomeHero(homeHeroCard, "CloudStream", null, info = null)
+                            TvHomeRows(posterHeroCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
+                        }
                     }
                 }
             }

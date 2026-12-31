@@ -89,7 +89,11 @@ internal fun tvCardKey(index: Int, card: SearchResponse): String = "$index|${car
 
 /** Artwork behind the titles: a colour made from the name until the picture is there, so a card is never a black hole */
 @Composable
-internal fun TvArtwork(url: String?, headers: Map<String, String>?, name: String, modifier: Modifier = Modifier, contentScale: ContentScale = ContentScale.Crop) {
+internal fun TvArtwork(
+    url: String?, headers: Map<String, String>?, name: String, modifier: Modifier = Modifier, contentScale: ContentScale = ContentScale.Crop,
+    /** which part of the picture a crop keeps (tvCropAlignment keeps the subject at the top) */
+    alignment: Alignment = Alignment.Center,
+) {
     val seed = name.hashCode()
     val hue = ((seed % 360) + 360) % 360
     val top = Color.hsl(hue.toFloat(), 0.42f, 0.30f)
@@ -97,10 +101,27 @@ internal fun TvArtwork(url: String?, headers: Map<String, String>?, name: String
     Box(modifier.background(Brush.linearGradient(listOf(top, bottom)))) {
         if (!url.isNullOrBlank()) {
             val made = LocalTvArtwork.current?.invoke(url)
-            if (made != null) androidx.compose.foundation.Image(made, null, Modifier.fillMaxSize(), contentScale = contentScale)
-            else RemoteImage(url, headers, null, Modifier.fillMaxSize(), contentScale)
+            if (made != null) androidx.compose.foundation.Image(made, null, Modifier.fillMaxSize(), alignment = alignment, contentScale = contentScale)
+            else RemoteImage(url, headers, null, Modifier.fillMaxSize(), contentScale, alignment = alignment)
         }
     }
+}
+
+/**
+ * Wide backdrops already looked up for titles (the Home header asks TMDB once per focused card, 300 ms after the focus stops): a Continue
+ * watching (landscape) card reuses the backdrop known for its title instead of being cropped from its still, with no network request of its
+ * own on every key press. Keyed by the title's name, so rows and the header of the same title share it.
+ */
+internal object TvCardWideArt {
+    private val wide = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun key(name: String): String = name.trim().lowercase()
+    fun get(card: SearchResponse?): String? = card?.let { wide[key(it.name)] }
+    fun put(card: SearchResponse?, backdrop: String?) {
+        if (card == null || backdrop.isNullOrBlank()) return
+        if (wide.size >= 96) wide.clear()
+        wide[key(card.name)] = backdrop
+    }
+    internal fun clearForTest() = wide.clear()
 }
 
 /** A card of a row: wide (16:9) or a poster (2:3), thin progress bar, title under it */
@@ -115,7 +136,11 @@ internal fun TvCard(
     modifier: Modifier = Modifier,
 ) {
     val c = Fluent.colors
-    val thumb = card.posterUrl
+    // a wide card (Continue watching: the episode still, or the portrait poster of a title watched as a film) keeps the subject: the wide
+    // backdrop when one is already known for that title, else the picture cropped from the top (about a fifth) instead of the centre
+    val knownWide = if (landscape) TvCardWideArt.get(card) else null
+    val thumb = knownWide ?: card.posterUrl
+    val headers = if (knownWide != null) null else card.posterHeaders
     Column(modifier.width(width).padding(vertical = 3.dp)) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
@@ -123,7 +148,10 @@ internal fun TvCard(
                 .clip(TvCardShape)
                 .background(if (focused) Color(0xFF2E2E2E) else c.card),
         ) {
-            TvArtwork(thumb, card.posterHeaders, card.name, Modifier.fillMaxSize())
+            TvArtwork(
+                thumb, headers, card.name, Modifier.fillMaxSize(),
+                alignment = if (landscape) tvCropAlignment(0.22f) else Alignment.Center,
+            )
             // the bottom of the still fades into the card so the progress bar reads on any picture
             Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(26.dp).background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
             card.watchedFraction()?.let { f ->
@@ -143,12 +171,14 @@ internal fun TvCard(
     }
 }
 
-/** The backdrop, title, facts and synopsis of the focused card, above the rows */
+/**
+ * The wide backdrop of the title of the focused card, looked up once (TMDB) 300 ms after the focus stops: a held key never asks for
+ * pictures of the cards it passes, and an answer for one of them is dropped. A backdrop that was found is remembered for the title
+ * ([TvCardWideArt]) so its Continue watching card can show it too without any request of its own. [previewInfo] is the render tests' own.
+ */
 @Composable
-internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackText: String?, modifier: Modifier = Modifier, previewInfo: TmdbInfo? = null) {
-    val c = Fluent.colors
+internal fun rememberTvHomeHeroInfo(card: SearchResponse?, previewInfo: TmdbInfo? = null): TmdbInfo? {
     var info by remember(card) { mutableStateOf<TmdbInfo?>(previewInfo) }
-    // 300 ms after the focus stops: a held key never asks for pictures of the cards it passes, and an answer for one of them is dropped
     LaunchedEffect(card, previewInfo) {
         if (previewInfo != null) return@LaunchedEffect
         info = null
@@ -156,23 +186,54 @@ internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackTe
         delay(300)
         val year = Regex("""\((19|20)\d\d\)""").find(cardNow.name)?.value?.trim('(', ')')?.toIntOrNull()
         val got = runCatching { Tmdb.info(cardNow.name, year, cardNow.type?.isMovieType() == true, emptyList()) }.getOrNull()
-        info = got?.takeIf { Tmdb.sameTitle(cardNow.name, it.title) }
+        val ok = got?.takeIf { Tmdb.sameTitle(cardNow.name, it.title) }
+        if (ok != null) TvCardWideArt.put(cardNow, ok.backdrop)
+        info = ok
     }
-    val wide = info?.backdrop
-    val art = wide ?: card?.posterUrl
-    Box(modifier.fillMaxWidth().height(186.dp)) {
-        if (art != null) {
-            androidx.compose.runtime.key(art) {
-                if (LocalTvArtwork.current != null) TvArtImage(art, Modifier.fillMaxSize(), ContentScale.Crop, alpha = 0.62f)
-                else RemoteImage(art, if (wide == null) card?.posterHeaders else null, null, Modifier.fillMaxSize(), ContentScale.Crop, alpha = 0.62f)
-            }
-        } else {
-            Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF152B3A), Color(0xFF101010)))))
+    return info
+}
+
+/**
+ * The backdrop of the Home header for the focused card, in the Home band from the top of the screen (behind the top bar, the header and
+ * down behind the first row's heading, fading out):
+ *  - a wide backdrop when one is known (TMDB [info], or one already looked up for that title);
+ *  - a Continue watching card's own picture is its episode still (a wide picture): cropped from the top, like the header;
+ *  - only a portrait poster: its soft copy (the whole poster is shown at the right of the header, as on the featured slides);
+ *  - no artwork at all: the plain header gradient (the bar keeps its over-backdrop look on every Home state).
+ * Always a band, so moving between slides and rows never changes the bar's style.
+ */
+internal fun tvHomeHeroBackdrop(card: SearchResponse?, info: TmdbInfo?): TvBackdropSpec {
+    val wide = info?.backdrop?.takeIf { it.isNotBlank() } ?: TvCardWideArt.get(card)
+    val poster = card?.posterUrl?.takeIf { it.isNotBlank() }
+    val still = card is DataStoreHelper.ResumeWatchingResult
+    return when {
+        wide != null -> TvBackdropSpec(wide = wide, bandHeight = TvHomeBackdropBand)
+        still && poster != null -> TvBackdropSpec(wide = poster, headers = card.posterHeaders, bandHeight = TvHomeBackdropBand)
+        poster != null -> TvBackdropSpec(poster = poster, headers = card.posterHeaders, bandHeight = TvHomeBackdropBand)
+        else -> TvBackdropSpec(bandHeight = TvHomeBackdropBand, plain = true)
+    }
+}
+
+/** The backdrop, title, facts and synopsis of the focused card, above the rows; the picture behind is the shell's backdrop band */
+@Composable
+internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackText: String?, modifier: Modifier = Modifier, info: TmdbInfo? = null) {
+    val c = Fluent.colors
+    val poster = card?.posterUrl?.takeIf { it.isNotBlank() }
+    val hasWide = !info?.backdrop.isNullOrBlank() || TvCardWideArt.get(card) != null
+    val still = card is DataStoreHelper.ResumeWatchingResult
+    // only a portrait poster (no wide backdrop, not an episode still): the poster whole at the right over its soft copy in the header band
+    val posterRight = poster != null && !hasWide && !still
+    Box(modifier.fillMaxWidth().height(196.dp)) {
+        if (posterRight) {
+            TvArtImage(
+                poster, Modifier.align(Alignment.TopEnd).padding(top = TvEdgeTop, end = TvGutter).height(168.dp).width(112.dp).clip(RoundedCornerShape(10.dp)).testTag("tv-home-hero-poster"),
+                ContentScale.Crop, headers = card?.posterHeaders,
+            )
         }
-        // from the bottom the page's own colour, from the left a shade so the words read over any picture
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x33101010), 0.55f to Color(0xB3101010), 1f to c.bg)))
-        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.55f to Color(0x66101010), 1f to Color.Transparent)))
-        Column(Modifier.align(Alignment.BottomStart).padding(start = TvGutter, end = TvGutter, bottom = 8.dp).fillMaxWidth(0.72f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(
+            Modifier.align(Alignment.BottomStart).padding(start = TvGutter, end = TvGutter, bottom = 8.dp).fillMaxWidth(if (posterRight) 0.68f else 0.72f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
             val title = info?.title ?: card?.name ?: fallbackTitle
             TvText(title, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f, modifier = Modifier.testTag("tv-home-hero-title"))
             val facts = buildList {
@@ -552,8 +613,11 @@ internal fun TvHome() {
     val focusedRow = entries.firstOrNull { it.key == cursor.row }
     val onFeatured = cursor.row == TV_HOME_FEATURED && featured.isNotEmpty()
     val featuredIndex = if (onFeatured) tvFeaturedIndex(cursor, featured.size) else 0
-    // the backdrop behind the whole window (the top bar included): the featured slide's picture in its band from the top of the screen
-    val homeBackdrop: TvBackdropSpec? = if (onFeatured) tvHomeFeaturedBackdrop(featured[featuredIndex]) else null
+    // the focused card's wide backdrop (TMDB, 300 ms after the focus stops; remembered for its title), shared with the header band
+    val heroInfo = rememberTvHomeHeroInfo(focusedCard)
+    // the backdrop behind the whole window (the top bar included): the slide's or the focused card's picture in the Home band from the top
+    // of the screen, in the same band on both so moving between slides and rows never changes the bar's style
+    val homeBackdrop: TvBackdropSpec = if (onFeatured) tvHomeFeaturedBackdrop(featured[featuredIndex]) else tvHomeHeroBackdrop(focusedCard, heroInfo)
     TvPageBackdrop(homeBackdrop)
     val reload: () -> Unit = { HomeLayout.clearMixedCache(); vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) }
     fun activateCard(row: TvHomeEntry.Row, index: Int) {
@@ -630,6 +694,7 @@ internal fun TvHome() {
                 focusedCard,
                 fallbackTitle = "CloudStream",
                 fallbackText = if (focusedRow is TvHomeEntry.Message) focusedRow.text else "Pick something to watch",
+                info = heroInfo,
             )
         }
         TvHomeRows(cursor, entries, active, Modifier.weight(1f)) { row, index, _ -> activateCard(row, index) }
