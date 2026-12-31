@@ -128,6 +128,36 @@ internal fun openTvExtensionSettings(
     return false
 }
 
+/**
+ * Adds the repository typed on the TV keyboard: a full address, a cloudstreamrepo:// link or a short code, all understood by
+ * [RepositoryManager.parseRepoUrl] as on the settings page; the address is then read ([RepositoryManager.parseRepository]) and only a real
+ * repository is added (with its name and icon). The person is told what happened: added, not an address, no repository there, or a failure.
+ */
+internal suspend fun addTvRepository(
+    input: String,
+    changed: suspend () -> Unit = {},
+    toast: (String, Boolean) -> Unit = { message, error -> com.lagradost.desktop.ui.Toasts.show(message, error) },
+): Boolean {
+    val text = input.trim()
+    if (text.isEmpty()) return false
+    val parsed = tvCatching { RepositoryManager.parseRepoUrl(text) }.getOrNull()
+    if (parsed.isNullOrBlank()) {
+        toast("That does not look like a repository address", true)
+        return false
+    }
+    val repository = tvCatching { RepositoryManager.parseRepository(parsed) }.getOrNull()
+    if (repository == null) {
+        toast("No repository was found at that address", true)
+        return false
+    }
+    val added = tvCatching { RepositoryManager.addRepository(RepositoryData(repository.iconUrl, repository.name, parsed)) }.isSuccess
+    if (added) {
+        runCatching { changed() }
+        toast("Added “${repository.name}”", false)
+    } else toast("Could not add “${repository.name}”", true)
+    return added
+}
+
 /** Actions of an extension that outlive the page (an install keeps going when the user goes back), as on the desktop page */
 private val tvExtensionsScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -247,13 +277,15 @@ internal fun TvExtensions() {
             "updateall" -> actionController.updateAll(tvExtensionsScope) {}
             "installall" -> repoList.firstOrNull { it.url == selected }?.let { actionController.installAll(it, tvExtensionsScope) }
             "addrepo" -> TvOverlays.keyboard("Add repository", "", hint = "https://example.com/repo.json", doneLabel = "Add", onDone = { url ->
-                val address = url.trim()
-                if (address.isNotEmpty()) ioTask {
-                    val parsed = tvCatching { RepositoryManager.parseRepository(address) }.getOrNull()
-                    if (parsed != null) tvCatching { RepositoryManager.addRepository(RepositoryData(parsed.name, address)) }
-                    withContextMain {
-                        tvCatching { ext.loadRepositories() }
-                        tick++
+                val text = url.trim()
+                if (text.isNotEmpty()) ioTask {
+                    tvCatching {
+                        addTvRepository(text, changed = {
+                            withContextMain {
+                                tvCatching { ext.loadRepositories() }
+                                tick++
+                            }
+                        })
                     }
                 }
             })
@@ -263,7 +295,8 @@ internal fun TvExtensions() {
     val loading = list == null || loadState is PluginLoadState.Loading
     val selectedTab = tabs.firstOrNull { it.id == selected }
 
-    TvLayer(TvInput.PAGE, enabled = active, longOk = { true }) { press ->
+    // a held OK is the Menu key only where there is a menu (a card or a tab); on the action buttons a held OK is a plain OK
+    TvLayer(TvInput.PAGE, enabled = active, longOk = { cursor.row == "tabs" || (cursor.row?.startsWith("cards:") == true && cursor.item != null) }) { press ->
         val row = cursor.row
         val focusedCard = if (row?.startsWith("cards:") == true) cursor.item?.toIntOrNull()?.let { cards.getOrNull(it) } else null
         fun ok() {

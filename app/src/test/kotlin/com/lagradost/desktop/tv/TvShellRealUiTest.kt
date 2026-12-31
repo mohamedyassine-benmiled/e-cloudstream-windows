@@ -1,4 +1,4 @@
-package com.lagradost.desktop.tv
+﻿package com.lagradost.desktop.tv
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
@@ -287,5 +287,27 @@ class TvShellRealUiTest {
         assertTrue(vm.searchResponse.value === before, "coming Back to the search page must not start the same search again")
         assertTrue(vm.currentSearch.value === beforeSearch, "the results of the query are kept as they were")
         assertTrue(hasText("0 results for “dune”"), "the results of the query are still on the page")
+    }
+
+    @Test
+    fun holdingOkOnASettingWithoutAMenuTogglesItInsteadOfDoingNothing() {
+        val ctx = DesktopBootstrap.activity
+        val key = ctx.getString(com.lagradost.cloudstream3.R.string.autoplay_next_key)
+        val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(ctx)
+        val before = prefs.getBoolean(key, true)
+        try {
+            startShell(Route.Settings())
+            waitFor { hasText("TV mode") }
+            // the settings list opens on TV mode (the one entry with a menu: its held OK opens the TV mode choice); autoplay is the fourth entry
+            press(Key.DirectionDown, 3)
+            waitFor { hasText("Autoplay next episode") }
+            // a held OK on a setting without a menu is a plain OK: it toggles the setting (it used to be swallowed as a held menu key that did nothing)
+            holdOk()
+            assertEquals(!before, prefs.getBoolean(key, before), "holding OK on Autoplay next episode must toggle it")
+            holdOk()
+            assertEquals(before, prefs.getBoolean(key, before), "holding OK again toggles it back")
+        } finally {
+            prefs.edit().putBoolean(key, before).apply()
+        }
     }
 }

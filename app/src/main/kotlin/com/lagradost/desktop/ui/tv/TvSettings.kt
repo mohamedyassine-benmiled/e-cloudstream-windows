@@ -187,7 +187,8 @@ internal fun TvSettings() {
         val item = items.firstOrNull { it.id == cursor.item } ?: return
         if (item.id == "tv") pick(item)
     }
-    TvLayer(TvInput.PAGE, enabled = LocalTvPageActive.current && sub == null, longOk = { true }) { press ->
+    // a held OK is the Menu key only on the entry that has a menu (TV mode); on any other setting a held OK is a plain OK
+    TvLayer(TvInput.PAGE, enabled = LocalTvPageActive.current && sub == null, longOk = { cursor.item == "tv" }) { press ->
         when (press.key) {
             TvKey.Up, TvKey.Down, TvKey.Left, TvKey.Right -> {
                 val k = press.key.move!!

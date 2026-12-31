@@ -135,4 +135,75 @@ class TvExtensionActionsTest {
         assertFalse(ok)
         assertEquals(listOf("Could not open settings" to true), toasts)
     }
+
+    @Test
+    fun aSandboxedExtensionOpensItsSettingsInTheSandboxAndSaysSoWhenThatFails() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        // an extension that runs in the sandbox process (no instance loaded in the app): its settings are opened by the sandboxed host, the
+        // same AndroidDialogHost does in TV mode (B1)
+        var asked: String? = null
+        val toasts = ArrayList<Pair<String, Boolean>>()
+        val ok = openTvExtensionSettings(
+            hasSettings = true, url = "https://ext.test/sandboxed.cs3", sandboxedPath = "sandboxed:/tmp/ext.cs3", ctx = ctx, scope = scope,
+            findInstance = { null }, openSandboxed = { _, p -> asked = p; true }, toast = { m, e -> toasts += m to e },
+        )
+        assertTrue(ok)
+        assertEquals("sandboxed:/tmp/ext.cs3", asked, "the sandboxed host opens the settings of the sandboxed extension")
+        assertTrue(toasts.isEmpty(), "no error when the sandboxed dialog opened: $toasts")
+        // the sandbox host could not open it: the person is told
+        val failed = openTvExtensionSettings(
+            hasSettings = true, url = "https://ext.test/sandboxed.cs3", sandboxedPath = "sandboxed:/tmp/ext.cs3", ctx = ctx, scope = scope,
+            findInstance = { null }, openSandboxed = { _, _ -> false }, toast = { m, e -> toasts += m to e },
+        )
+        assertTrue(failed)
+        assertEquals(listOf("Could not open the settings of this extension" to true), toasts)
+    }
+
+    @Test
+    fun addingARepositoryOnTvUsesTheAddressParserAndSaysWhatHappened() = kotlinx.coroutines.runBlocking {
+        // not an address: refused with a message and no change
+        val toasts = ArrayList<Pair<String, Boolean>>()
+        var changed = 0
+        assertFalse(
+            com.lagradost.desktop.ui.tv.addTvRepository("not an address!", changed = { changed++ }, toast = { m, e -> toasts += m to e }),
+            "a text that is no address and no short code is refused",
+        )
+        assertEquals(listOf("That does not look like a repository address" to true), toasts)
+        assertEquals(0, changed)
+
+        // a cloudstreamrepo:// link to a local repository: parseRepoUrl turns the link into its http address, parseRepository reads it, the
+        // repository is added with its name and icon (the old code read the text as an address and stored the name in the wrong field)
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 0)
+        val body = """{"iconUrl":"https://repo.invalid/icon.png","name":"TV Test Repo","description":"d","manifestVersion":1,"pluginLists":[]}""".toByteArray()
+        server.createContext("/repo.json") { ex ->
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+        val savedAllowed = com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts
+        com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = savedAllowed + "127.0.0.1"
+        try {
+            val base = "http://127.0.0.1:${server.address.port}/repo.json"
+            val link = "cloudstreamrepo://$base"
+            toasts.clear()
+            val ok = com.lagradost.desktop.ui.tv.addTvRepository(link, changed = { changed++ }, toast = { m, e -> toasts += m to e })
+            assertTrue(ok, "a cloudstreamrepo:// link to a repository must be added: $toasts")
+            assertEquals(1, changed, "the list is told to read the repositories again")
+            assertEquals(listOf("Added “TV Test Repo”" to false), toasts)
+            val added = com.lagradost.cloudstream3.plugins.RepositoryManager.getRepositories().firstOrNull { it.url == base }
+            assertEquals("TV Test Repo", added?.name, "the repository is saved under its parsed address with its name")
+            assertEquals("https://repo.invalid/icon.png", added?.iconUrl)
+            if (added != null) com.lagradost.cloudstream3.plugins.RepositoryManager.removeRepository(ctx, added)
+
+            // an address where no repository answers says so clearly
+            toasts.clear()
+            val missing = com.lagradost.desktop.ui.tv.addTvRepository("http://127.0.0.1:${server.address.port}/missing.json", changed = { changed++ }, toast = { m, e -> toasts += m to e })
+            assertFalse(missing)
+            assertTrue(toasts.singleOrNull()?.let { it.first.contains("No repository was found") && it.second } == true, "a missing repository is reported: $toasts")
+        } finally {
+            com.lagradost.desktop.runtime.web.PrivateNetworkGuard.testAllowedHosts = savedAllowed
+            server.stop(0)
+        }
+    }
 }
