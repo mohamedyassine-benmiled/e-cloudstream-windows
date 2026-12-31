@@ -371,10 +371,18 @@ internal fun TvLiveTv() {
         }
         loading = true
         // the channels of every live login (Xtream and M3U), made off the UI thread: a big login has thousands of them
+        var failed = false
         val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val out = ArrayList<TvChannel>()
             for (p in playlists) {
-                val list = tvCatching { Channels.of(p) }.getOrDefault(emptyList())
+                val read = runCatching { Channels.of(p) }
+                val list = read.getOrNull()
+                // a login whose channels could not be read (a dropped connection, a server error) is not the same as a login with no channels
+                if (list == null) {
+                    tvCatching { throw read.exceptionOrNull() ?: IllegalStateException("no channel list") }
+                    failed = true
+                    continue
+                }
                 // the live source of the playlist: its own name, so a channel always opens in the live lane of its own login
                 val api = com.lagradost.desktop.iptv.IptvApi(p.id, p.name)
                 for (c in list) {
@@ -385,7 +393,8 @@ internal fun TvLiveTv() {
             out
         }
         channels = out
-        loadedFor = wanted
+        // only a read that worked is remembered: a failed one is not cached as "no channels", the next visit reads the playlists again
+        if (!failed) loadedFor = wanted
         loading = false
     }
     val groups = remember(channels) { channels.map { it.group }.filter { it.isNotBlank() }.distinct() }

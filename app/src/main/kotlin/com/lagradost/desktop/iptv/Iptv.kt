@@ -336,10 +336,12 @@ object IptvPlaylists {
             if (loaded) return
             // (the message of a JSON error quotes the text, which has the logins in it: only its kind is logged)
             runCatching {
-                editPlaylists { playlists.addAll(read(prefs().getString(PREF, "[]") ?: "[]")) }
+                val saved = read(prefs().getString(PREF, "[]") ?: "[]")
+                editPlaylists { playlists.addAll(saved) }
+                // only a read that worked counts as loaded: a failed read is tried again, and save() never writes over the unread store
+                loaded = true
             }.onFailure { Log.w(TAG, "playlists not read: ${it.javaClass.simpleName}") }
             hideLogins()
-            loaded = true
         }
     }
 
@@ -350,6 +352,13 @@ object IptvPlaylists {
     }
 
     private fun save() {
+        // the saved logins are the base of every save: if they could not be read (loaded stays false) writing now would replace them with
+        // only what this session has in memory, so nothing is written until the read works
+        if (!loaded) load()
+        if (!loaded) {
+            Log.w(TAG, "playlists not saved: the saved ones could not be read")
+            return
+        }
         prefs().edit().putString(PREF, JSONArray(playlists.map { it.toJson() }).toString()).apply()
         hideLogins()
     }

@@ -157,6 +157,57 @@ class IptvStateTest {
     }
 
     @Test
+    fun aFailedReadLeavesTheStoreUnloadedAndNoSaveOverwritesTheUnreadLogins() = runBlocking<Unit> {
+        val prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
+        val key = "desktop_iptv_playlists"
+        val before = prefs.getString(key, null)
+        val corrupt = "[{\"id\":\"saved1\",\"name\":\"Saved Login\",\"url\":\"http://127.0.0.1:9\""
+        try {
+            prefs.edit().putString(key, corrupt).commit()
+            // a freshly started app: an IptvPlaylists of its own (loaded apart, as at the next start) reads the stored logins; the probe is
+            // loaded by the same loader so it calls that IptvPlaylists with plain Kotlin
+            val mainRoot = IptvPlaylists::class.java.protectionDomain.codeSource.location
+            val testRoot = IptvStateTest::class.java.protectionDomain.codeSource.location
+            val loader = object : URLClassLoader(arrayOf(testRoot, mainRoot), IptvPlaylists::class.java.classLoader) {
+                override fun loadClass(name: String, resolve: Boolean): Class<*> {
+                    if (name.startsWith("com.lagradost.desktop.iptv.IptvPlaylists") || name.startsWith("com.lagradost.desktop.iptv.FreshIptvProbe")) {
+                        synchronized(this) {
+                            var c = findLoadedClass(name)
+                            if (c == null) c = findClass(name)
+                            if (resolve) resolveClass(c)
+                            return c
+                        }
+                    }
+                    return super.loadClass(name, resolve)
+                }
+            }
+            val cls = Class.forName("com.lagradost.desktop.iptv.IptvPlaylists", true, loader)
+            val inst = cls.getField("INSTANCE").get(null)
+            // the read fails (the text is not a list): the instance must not take itself for loaded
+            cls.getMethod("load").invoke(inst)
+            // signing in works in memory, and its save must leave the store it could not read alone instead of replacing it with the one new login
+            val probeCls = Class.forName("com.lagradost.desktop.iptv.FreshIptvProbe", true, loader)
+            val probe = probeCls.getField("INSTANCE").get(null)
+            val probeMethod = probeCls.getMethod(
+                "signInFresh", Any::class.java, String::class.java, String::class.java, String::class.java, String::class.java,
+                kotlin.coroutines.Continuation::class.java,
+            )
+            val newId = kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
+                probeMethod.invoke(probe, inst, panel.base, panel.user, panel.pass, "New Login", cont)
+            } as String
+            assertTrue(newId.isNotBlank(), "the fresh instance signed in (in memory)")
+            assertEquals(corrupt, prefs.getString(key, null), "a store whose saved logins could not be read must not be overwritten by a save")
+            assertFalse(prefs.getString(key, null).orEmpty().contains(newId), "the new login was not written over the saved ones")
+            // a save is written with apply(): give it time to reach the disk, then check what the next start would read
+            Thread.sleep(800)
+            assertEquals(corrupt, SharedPreferencesImpl(prefsFile()).getString(key, null), "the disk still holds the unread store, not a list with only the new login")
+        } finally {
+            prefs.edit().putString(key, before ?: "[]").commit()
+            Thread.sleep(200)
+        }
+    }
+
+    @Test
     fun aLoginWithOnlyLiveChannelsOffersNoFilmOrSeriesSources() = runBlocking<Unit> {
         val signed = IptvPlaylists.signIn(panel.base, panel.user, panel.pass, wantedName = "Live Only", prefetch = true).getOrThrow()
         added += signed.playlist.id
