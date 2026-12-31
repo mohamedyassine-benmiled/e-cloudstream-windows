@@ -182,6 +182,48 @@ class TvInputTest {
     }
 
     @Test
+    fun anOkThatClosedAModalLayerKeepsTheRestOfItsHold() {
+        var pageOk = 0
+        TvInput.add(TvInput.Layer(TvInput.PAGE) { if (it.key == TvKey.Ok) pageOk++; true })
+        var remove: (() -> Unit)? = null
+        // a modal layer like the TV keyboard: OK acts on the way down and closes the layer (Done)
+        val keyboard = TvInput.Layer(TvInput.KEYBOARD, modal = true) { if (it.key == TvKey.Ok) { remove?.invoke(); true } else true }
+        remove = TvInput.add(keyboard)
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "the keyboard's Done takes the press")
+        // the keyboard is gone; the remote still holds OK: its auto-repeat downs and its release are eaten, nothing reaches the page and no
+        // text box with the focus back opens the keyboard again
+        repeat(5) { time += 40; assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "a repeat of the held OK is eaten") }
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false), "the release of the held OK is eaten")
+        assertEquals(0, pageOk, "the page must not get an OK from the hold on Done")
+        // a new press after it was let go is a plain OK of the page (not a repeat of the hold: a moment has passed since the release)
+        time += 100
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
+        TvInput.handle(TvKey.Ok, null, false, down = false)
+        assertEquals(1, pageOk)
+    }
+
+    @Test
+    fun afterAModalLayerClosedOnOkTheNextOkOnAPageWithAMenuIsAPlainOk() {
+        // a page whose held OK opens a menu (a card row) under a modal layer that acts on the way down (a menu pick)
+        val got = ArrayList<TvKey>()
+        var pageLong = false
+        TvInput.add(TvInput.Layer(TvInput.PAGE, longOk = { pageLong }) { got += it.key; true })
+        var remove: (() -> Unit)? = null
+        val menu = TvInput.Layer(TvInput.MENU, modal = true) { if (it.key == TvKey.Ok) { remove?.invoke(); true } else true }
+        remove = TvInput.add(menu)
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "the menu picks on the press")
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false), "the release of the pick is eaten, the page does not get it")
+        // the menu is gone; the page under it has a held-OK menu now
+        pageLong = true
+        time += 400
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false))
+        assertEquals(listOf(TvKey.Ok), got, "a full OK press opens the card (Ok); it must not be taken for a held menu key on the way down")
+    }
+
+    @Test
     fun aDialogTakingTheKeysResetsTheReaderWhenTheyComeBack() {
         var count = 0
         TvInput.add(TvInput.Layer(TvInput.PAGE) { if (it.key == TvKey.Ok) count++; true })

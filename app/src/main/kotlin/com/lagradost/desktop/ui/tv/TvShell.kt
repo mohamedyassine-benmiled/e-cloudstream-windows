@@ -75,6 +75,9 @@ internal fun tvDialogOpen(): Boolean = hasPlayerModalDialog()
  */
 fun tvKey(e: KeyEvent): Boolean? {
     if (!TvMode.active) return null
+    // the rest of an OK that closed a modal layer (the keyboard's Done, a menu's pick) is still held: eat its repeats and release, even on the
+    // wizard page that has no layers of its own (otherwise the text box it returned the focus to opens the keyboard again)
+    if (TvInput.swallowHeldOk(com.lagradost.desktop.tv.TvKeys.of(e), e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown)) return true
     // The TV keyboard, questions and menus lie over everything, dialogs and the first-run wizard included: while one is open it is the only
     // receiver of the remote's keys. Nothing below them sees an arrow, OK or Back, and no key falls through to the window's desktop handling
     // (which would move the real Compose focus of the page behind, or close its dialog).
@@ -196,10 +199,14 @@ fun TvShell() {
         // a locked profile: the cover hides the pages, and the PIN pad and the profile picker are drawn over it (inside the shell, below the dialogs;
         // outside the shell the window drew it after the shell, over the PIN pad)
         if (com.lagradost.desktop.ui.shell.PinLock.covered) com.lagradost.desktop.ui.shell.LockCover()
-        // the app's dialogs: extension settings and login forms (Android dialogs drawn by the runtime), engine questions, Fluent dialogs, toasts
-        com.lagradost.desktop.ui.FluentRequestDialogs()
-        com.lagradost.desktop.ui.LegacyOverlays()
-        DialogLayer()
+        // the app's dialogs: extension settings and login forms (Android dialogs drawn by the runtime), engine questions, Fluent dialogs, toasts.
+        // With the Windows native video playing in its own window, that window draws them over the picture (TvPlayer.kt); a second copy here
+        // would be two dialog layers
+        if (!com.lagradost.desktop.ui.screens.player.NativeVideo.overlayActive) {
+            com.lagradost.desktop.ui.FluentRequestDialogs()
+            com.lagradost.desktop.ui.LegacyOverlays()
+            DialogLayer()
+        }
         ToastLayer()
         // our own menus, questions and the on-screen keyboard lie over everything, a dialog's text box included
         TvOverlayHost()

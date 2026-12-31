@@ -137,6 +137,8 @@ class TvPressReader(private val now: () -> Long = System::currentTimeMillis) {
     private var okAt = 0L
     private var okHandled = true
     private var longMode = false
+    private var okDown = false
+    private var lastOkUpAt = Long.MIN_VALUE
 
     /** An OK that has not been let go yet */
     val okPending: Boolean get() = !okHandled
@@ -157,19 +159,32 @@ class TvPressReader(private val now: () -> Long = System::currentTimeMillis) {
     }
 
     private fun ok(down: Boolean, longOk: Boolean, t: Long): TvPress? {
-        val repeating = last == TvKey.Ok && t - lastAt <= REPEAT_GAP_MS
+        val wasOk = last == TvKey.Ok
+        val gap = if (wasOk) t - lastAt else Long.MAX_VALUE
+        val repeating = wasOk && gap <= REPEAT_GAP_MS
         last = TvKey.Ok
         lastAt = t
         if (!longOk) {
-            // at once, and one time only however long it is held
-            if (!down) { okHandled = true; return null }
-            // the release of the last press was never seen (the window lost the focus, a control went away) and time has passed since:
-            // this is a new press, not a repeat of the old hold
-            if (!okHandled && !repeating) okHandled = true
-            val held = !okHandled || repeating
+            // at once, and one time only while it is held
+            if (!down) {
+                okDown = false
+                okHandled = true
+                lastOkUpAt = t
+                return null
+            }
+            // another down event without a release between (Windows auto-repeat of a held key) belongs to the same hold; after a long quiet
+            // time without any event the release was lost, so it is a new press
+            if (okDown && gap <= REPEAT_GAP_MS) return null
+            // X11 repeats a held key as down, up, down, up with the release and the next press a few tens of milliseconds apart. A second
+            // real press (even a fast double tap of OK on the on-screen keyboard) leaves a longer pause after the release and is a press of
+            // its own: it used to be taken for a repeat of the first and dropped.
+            val x11Repeat = !okDown && wasOk && lastOkUpAt != Long.MIN_VALUE && t - lastOkUpAt <= X11_REPEAT_MS
+            okDown = true
+            if (x11Repeat) return null
             okHandled = false
-            return if (held) null else TvPress(TvKey.Ok)
+            return TvPress(TvKey.Ok)
         }
+        okDown = down
         if (down) {
             if (okHandled) {
                 if (repeating) return null
@@ -190,5 +205,7 @@ class TvPressReader(private val now: () -> Long = System::currentTimeMillis) {
         /** Repeats of a held key come every 30 to 50 ms, the first one after 250 to 660 ms (that gap is the first step of the streak, too) */
         const val REPEAT_GAP_MS = 180L
         const val LONG_MS = 350L
+        /** An X11 auto-repeat pair (release then the next press of the held key) comes back within this many milliseconds (30-50 ms) */
+        const val X11_REPEAT_MS = 35L
     }
 }

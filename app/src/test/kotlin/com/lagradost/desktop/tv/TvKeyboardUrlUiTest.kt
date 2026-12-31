@@ -235,4 +235,30 @@ class TvKeyboardUrlUiTest {
         assertTrue(InputMode.textInputFocused, "the focus comes back to the box after Cancel")
         assertEquals("https://a.b/c", boxText(), "Cancel keeps the text of the box")
     }
+
+    @Test
+    fun holdingOkOnDoneDoesNotOpenTheKeyboardAgain() {
+        start()
+        assertTrue(InputMode.textInputFocused)
+        press(Key.Enter)
+        settle()
+        assertTrue(TvOverlays.current is TvOverlay.Keyboard)
+        // to the Done key: from q (letter row 1) Down x3 to the actions row, Right x6 to Done (the last action)
+        repeat(3) { press(Key.DirectionDown) }
+        repeat(6) { press(Key.DirectionRight) }
+        // OK goes down and stays held: the first down closes the keyboard (Done), the auto-repeat down comes while the box has the focus again
+        compose.waitForIdle()
+        compose.onNode(isFocused()).performKeyInput { keyDown(Key.Enter) }
+        settle()
+        assertNull(TvOverlays.current, "Done closes the keyboard on the press")
+        assertTrue(InputMode.textInputFocused, "the box has the focus again at once")
+        // the release of the held OK opens nothing either (the hold's repeats are eaten by TvInput; see TvInputTest.anOkThatClosedAModalLayer...)
+        compose.onNode(isFocused()).performKeyInput { keyUp(Key.Enter) }
+        settle()
+        assertNull(TvOverlays.current, "the release of the held OK opens nothing")
+        // a new OK press after it is let go opens the keyboard normally again
+        press(Key.Enter)
+        settle()
+        assertTrue(TvOverlays.current is TvOverlay.Keyboard, "a new OK press opens the keyboard again")
+    }
 }

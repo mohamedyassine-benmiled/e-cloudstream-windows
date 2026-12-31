@@ -39,6 +39,28 @@ object TvInput {
     private var clock: () -> Long = System::currentTimeMillis
     private var reader = TvPressReader(clock)
     private var paused = false
+    /** The modal layer (the TV keyboard, a menu) that acted on an OK press given on the way down and may be gone now */
+    private var swallowOwner: Layer? = null
+
+    /**
+     * Eats the rest of a held OK after a modal layer (the keyboard's Done, a menu) acted on its press and went away: the auto-repeat downs
+     * and the release must not reach the page or the text box that took the focus back (which would open the keyboard again at once).
+     * True: this OK event is the held one and has been eaten. Used by the key routing of a page without layers (the setup wizard).
+     */
+    fun swallowHeldOk(key: TvKey?, down: Boolean): Boolean {
+        if (swallowOwner == null) return false
+        if (key == TvKey.Ok) {
+            if (!down) {
+                swallowOwner = null
+                // the reader must still see this OK let go: the press that closed the modal layer was read as a short OK on the way down
+                // (not let go yet); left open, the next OK down on a page with a held-OK menu would come out as Menu on the way down
+                reader.read(TvKey.Ok, down = false, longOk = false)
+            }
+            return true
+        }
+        if (down) swallowOwner = null
+        return false
+    }
 
     /**
      * Which layer's long OK counts: the first one from the top that has a long-OK action, down to the first modal layer (a keyboard, a menu,
@@ -60,6 +82,7 @@ object TvInput {
         if (!paused) {
             paused = true
             reader = TvPressReader(clock)
+            swallowOwner = null
         }
     }
 
@@ -91,6 +114,21 @@ object TvInput {
 
     internal fun handle(key: TvKey?, text: String?, backspace: Boolean, down: Boolean, from: Int = PAGE): Boolean {
         val order = order().filter { it.level >= from }
+        // an OK that closed a modal layer (the TV keyboard's Done, a menu's pick) keeps the rest of its hold once that layer is gone; while
+        // the layer is still open its own OK rule decides (a held OK over the keyboard types again after the pause, as before)
+        val owner = swallowOwner
+        if (owner != null) {
+            if (key == TvKey.Ok) {
+                if (order.any { it === owner }) swallowOwner = null
+                else {
+                    if (!down) {
+                        swallowOwner = null
+                        reader.read(TvKey.Ok, down = false, longOk = false)
+                    }
+                    return true
+                }
+            } else if (down) swallowOwner = null
+        }
         if (order.isEmpty()) return false
         if (down) for (layer in order) {
             if (backspace && layer.onBackspace?.invoke() == true) return true
@@ -106,7 +144,13 @@ object TvInput {
             return if (down) true else order.first().modal
         }
         for (layer in order) {
-            if (layer.onKey(press)) return true
+            if (layer.onKey(press)) {
+                // an OK that acted on the way down in a modal layer (a keyboard's Done, a menu's pick) keeps the rest of its hold once the
+                // layer is gone: the repeats and the release are eaten here instead of falling through to a text box that would open the
+                // keyboard again (a non-modal page layer does not keep the release: a focused button of the app is pressed on it)
+                if (down && key == TvKey.Ok && layer.modal) swallowOwner = layer
+                return true
+            }
             if (layer.modal) return true
         }
         return false
@@ -117,6 +161,7 @@ object TvInput {
         clock = now
         reader = TvPressReader(now)
         paused = false
+        swallowOwner = null
     }
 }
 
