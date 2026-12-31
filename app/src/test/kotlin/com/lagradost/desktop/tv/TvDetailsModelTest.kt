@@ -2,6 +2,7 @@ package com.lagradost.desktop.tv
 
 import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.mvvm.Resource
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.newMovieSearchResponse
@@ -170,6 +171,22 @@ class TvDetailsModelTest {
         val after = tvEpisodeModels(eps, null, 0L, cloud, emptySet(), hideSpoilerTitles = false)
         assertTrue(before[1].covered, "episode 2 is covered with local progress only")
         assertFalse(after[1].covered, "episode 2 is open once the cloud says it was reached")
+    }
+
+    @Test
+    fun theTitlePageModelIsRebuiltWhenAnEmptyEpisodeListChangesFromLoadingToFailure() {
+        val loading = Resource.Loading()
+        val failure = Resource.Failure(false, "episode request failed")
+        val empty = Resource.Success(emptyList<ResultEpisode>())
+        val key = { state: Resource<List<ResultEpisode>> ->
+            tvDetailsModelKeys(
+                null, emptyList(), null, null, null, null, null, null, null, null, null, "Title", null, null,
+                false, false, emptySet(), null, state, null,
+            )
+        }
+        assertFalse(key(loading).contentEquals(key(failure)), "an empty loading list must not keep the loading model after failure")
+        assertFalse(key(failure).contentEquals(key(empty)), "an empty loaded list must replace the failure model")
+        assertTrue(key(failure).contentEquals(key(Resource.Failure(false, "episode request failed"))))
     }
 
     @Test

@@ -26,9 +26,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.isFocused
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
@@ -267,8 +267,11 @@ class TvExtensionDialogUiTest {
         waitFor { after.isFocused() }
         press(Key.DirectionUp)
         waitFor { spinner.isFocused() }
+        // The menu items are Android TextViews drawn inside the dropdown, so they have no Compose text
+        // semantics; the dropdown itself is a Compose popup with two clickable menu rows.
+        val clickablesBefore = compose.onAllNodes(hasClickAction()).fetchSemanticsNodes().size
         press(Key.Enter)
-        waitFor { compose.onAllNodesWithText("Other choice").fetchSemanticsNodes().isNotEmpty() }
+        waitFor { compose.onAllNodes(hasClickAction()).fetchSemanticsNodes().size == clickablesBefore + 2 }
     }
 
     @Test

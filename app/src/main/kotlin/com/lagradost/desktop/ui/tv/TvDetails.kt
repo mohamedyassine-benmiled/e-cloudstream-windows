@@ -211,9 +211,11 @@ internal fun tvDetailsModelKeys(
     hideSpoilerTitles: Boolean,
     revealed: Set<Int>,
     openIds: Set<Int>?,
+    episodesState: Any? = null,
+    movieState: Any? = null,
 ): Array<Any?> = arrayOf(
     d, eps, movieEp, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, routeName, dubs, dubIdx,
-    hideSpoilers, hideSpoilerTitles, revealed, openIds,
+    hideSpoilers, hideSpoilerTitles, revealed, openIds, episodesState, movieState,
 )
 
 internal fun tvOpenEpisodeIds(eps: List<ResultEpisode>, hideSpoilers: Boolean, cloud: ((ResultEpisode) -> Boolean?)? = null): Set<Int>? = when {
@@ -792,7 +794,7 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     val openIds: Set<Int>? = tvOpenEpisodeIds(eps, hideSpoilers, if (vm.hasCloudProgress()) ({ ep -> vm.cloudEpisodeIsRevealed(ep) }) else null)
     // the open episodes come from the account's cloud progress when it is known; that progress can arrive after the episodes did (the same
     // episode list), so the open set is a key of its own: without it an episode the cloud says was reached stayed covered
-    val model: TvDetailsModel? = remember(*tvDetailsModelKeys(d, eps, movieEp, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, route.name, dubs, dubIdx, hideSpoilers, hideSpoilerTitles, revealed, openIds)) {
+    val model: TvDetailsModel? = remember(*tvDetailsModelKeys(d, eps, movieEp, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, route.name, dubs, dubIdx, hideSpoilers, hideSpoilerTitles, revealed, openIds, episodesRes, movieRes)) {
         d?.let { data ->
             // the show's own artwork under episodes without a still (its headers go to stills on the same host only)
             val fallbackArt = data.backgroundPosterUrl ?: data.posterImage ?: route.poster
