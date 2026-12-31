@@ -63,6 +63,8 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
     private var walValidOffset = 0L
     private var walRecords = 0
     private var pendingWrite: ScheduledFuture<*>? = null
+    /** Writes that failed in a row (the pause before the next try doubles with each one, capped at MAX_RETRY_WRITE_MS) */
+    private var consecutiveFailures = 0
 
     private class Delta(val clear: Boolean, val del: Set<String>, val put: Map<String, Any>)
 
@@ -113,6 +115,17 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         internal const val COMPACT_MAX_BYTES = 64L * 1024L
         internal const val COMPACT_MAX_RECORDS = 200
         private const val RETRY_WRITE_MS = 600L
+        internal const val MAX_RETRY_WRITE_MS = 30_000L
+        internal const val MAX_WRITE_BACKOFF_STEPS = 6
+        /** How long the shutdown hook keeps trying to flush a store whose file lock is busy (each try itself waits up to LOCK_WAIT_MS) */
+        internal const val SHUTDOWN_FLUSH_WAIT_MS = 8_000L
+
+        /** Pause before the next try after [failures] failed writes in a row: 0.6 s, 1.2 s, 2.4 s ... capped at 30 s */
+        internal fun retryWriteDelay(failures: Int): Long {
+            val shift = failures.coerceIn(0, MAX_WRITE_BACKOFF_STEPS)
+            val delay = RETRY_WRITE_MS shl shift
+            return if (delay <= 0L || delay > MAX_RETRY_WRITE_MS) MAX_RETRY_WRITE_MS else delay
+        }
 
         private val writer = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "shared-prefs-writer").also { it.isDaemon = false }
@@ -148,7 +161,7 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         val externalMutationEpoch = AtomicLong(0L)
 
         init {
-            Runtime.getRuntime().addShutdownHook(Thread { flushAll() })
+            Runtime.getRuntime().addShutdownHook(Thread { flushAll(SHUTDOWN_FLUSH_WAIT_MS) })
             scheduleNextPoll(1500L)
         }
 
@@ -164,11 +177,28 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
             }, delayMs, TimeUnit.MILLISECONDS)
         }
 
-        /** Write every pending change to disk and compact any pending journal into XML (called on exit and before backups) */
+        /**
+         * Write every pending change to disk and compact any pending journal into XML (called on exit and before backups). With [waitMs]
+         * over 0 a store whose flush failed (its file lock was held by another process) is tried again until that time is over: the
+         * shutdown hook waits up to SHUTDOWN_FLUSH_WAIT_MS so the last changes are not lost to one busy second.
+         */
         @JvmStatic
-        fun flushAll() {
+        @JvmOverloads
+        fun flushAll(waitMs: Long = 0L) {
             val list = synchronized(instances) { instances.toList() }
-            for (p in list) p.flushAndCompact()
+            if (list.isEmpty()) return
+            val deadline = if (waitMs > 0L) System.currentTimeMillis() + waitMs else 0L
+            var left = list
+            while (true) {
+                left = left.filter { !it.flushAndCompact() }
+                if (left.isEmpty() || deadline == 0L || System.currentTimeMillis() >= deadline) break
+                try {
+                    Thread.sleep(200)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
         }
 
         /** Called on the caller thread after a commit/apply mutates this store (null in worker process) */
@@ -404,9 +434,16 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                     val lockFile = lockFileFor(file)
                     lockFile.parentFile?.mkdirs()
                     channel = FileChannel.open(lockFile.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+                } catch (_: Throwable) {
+                    // the lock file cannot be opened (read-only folder, a directory in its place, a file system that refuses it): run with
+                    // the in-process lock only, like a file system without file locks; the store stays usable. Only a lock timeout throws.
+                    channel = null
+                    lockUnsupported = true
+                }
+                if (!lockUnsupported && channel != null) {
                     val deadline = System.currentTimeMillis() + LOCK_WAIT_MS
                     while (true) {
-                        held = try { channel.tryLock() } catch (e: java.nio.channels.OverlappingFileLockException) { null } catch (_: IOException) {
+                        held = try { channel.tryLock() } catch (e: java.nio.channels.OverlappingFileLockException) { null } catch (_: Throwable) {
                             // the file system does not lock files (or the lock file cannot be used): run with the in-process lock only
                             lockUnsupported = true
                             null
@@ -415,9 +452,6 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
                         if (System.currentTimeMillis() >= deadline) throw IOException("preferences file is locked by another process: ${file.name}")
                         try { Thread.sleep(20) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); throw IOException("interrupted waiting for ${file.name}") }
                     }
-                } catch (e: IOException) {
-                    throw e
-                } catch (_: Throwable) {
                 }
                 block()
             } finally {
@@ -1019,27 +1053,46 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         } catch (t: Throwable) {
             android.util.Log.e("SharedPreferences", "Failed to write ${file.name}: ${t.message}")
         }
-        if (!written) {
-            // keep the changes for the next try and come back to them by ourselves (the lock may have been held by another process)
-            lock.write {
-                if (delta.clear) pendingClear = true
-                for ((k, v) in delta.put) if (!pendingDel.contains(k) && !pendingPut.containsKey(k)) pendingPut[k] = v
-                for (k in delta.del) if (!pendingPut.containsKey(k)) pendingDel.add(k)
-            }
-            scheduleWrite(RETRY_WRITE_MS)
+        if (written) {
+            consecutiveFailures = 0
+        } else {
+            // keep the changes for the next try and come back to them by ourselves; a failure that stays (a full or read-only disk, a
+            // store whose lock is held by a hung process) backs off instead of trying again every 0.6 s for ever
+            requeueFailed(delta)
+            val delay = retryWriteDelay(consecutiveFailures)
+            consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(MAX_WRITE_BACKOFF_STEPS)
+            scheduleWrite(delay)
         }
         if (changedByOthers.isNotEmpty()) externalMutationEpoch.incrementAndGet()
         notifyListeners(changedByOthers)
     }
 
-    /** Flushes any pending in-memory edits and compacts any non-empty WAL into `<name>.xml` */
+    /**
+     * Puts the changes of a failed write back into the pending ones. A clear made after the delta was taken wins over the delta's older
+     * puts: they are not put back (they would come back from the dead after that clear).
+     */
+    private fun requeueFailed(delta: Delta) {
+        lock.write {
+            val newerClear = pendingClear
+            if (delta.clear) pendingClear = true
+            if (!newerClear) {
+                for ((k, v) in delta.put) if (!pendingDel.contains(k) && !pendingPut.containsKey(k)) pendingPut[k] = v
+            }
+            for (k in delta.del) if (!pendingPut.containsKey(k)) pendingDel.add(k)
+        }
+    }
+
+    /**
+     * Flushes any pending in-memory edits and compacts any non-empty WAL into `<name>.xml`. True when there was nothing to do or the flush
+     * was written; false when it failed (the changes are kept pending and a retry is scheduled with back-off).
+     */
     @Synchronized
-    internal fun flushAndCompact() {
+    internal fun flushAndCompact(): Boolean {
         pendingWrite?.cancel(false)
         pendingWrite = null
         val hasPending = lock.read { pendingPut.isNotEmpty() || pendingDel.isNotEmpty() || pendingClear }
         val hasWal = com.lagradost.desktop.sandbox.SandboxGate.run(java.util.function.Supplier { walLengthOf(walFile) > 0L })
-        if (!hasPending && !hasWal) return
+        if (!hasPending && !hasWal) return true
         if (!loaded) ensureLoaded()
         val delta = lock.write {
             if (pendingPut.isEmpty() && pendingDel.isEmpty() && !pendingClear) null
@@ -1063,15 +1116,18 @@ class SharedPreferencesImpl(private val file: File) : SharedPreferences {
         } catch (t: Throwable) {
             android.util.Log.e("SharedPreferences", "Failed to flush ${file.name}: ${t.message}")
         }
-        if (!written && delta != null) {
-            lock.write {
-                if (delta.clear) pendingClear = true
-                for ((k, v) in delta.put) if (!pendingDel.contains(k) && !pendingPut.containsKey(k)) pendingPut[k] = v
-                for (k in delta.del) if (!pendingPut.containsKey(k)) pendingDel.add(k)
-            }
+        if (written) {
+            consecutiveFailures = 0
+        } else {
+            // a flush is not the end of the road: keep what could not be written and try again later by ourselves (with back-off)
+            if (delta != null) requeueFailed(delta)
+            val delay = retryWriteDelay(consecutiveFailures)
+            consecutiveFailures = (consecutiveFailures + 1).coerceAtMost(MAX_WRITE_BACKOFF_STEPS)
+            scheduleWrite(delay)
         }
         if (changedByOthers.isNotEmpty()) externalMutationEpoch.incrementAndGet()
         notifyListeners(changedByOthers)
+        return written
     }
 
     /** Takes over what another process wrote to the file or journal (the timer calls this every second) */

@@ -654,6 +654,150 @@ class SharedPreferencesImplTest {
             prevDataDir?.let { AndroidRuntime.init(it) }
         }
     }
+    @Test
+    fun anUnopenableLockFileFallsBackToTheInProcessLockInsteadOfBreakingTheStore() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "blocked_lock.xml")
+        val lockFile = SharedPreferencesImpl.lockFileFor(file)
+        // a directory where the lock file should be: opening that path as a lock file fails (AccessDenied on Windows, "Is a directory" elsewhere)
+        lockFile.parentFile?.mkdirs()
+        assertTrue(lockFile.mkdirs() || lockFile.isDirectory, "the lock file path is occupied by a directory")
+        val prefs = SharedPreferencesImpl(file)
+        try {
+            // the store stays usable: reads, writes and commits run with the in-process lock only instead of throwing IOException
+            assertNull(prefs.getString("player", null))
+            assertTrue(prefs.edit().putString("player", "tv").putInt("volume", 7).commit())
+            assertEquals("tv", prefs.getString("player", null))
+            prefs.flushAndCompact()
+            // a fresh instance (the next app start) reads what was saved, also without being able to open the lock file
+            val reader = SharedPreferencesImpl(file)
+            try {
+                var seen: String? = null
+                val until = System.currentTimeMillis() + 5_000
+                while (System.currentTimeMillis() < until) {
+                    prefs.flushAndCompact()
+                    seen = reader.getString("player", null)
+                    if (seen == "tv") break
+                    Thread.sleep(50)
+                }
+                assertEquals("tv", seen, "the settings are saved and read back even though the lock file cannot be opened")
+                assertEquals(7, reader.getInt("volume", 0))
+            } finally {
+                reader.closeAndUnregister()
+            }
+            var ran = false
+            SharedPreferencesImpl.withFileLock(file) { ran = true }
+            assertTrue(ran, "withFileLock falls back to the in-process lock when the lock file cannot be opened")
+        } finally {
+            prefs.closeAndUnregister()
+        }
+    }
+
+    @Test
+    fun aFailedFlushKeepsTheChangesAndWritesThemOnAScheduledRetryWithoutAnotherFlush() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "flush_retry.xml")
+        val prefs = SharedPreferencesImpl(file)
+        try {
+            prefs.edit().putString("base", "v0").commit()
+            // another thread holds the file lock longer than one flush waits (LOCK_WAIT_MS)
+            val locked = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val holder = Thread {
+                SharedPreferencesImpl.withFileLock(file) {
+                    locked.countDown()
+                    release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            holder.start()
+            assertTrue(locked.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            prefs.edit().putString("saved", "yes").apply()
+            // the flush cancels the pending write and takes over: its lock wait fails after 1.5 s, it keeps the change and schedules a retry
+            assertFalse(prefs.flushAndCompact(), "the flush could not get the lock, so it reports failure")
+            assertEquals("yes", prefs.getString("saved", null), "the change is still in memory")
+            release.countDown()
+            holder.join(5_000)
+            // nobody calls flush again: the scheduled retry must write the change by itself
+            val reader = SharedPreferencesImpl(file)
+            try {
+                var seen: String? = null
+                val until = System.currentTimeMillis() + 6_000
+                while (System.currentTimeMillis() < until) {
+                    seen = reader.getString("saved", null)
+                    if (seen == "yes") break
+                    Thread.sleep(100)
+                }
+                assertEquals("yes", seen, "a flush that failed schedules a retry; the saved change reaches the disk without another call")
+                assertEquals("v0", reader.getString("base", null))
+            } finally {
+                reader.closeAndUnregister()
+            }
+        } finally {
+            prefs.closeAndUnregister()
+        }
+    }
+
+    @Test
+    fun aClearMadeWhileAFailedWriteIsRequeuedDoesNotBringTheOldValuesBack() {
+        val dir = File(folder(), "shared_prefs")
+        val file = File(dir, "clear_requeue.xml")
+        val prefs = SharedPreferencesImpl(file)
+        try {
+            prefs.edit().putString("a", "old").putString("keep", "k").commit()
+            val locked = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val holder = Thread {
+                SharedPreferencesImpl.withFileLock(file) {
+                    locked.countDown()
+                    release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            holder.start()
+            assertTrue(locked.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // the write of "a" = "pending old" starts (250 ms later), waits 1.5 s for the lock and fails, so its change is requeued
+            prefs.edit().putString("a", "pending old").apply()
+            Thread.sleep(450)
+            // while that write is failing, the user clears the store (nothing is put after the clear)
+            prefs.edit().clear().apply()
+            // the lock is held past the first write's 1.5 s timeout and released before its retry (+0.6 s)
+            Thread.sleep(1_900)
+            release.countDown()
+            holder.join(5_000)
+            // the retry must write only the clear: the older put of the failed write must not come back after it
+            var fresh: SharedPreferencesImpl? = null
+            try {
+                val until = System.currentTimeMillis() + 6_000
+                var oldCameBack = true
+                while (System.currentTimeMillis() < until) {
+                    fresh?.closeAndUnregister()
+                    fresh = SharedPreferencesImpl(file)
+                    oldCameBack = fresh.contains("a") || fresh.contains("keep")
+                    if (!oldCameBack) break
+                    Thread.sleep(100)
+                }
+                assertFalse(oldCameBack, "a clear made while an older write was failing must win: its values must not come back from the retry")
+                assertFalse(prefs.contains("a") || prefs.contains("keep"), "the store is empty in memory as well")
+            } finally {
+                fresh?.closeAndUnregister()
+            }
+        } finally {
+            prefs.closeAndUnregister()
+        }
+    }
+
+    @Test
+    fun theRetryPauseAfterFailedWritesGrowsAndIsCapped() {
+        // 0.6 s after the first failure, then 1.2, 2.4, ... capped at 30 s: a disk that stays full or read-only is not hammered every 0.6 s
+        assertEquals(600L, SharedPreferencesImpl.retryWriteDelay(0))
+        assertEquals(1_200L, SharedPreferencesImpl.retryWriteDelay(1))
+        assertEquals(2_400L, SharedPreferencesImpl.retryWriteDelay(2))
+        assertEquals(4_800L, SharedPreferencesImpl.retryWriteDelay(3))
+        assertEquals(9_600L, SharedPreferencesImpl.retryWriteDelay(4))
+        assertEquals(19_200L, SharedPreferencesImpl.retryWriteDelay(5))
+        assertEquals(SharedPreferencesImpl.MAX_RETRY_WRITE_MS, SharedPreferencesImpl.retryWriteDelay(6))
+        assertEquals(SharedPreferencesImpl.MAX_RETRY_WRITE_MS, SharedPreferencesImpl.retryWriteDelay(50))
+        assertEquals(30_000L, SharedPreferencesImpl.MAX_RETRY_WRITE_MS)
+    }
 }
 
 /** A sync extension that lists the folder while the app saves must never find the profile missing */
