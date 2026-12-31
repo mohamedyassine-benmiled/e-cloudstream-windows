@@ -297,6 +297,19 @@ class TvShellXtreamUiTest {
         frames(3)
     }
 
+    /** Home opens on the source's featured area when the preview slides arrived: Down goes to the first row's card */
+    private fun focusFirstCardOnHome() {
+        val vm = com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.home.HomeViewModel>()
+        waitFor {
+            val pv = vm.preview.value
+            pv is com.lagradost.cloudstream3.mvvm.Resource.Success || pv is com.lagradost.cloudstream3.mvvm.Resource.Failure
+        }
+        frames(2)
+        val row = (Navigator.current.uiState.peek("tv.cursor") as? TvCursor)?.row
+        if (row == "featured") press(Key.DirectionDown)
+        frames(2)
+    }
+
     private fun hasText(text: String): Boolean = runCatching { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
     private fun hasTextContaining(text: String): Boolean = runCatching { compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
     private fun routeIs(clazz: Class<out Route>): Boolean = Navigator.current.route::class.java == clazz
@@ -499,6 +512,7 @@ class TvShellXtreamUiTest {
         DataStoreHelper.currentHomePage = p.name + " · Movies"
         startShell(Route.Home)
         waitFor { hasText("Action") && hasText("Film 1") }
+        focusFirstCardOnHome()
         // one row (Action) of 35 films: the first page holds 30 cards (the row is lazy: check its model, not the off-screen cards)
         val homeVm = com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.home.HomeViewModel>()
         waitFor { (homeVm.page.value as? com.lagradost.cloudstream3.mvvm.Resource.Success)?.value?.get("Action")?.list?.list?.size == 30 }
@@ -556,6 +570,7 @@ class TvShellXtreamUiTest {
         DataStoreHelper.currentHomePage = p.name + " · Series"
         startShell(Route.Home)
         waitFor { hasText("Shows") && hasText("Dark") }
+        focusFirstCardOnHome()
 
         // OK on Dark opens the series page; Down moves to the episodes row, which scrolls into view with its episodes
         press(Key.Enter)

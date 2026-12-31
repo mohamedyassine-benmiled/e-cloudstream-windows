@@ -1,7 +1,9 @@
 package com.lagradost.desktop.ui.tv
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,12 +32,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.isMovieType
 import com.lagradost.cloudstream3.mvvm.Resource
@@ -188,6 +194,77 @@ internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackTe
             }
             val plot = info?.overview?.takeIf { it.isNotBlank() } ?: card?.let { resumeSubtitle(it) } ?: fallbackText
             if (!plot.isNullOrBlank()) TvText(plot, size = 12.5f, color = Color(0xCCFFFFFF), maxLines = 2, lineHeight = 17f)
+        }
+    }
+}
+
+/**
+ * The featured title of Home (one of the source's random preview slides, as in the desktop carousel): a large area of its own above the rows,
+ * with its backdrop filling it and fading to the page (or, with only a portrait poster, the poster whole at the right over its soft enlarged
+ * copy), title, facts, synopsis and the position dots. Only this slide's pictures are drawn: moving through the slides never loads more than
+ * the one now shown.
+ */
+@Composable
+internal fun TvHomeFeatured(slide: LoadResponse, index: Int, count: Int, focused: Boolean, modifier: Modifier = Modifier) {
+    val c = Fluent.colors
+    val poster = slide.posterUrl?.takeIf { it.isNotBlank() }
+    val backdrop = slide.backgroundPosterUrl?.takeIf { it.isNotBlank() }
+    val headers = slide.posterHeaders
+    // the title's headers on its own host only (a backdrop from TMDB or another CDN does not get the site's headers)
+    fun artHeaders(url: String?): Map<String, String>? = sameHostHeaders(url, poster, headers)
+    Box(
+        modifier.fillMaxWidth().height(196.dp).testTag("tv-featured")
+            .then(if (focused) Modifier.border(2.dp, Color.White, RoundedCornerShape(10.dp)) else Modifier),
+    ) {
+        when {
+            backdrop != null -> {
+                TvArtImage(backdrop, Modifier.fillMaxSize(), ContentScale.Crop, alpha = 0.72f, headers = artHeaders(backdrop))
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x33101010), 0.48f to Color(0xB3101010), 1f to c.bg)))
+                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.55f to Color(0x66101010), 1f to Color.Transparent)))
+            }
+            poster != null -> {
+                TvSoftImage(poster, artHeaders(poster), Modifier.fillMaxSize().graphicsLayer { scaleX = 1.35f; scaleY = 1.35f }, alpha = 0.5f)
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x4D101010), 0.32f to Color(0xA6101010), 0.68f to c.bg, 1f to c.bg)))
+                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.58f to Color(0x66101010), 1f to Color(0x1A101010))))
+                TvArtImage(
+                    poster, Modifier.align(Alignment.TopEnd).padding(top = TvEdgeTop, end = TvGutter).height(168.dp).width(112.dp).clip(RoundedCornerShape(10.dp)).testTag("tv-featured-poster"),
+                    ContentScale.Fit, headers = artHeaders(poster),
+                )
+            }
+            else -> Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF152B3A), Color(0xFF101010)))))
+        }
+        Column(
+            Modifier.align(Alignment.BottomStart).fillMaxWidth(if (backdrop == null && poster != null) 0.68f else 0.72f).padding(start = TvGutter, end = TvGutter, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            TvText("Featured", size = 10.5f, weight = FontWeight.Bold, color = c.accent, maxLines = 1, letterSpacing = 0.8f)
+            TvText(slide.name, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f, modifier = Modifier.testTag("tv-home-hero-title"))
+            val facts = buildList {
+                slide.year?.let { add(it.toString()) }
+                typeLabel(slide.type)?.let { add(it) }
+                slide.score?.let { s -> if (s.toDouble() > 0) add("★ %.1f".format(s.toDouble())) }
+                slide.duration?.takeIf { it > 0 }?.let { add("$it min") }
+            }
+            if (facts.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    for ((i, f) in facts.withIndex()) {
+                        if (i > 0) TvText("•", size = 12f, color = c.textTertiary, maxLines = 1)
+                        TvText(f, size = 12.5f, color = if (f.startsWith("★")) Color(0xFFFFC53D) else c.textSecondary, weight = if (f.startsWith("★")) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+            slide.plot?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 12.5f, color = Color(0xCCFFFFFF), maxLines = 2, lineHeight = 17f) }
+            if (count > 0) {
+                Row(Modifier.padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    for (i in 0 until count) {
+                        val current = i == index
+                        Box(
+                            Modifier.size(if (current) 8.dp else 6.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                                .background(if (current) c.accent else Color(0x66FFFFFF)).semantics { selected = current }.testTag("tv-featured-dot-$i"),
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -417,6 +494,19 @@ internal fun cursorLines(entries: List<TvHomeEntry>): List<TvLine> =
         }
     }
 
+/** The cursor row of the featured area of Home (the source's random preview slides above the rows) */
+internal const val TV_HOME_FEATURED = "featured"
+
+/** The cursor lines of Home: the featured area first (when the source supplied featured titles), then the rows */
+internal fun tvHomeLines(entries: List<TvHomeEntry>, featured: List<LoadResponse>): List<TvLine> {
+    val rows = cursorLines(entries)
+    return if (featured.isEmpty()) rows else listOf(TvLine(TV_HOME_FEATURED, featured.indices.map { "f$it" })) + rows
+}
+
+/** The featured title the cursor is on (clamped inside the list) */
+internal fun tvFeaturedIndex(cursor: TvCursor, count: Int): Int =
+    (cursor.item?.removePrefix("f")?.toIntOrNull() ?: 0).coerceIn(0, (count - 1).coerceAtLeast(0))
+
 /** TV mode's Home */
 @Composable
 internal fun TvHome() {
@@ -434,17 +524,34 @@ internal fun TvHome() {
         }
         onDispose { unregister() }
     }
+    // the source's featured titles: the same preview slides the desktop Home carousel shows (they are not part of any row)
+    val preview by vm.preview.observeAsState()
+    val featured = remember(preview) { (preview as? Resource.Success)?.value?.second.orEmpty() }
     val entries = rememberTvHomeEntries()
-    val lines = cursorLines(entries)
+    val lines = remember(entries, featured) { tvHomeLines(entries, featured) }
     SideEffect { cursor.sync(lines) }
     val active = LocalTvPageActive.current
     val focusedCard by remember(cursor, entries) {
         derivedStateOf { tvHomeFocused(entries, cursor)?.let { (row, at) -> row.cards[at] } }
     }
     val focusedRow = entries.firstOrNull { it.key == cursor.row }
+    val onFeatured = cursor.row == TV_HOME_FEATURED && featured.isNotEmpty()
+    val featuredIndex = if (onFeatured) tvFeaturedIndex(cursor, featured.size) else 0
     val reload: () -> Unit = { HomeLayout.clearMixedCache(); vm.loadAndCancel(DataStoreHelper.currentHomePage, forceReload = true, fromUI = false) }
     fun activateCard(row: TvHomeEntry.Row, index: Int) {
         row.cards.getOrNull(index)?.let { openCard(it) }
+    }
+    fun openFeatured(slide: LoadResponse) {
+        Navigator.go(Route.Details(slide.url, slide.apiName, slide.name, slide.posterUrl))
+    }
+    fun playFeatured(slide: LoadResponse) {
+        Navigator.go(Route.Details(slide.url, slide.apiName, slide.name, slide.posterUrl, com.lagradost.cloudstream3.ui.result.START_ACTION_RESUME_LATEST))
+    }
+    fun menuForFeatured(slide: LoadResponse) {
+        TvOverlays.menu(slide.name, slide.plot?.take(160), listOf(
+            TvChoice("Play", "Start or resume right away") { playFeatured(slide) },
+            TvChoice("Open title page") { openFeatured(slide) },
+        ))
     }
     fun menuFor(row: TvHomeEntry.Row, index: Int, card: SearchResponse) {
         val r = card as? DataStoreHelper.ResumeWatchingResult
@@ -459,34 +566,54 @@ internal fun TvHome() {
         }
         TvOverlays.menu(card.name, null, items)
     }
-    TvLayer(TvInput.PAGE, enabled = active, longOk = { cursor.item != null && focusedRow is TvHomeEntry.Row }) { press ->
+    TvLayer(TvInput.PAGE, enabled = active, longOk = { cursor.item != null && (cursor.row == TV_HOME_FEATURED || focusedRow is TvHomeEntry.Row) }) { press ->
         when (press.key) {
             TvKey.Up, TvKey.Down, TvKey.Left, TvKey.Right -> {
                 val k = press.key.move!!
-                if (cursor.move(k)) true
+                if (cursor.row == TV_HOME_FEATURED && (k == TvMove.Left || k == TvMove.Right)) {
+                    // Left/Right go through the featured titles (round the end), without leaving the featured area
+                    val n = featured.size
+                    if (n > 0) {
+                        val at = tvFeaturedIndex(cursor, n)
+                        val next = if (k == TvMove.Left) (at - 1 + n) % n else (at + 1) % n
+                        cursor.focus(TV_HOME_FEATURED, "f$next")
+                    }
+                    true
+                } else if (cursor.move(k)) true
                 else if (k == TvMove.Up) { TvNav.focus(tvNavSelected()); true }
                 else false
             }
             TvKey.Ok -> {
-                val card = tvHomeFocused(entries, cursor)
-                if (card != null) activateCard(card.first, card.second)
-                else if (focusedRow is TvHomeEntry.Message) focusedRow.action?.invoke()
+                if (cursor.row == TV_HOME_FEATURED) featured.getOrNull(featuredIndex)?.let(::openFeatured)
+                else {
+                    val card = tvHomeFocused(entries, cursor)
+                    if (card != null) activateCard(card.first, card.second)
+                    else if (focusedRow is TvHomeEntry.Message) focusedRow.action?.invoke()
+                }
                 true
             }
             TvKey.Menu -> {
-                val card = tvHomeFocused(entries, cursor)
-                if (card != null) menuFor(card.first, card.second, card.first.cards[card.second])
+                if (cursor.row == TV_HOME_FEATURED) featured.getOrNull(featuredIndex)?.let(::menuForFeatured)
+                else {
+                    val card = tvHomeFocused(entries, cursor)
+                    if (card != null) menuFor(card.first, card.second, card.first.cards[card.second])
+                }
                 true
             }
             else -> false
         }
     }
     Column(Modifier.fillMaxSize()) {
-        TvHomeHero(
-            focusedCard,
-            fallbackTitle = "CloudStream",
-            fallbackText = if (focusedRow is TvHomeEntry.Message) focusedRow.text else "Pick something to watch",
-        )
+        if (onFeatured) {
+            // focus on the featured area: its title (the slide the cursor is on); a card in a row shows that card's details as before
+            TvHomeFeatured(featured[featuredIndex], featuredIndex, featured.size, active)
+        } else {
+            TvHomeHero(
+                focusedCard,
+                fallbackTitle = "CloudStream",
+                fallbackText = if (focusedRow is TvHomeEntry.Message) focusedRow.text else "Pick something to watch",
+            )
+        }
         TvHomeRows(cursor, entries, active, Modifier.weight(1f)) { row, index, _ -> activateCard(row, index) }
     }
 }

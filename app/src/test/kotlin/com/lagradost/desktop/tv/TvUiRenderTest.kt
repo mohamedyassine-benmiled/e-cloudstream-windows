@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.newLiveSearchResponse
+import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.iptv.IptvPlaylist
@@ -47,6 +48,7 @@ import com.lagradost.desktop.ui.tv.TvDetailsModel
 import com.lagradost.desktop.ui.tv.TvDubModel
 import com.lagradost.desktop.ui.tv.TvEpisodeModel
 import com.lagradost.desktop.ui.tv.TvHomeEntry
+import com.lagradost.desktop.ui.tv.TvHomeFeatured
 import com.lagradost.desktop.ui.tv.TvHomeHero
 import com.lagradost.desktop.ui.tv.TvHomeRows
 import com.lagradost.desktop.ui.tv.TvIptvSettings
@@ -59,6 +61,8 @@ import com.lagradost.desktop.ui.tv.TvSettingItem
 import com.lagradost.desktop.ui.tv.TvSettingsContent
 import com.lagradost.desktop.ui.tv.gridLines
 import com.lagradost.desktop.ui.tv.tvCardKey
+import com.lagradost.desktop.ui.tv.tvHomeLines
+import com.lagradost.desktop.ui.tv.TV_HOME_FEATURED
 import com.lagradost.desktop.ui.tv.verticalLines
 import com.lagradost.desktop.ui.screens.player.TvPlayerPreview
 import org.jetbrains.skia.EncodedImageFormat
@@ -215,6 +219,30 @@ class TvUiRenderTest {
                         TvNavBar(previewSource = "DemoFlix", previewProfile = "Alex")
                         TvHomeHero((entries[0] as TvHomeEntry.Row).cards[0], "CloudStream", null, previewInfo = lanternInfo)
                         TvHomeRows(homeCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
+                    }
+                }
+            }
+
+            // 1b. Home v5: the featured area focused (the source's random preview slides above the rows), with its dots and the card menu hint
+            val featuredSlides = kotlinx.coroutines.runBlocking {
+                (0 until 3).map { i ->
+                    DemoApi.newMovieLoadResponse(if (i == 0) "The Lantern Keepers" else "Featured Title ${i + 1}", "https://demo.test/title/$i", TvType.TvSeries, "https://demo.test/title/$i") {
+                        posterUrl = "gen:poster:The Lantern Keepers"
+                        backgroundPosterUrl = "gen:backdrop:The Lantern Keepers"
+                        year = 2024
+                        plot = lanternInfo.overview
+                    }
+                }
+            }
+            val featuredCursor = TvCursor()
+            featuredCursor.sync(tvHomeLines(entries, featuredSlides))
+            featuredCursor.focus(TV_HOME_FEATURED, "f0")
+            both("home-v5") {
+                CompositionLocalProvider(LocalTvPageActive provides true) {
+                    Column(Modifier.fillMaxSize()) {
+                        TvNavBar(previewSource = "DemoFlix", previewProfile = "Alex")
+                        TvHomeFeatured(featuredSlides[0], 0, featuredSlides.size, focused = true)
+                        TvHomeRows(featuredCursor, entries, active = true, Modifier.weight(1f)) { _, _, _ -> }
                     }
                 }
             }
