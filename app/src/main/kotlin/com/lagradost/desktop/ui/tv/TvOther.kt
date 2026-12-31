@@ -259,11 +259,13 @@ internal fun TvSection(route: Route.Section) {
         if (more != null && hasMore && !loading) {
             loading = true
             try {
-                // a cancelled load is not a failure: only a real error stops asking for more
+                // a cancelled load is not a failure; a real error leaves "more" on, so moving at the end asks for the next page again
                 val got = try { more() } catch (e: kotlinx.coroutines.CancellationException) { loading = false; throw e } catch (_: Throwable) { null }
-                val (next, another) = tvSectionMerge(items, got)
-                if (next !== items) items = next
-                hasMore = another
+                if (got != null) {
+                    val (next, another) = tvSectionMerge(items, got)
+                    if (next !== items) items = next
+                    hasMore = another
+                }
             } finally {
                 loading = false
             }
@@ -339,6 +341,15 @@ internal fun TvLibrary() {
 
 private class TvChannel(val card: SearchResponse, val group: String)
 
+/**
+ * The keys of the group chips of Live TV: prefixed, so the All chip and a channel group literally named "all" are two different chips
+ * (with plain group names both had the key "all": picking the group went to All and the cursor could not tell them apart).
+ */
+internal const val TV_LIVE_GROUP_ALL = "\u0000all"
+internal fun tvLiveGroupKey(group: String): String = "g:$group"
+/** The group a chip key stands for: null for the All chip, the group's own name otherwise */
+internal fun tvLiveGroupOf(key: String?): String? = if (key == null || key == TV_LIVE_GROUP_ALL) null else key.removePrefix("g:")
+
 /** TV mode's Live TV: the channels of the enabled IPTV playlists, by group */
 @Composable
 internal fun TvLiveTv() {
@@ -404,7 +415,7 @@ internal fun TvLiveTv() {
     val channelIds = remember(shown) { tvUniqueIds(shown.indices.map { "${shown[it].card.url}|${shown[it].card.name}" }) }
     val lines = remember(groups, channelIds, columns, group) {
         listOfNotNull(
-            if (groups.size > 1) TvLine("groups", listOf("all") + groups) else null,
+            if (groups.size > 1) TvLine("groups", listOf(TV_LIVE_GROUP_ALL) + groups.map(::tvLiveGroupKey)) else null,
             *gridLines("channels", channelIds, columns).toTypedArray(),
         )
     }
@@ -412,7 +423,7 @@ internal fun TvLiveTv() {
     TvCursorKeys(cursor, active, longOk = false, onOk = {
         when {
             cursor.row == "groups" -> {
-                val picked = cursor.item?.let { if (it == "all") null else it }
+                val picked = tvLiveGroupOf(cursor.item)
                 group = picked
                 cursor.focus("channels:0", shown.firstOrNull()?.let { "${it.card.url}|${it.card.name}" })
             }
@@ -425,7 +436,7 @@ internal fun TvLiveTv() {
     Column(Modifier.fillMaxSize()) {
         TvPageHeading("Live TV", "${channels.size} channels" + (group?.let { " · $it" } ?: ""))
         if (groups.size > 1) {
-            TvRow(cursor, "groups", listOf("all") + groups, active, itemWidth = 118.dp, spacing = 8.dp) { index, id, focused ->
+            TvRow(cursor, "groups", listOf(TV_LIVE_GROUP_ALL) + groups.map(::tvLiveGroupKey), active, itemWidth = 118.dp, spacing = 8.dp) { index, id, focused ->
                 val label = if (index == 0) "All" else groups[index - 1]
                 val selected = (index == 0 && group == null) || (index > 0 && groups[index - 1] == group)
                 Box(
@@ -510,7 +521,7 @@ internal fun TvDownloads() {
             ioTask { kotlinx.coroutines.delay(400); vm.updateHeaderList(ctx) }
         })
     }
-    TvCursorKeys(cursor, active, longOk = true, onOk = {
+    TvCursorKeys(cursor, active, longOk = rows.isNotEmpty(), onOk = {
         rows.getOrNull(cursor.item?.toIntOrNull() ?: -1)?.let { row ->
             if (row.folder) toggle(row) else TvOverlays.menu(row.title, row.hint, listOf(
                 TvChoice("Delete download", "Removes the file from this PC") { menu(row) },

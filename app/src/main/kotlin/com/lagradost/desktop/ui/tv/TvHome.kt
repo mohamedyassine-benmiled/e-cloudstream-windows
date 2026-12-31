@@ -353,13 +353,13 @@ internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
     val apiName by vm.apiName.observeAsState()
     val mixedSources = HomeLayout.mixed()
     val kidsVersion = Kids.version
-    val initialMixed = if (page is Resource.Success && mixedSources.isNotEmpty()) HomeLayout.cachedMixed(apiName) else emptyList()
+    val initialMixed = if (page is Resource.Success && mixedSources.isNotEmpty()) HomeLayout.cachedMixedRows(apiName) else emptyList()
     val mixedRows by produceState(initialMixed, apiName, mixedSources, kidsVersion, page is Resource.Success) {
         if (page is Resource.Success && mixedSources.isNotEmpty()) {
-            val cached = HomeLayout.cachedMixed(apiName)
+            val cached = HomeLayout.cachedMixedRows(apiName)
             value = cached
             if (cached.isEmpty()) {
-                val got = tvCatching { HomeLayout.loadMixed(apiName) }.getOrDefault(emptyList())
+                val got = tvCatching { HomeLayout.loadMixedRows(apiName) }.getOrDefault(emptyList())
                 ensureActive()
                 value = got
             }
@@ -392,7 +392,10 @@ internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
             is Resource.Success -> {
                 val own = HomeLayout.rowsFor(apiName.orEmpty(), res.value.entries.filter { it.value.list.list.isNotEmpty() }.map { it.key to it.value })
                 val ownNames = own.mapTo(HashSet(own.size)) { it.first }
-                val rows = own + mixedRows.filter { it.first !in ownNames }
+                // every mixed row carries the request it came from (source, request and list name); own rows have none
+                val rows: List<Triple<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList, HomeLayout.MixedRowRequest?>> =
+                    own.map { Triple(it.first, it.second, null) } +
+                        mixedRows.filter { it.displayName !in ownNames }.map { Triple(it.displayName, it.row, it.request) }
                 if (rows.isEmpty()) {
                     val noSource = apiName.isNullOrBlank() || apiName.equals("none", ignoreCase = true)
                     out += TvHomeEntry.Message(
@@ -406,11 +409,11 @@ internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
                         },
                     )
                 }
-                for ((name, row) in rows) {
+                for ((name, row, request) in rows) {
                     val list = row.list.list
-                    // a row of a mixed-in source ("Row · Source") pages on with that source's own next pages; the source's row keeps its
-                    // first-page request, so paging works even when the rows it lists have changed since (IPTV rows once their list arrived)
-                    val mixed = if (row.hasNext) null else HomeLayout.mixedRowRequest(name)
+                    // a row of a mixed-in source ("Row · Source") pages on with the request it came from (its source, request and list name);
+                    // the source's row keeps its first-page request, so paging works even when the rows it lists have changed since
+                    val mixed = if (row.hasNext) null else request
                     val more: (suspend () -> Pair<List<SearchResponse>, Boolean>)? = when {
                         mixed != null -> tvMixedRowMore(mixed, list)
                         row.hasNext -> ({
@@ -448,26 +451,22 @@ internal fun tvMixedRowMore(req: HomeLayout.MixedRowRequest, preview: List<Searc
             return@more all to false
         }
         val nextPage = page + 1
-        val res = try {
+        // the request runs on an IO thread (the section asks for the next page while it draws its cards); a failure is passed on to the caller,
+        // which keeps "more" so that moving at the end asks again instead of giving up for good
+        val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             kotlinx.coroutines.withTimeoutOrNull(60_000L) {
                 api.getMainPage(nextPage, com.lagradost.cloudstream3.MainPageRequest(req.name, req.data, req.horizontal))
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            null
-        }
-        if (res == null) {
+        } ?: throw java.io.IOException("The source did not answer the next page")
+        val fresh = res.items.flatMap { it.list }.filter { n -> all.none { it.url == n.url && it.apiName == n.apiName } }
+        // a source that says there is more but only repeats titles already shown stops here (TvSection would stop for the same reason)
+        if (fresh.isEmpty()) {
             more = false
             return@more all to false
         }
-        val fresh = res.items.flatMap { it.list }.filter { n -> all.none { it.url == n.url && it.apiName == n.apiName } }
-        if (fresh.isNotEmpty()) {
-            all = all + fresh
-            page = nextPage
-        }
-        // a source that says there is more but only repeats titles already shown stops here (TvSection would stop for the same reason)
-        more = res.hasNext && fresh.isNotEmpty()
+        all = all + fresh
+        page = nextPage
+        more = res.hasNext
         all to res.hasNext
     }
 }

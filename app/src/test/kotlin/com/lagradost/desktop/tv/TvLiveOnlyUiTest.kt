@@ -230,6 +230,20 @@ class TvLiveOnlyUiTest {
     }
 
     @Test
+    fun groupChipsArePrefixedSoAGroupNamedAllIsNotTheAllChip() {
+        // the All chip and a channel group literally named "all" get different keys (with plain names both were "all": the cursor could not
+        // tell them apart and picking the group went to All)
+        val all = com.lagradost.desktop.ui.tv.TV_LIVE_GROUP_ALL
+        val groupAll = com.lagradost.desktop.ui.tv.tvLiveGroupKey("all")
+        assertEquals("\u0000all", all, "the All chip has a key no channel group name can have")
+        assertTrue(groupAll != all, "the group named all has a key of its own: $groupAll")
+        assertTrue(com.lagradost.desktop.ui.tv.tvLiveGroupKey("Sports") != all)
+        assertEquals(null, com.lagradost.desktop.ui.tv.tvLiveGroupOf(all), "the All chip stands for no group filter")
+        assertEquals("all", com.lagradost.desktop.ui.tv.tvLiveGroupOf(groupAll), "the group named all stands for itself")
+        assertEquals("Sports", com.lagradost.desktop.ui.tv.tvLiveGroupOf(com.lagradost.desktop.ui.tv.tvLiveGroupKey("Sports")))
+    }
+
+    @Test
     fun aLiveOnlyLoginShowsItsStatusAddsNoFilmOrSeriesSourcesAndLiveTvKeepsItsGroup() = runBlocking<Unit> {
         // sign in on a background thread like the IPTV form does; the prefetch reads both empty lists behind it
         val signed = withContext(Dispatchers.IO) {
@@ -276,9 +290,9 @@ class TvLiveOnlyUiTest {
         waitFor(15_000) { hasText("37 channels") && hasText("News 1") }
         // pick the Sports group: Right, Right from All to Sports, OK
         val cursor = { (Navigator.current.uiState.peek("tv.cursor") as? TvCursor)?.let { "${it.row}/${it.item}" } }
-        assertEquals("groups/all", cursor(), "Live TV starts on the All group")
+        assertEquals("groups/" + com.lagradost.desktop.ui.tv.TV_LIVE_GROUP_ALL, cursor(), "Live TV starts on the All group")
         press(Key.DirectionRight, 2)
-        assertEquals("groups/Sports", cursor(), "Right walks the group chips")
+        assertEquals("groups/g:Sports", cursor(), "Right walks the group chips")
         press(Key.Enter)
         frames(3)
         waitFor { hasText("Sports 1") && !hasText("News 1") }

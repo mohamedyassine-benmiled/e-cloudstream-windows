@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -422,7 +423,15 @@ class HomeLayoutCacheTest {
         assertTrue(preview.none { it.name == "Title 31" }, "a mixed row starts as the preview of its first page")
         val req = HomeLayout.mixedRowRequest("Popular · $providerName")
         assertNotNull(req)
-        assertEquals(HomeLayout.MixedRowRequest(providerName, "Popular", "popular-row", false), req)
+        assertEquals(HomeLayout.MixedRowRequest(providerName, "Popular", "popular-row", false, "Popular"), req)
+        // each mixed row carries its own request (source, request and list name); lookups can match on all of them, not the name alone
+        val loaded = HomeLayout.loadMixedRows("Primary")
+        assertEquals(req, loaded.single().request, "the row and the request it came from travel together")
+        assertEquals(req, HomeLayout.mixedRowRequest("Popular · $providerName", source = "Primary", apiName = providerName, request = "Popular", data = "popular-row", horizontal = false, listName = "Popular"))
+        assertNull(HomeLayout.mixedRowRequest("Popular · $providerName", source = "AnotherHome"), "a row loaded for another Home source is not this row's")
+        assertNull(HomeLayout.mixedRowRequest("Popular · $providerName", request = "AnotherRequest"))
+        assertNull(HomeLayout.mixedRowRequest("Popular · $providerName", listName = "Another List"))
+        assertNull(HomeLayout.mixedRowRequest("Popular · $providerName", apiName = "AnotherSource"))
         // the request of the row as the source listed it is kept, not guessed from the title (which is the response's row name)
         val more = tvMixedRowMore(req, preview)
         val got = more()

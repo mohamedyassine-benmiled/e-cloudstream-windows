@@ -1,4 +1,4 @@
-package com.lagradost.desktop.ui.screens.home
+﻿package com.lagradost.desktop.ui.screens.home
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -95,13 +95,23 @@ object HomeLayout {
         val profileIndex: Int,
     )
 
-    /** What a mixed row came from: the other source and the request its first page answered, so "See all" can load the next pages */
-    data class MixedRowRequest(val apiName: String, val name: String, val data: String, val horizontal: Boolean)
+    /**
+     * What a mixed row came from: the source, the request its first page answered and the name of the list, so "See all" pages on with that
+     * same row.
+     */
+    data class MixedRowRequest(val apiName: String, val name: String, val data: String, val horizontal: Boolean, val listName: String = "")
+
+    /** One mixed row on Home: its display name ("List - Source"), the row and the request it came from (they travel together) */
+    class MixedRow(val displayName: String, val row: com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList, val request: MixedRowRequest)
+
+    /** The identity of a mixed row request: the Home source it was loaded for, the row source, the request and the list name */
+    private data class MixedRequestKey(val source: String?, val apiName: String, val request: String, val data: String, val horizontal: Boolean, val listName: String, val displayName: String)
 
     private val mixedScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
-    private val mixedRequests = java.util.concurrent.ConcurrentHashMap<String, MixedRowRequest>()
-    private val mixedCache = java.util.concurrent.ConcurrentHashMap<MixedKey, Pair<Long, List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>>>>()
-    private val mixedInFlight = java.util.concurrent.ConcurrentHashMap<MixedKey, kotlinx.coroutines.Deferred<List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>>>>()
+    private val mixedRequests = java.util.concurrent.ConcurrentHashMap<MixedRequestKey, MixedRowRequest>()
+    private val mixedCache = java.util.concurrent.ConcurrentHashMap<MixedKey, Pair<Long, List<MixedRow>>>()
+    private val mixedInFlight = java.util.concurrent.ConcurrentHashMap<MixedKey, kotlinx.coroutines.Deferred<List<MixedRow>>>()
+
     private val mixedCacheGen = java.util.concurrent.atomic.AtomicLong(0L)
     internal var nowMs: () -> Long = System::currentTimeMillis
 
@@ -112,8 +122,23 @@ object HomeLayout {
         profileIndex = runCatching { com.lagradost.cloudstream3.utils.DataStoreHelper.selectedKeyIndex }.getOrDefault(0),
     )
 
-    /** The request a mixed row ("Row · Source") answered its first page with, null when it is not a row of a mixed-in source */
-    fun mixedRowRequest(displayName: String): MixedRowRequest? = mixedRequests[displayName]
+    /**
+     * The request a mixed row ("List - Source") answered its first page with, matched on the Home source it was loaded for, the row
+     * source, the request and the list name (never on the display name alone); null when no such row was loaded.
+     */
+    fun mixedRowRequest(
+        displayName: String,
+        source: String? = null,
+        apiName: String? = null,
+        request: String? = null,
+        data: String? = null,
+        horizontal: Boolean? = null,
+        listName: String? = null,
+    ): MixedRowRequest? = mixedRequests.entries.firstOrNull { (k, _) ->
+        k.displayName == displayName && (source == null || k.source == source) && (apiName == null || k.apiName == apiName) &&
+            (request == null || k.request == request) && (data == null || k.data == data) &&
+            (horizontal == null || k.horizontal == horizontal) && (listName == null || k.listName == listName)
+    }?.value
 
     /** The other sources whose first rows are shown under the rows of the Home source */
     fun mixed(): List<String> { version; return read(MIX_KEY) }
@@ -122,8 +147,8 @@ object HomeLayout {
         clearMixedCache()
     }
 
-    /** Cached mixed rows for [current] if still within TTL, otherwise empty */
-    fun cachedMixed(current: String?): List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>> {
+    /** Cached mixed rows (with the request each came from) for [current] if still within TTL, otherwise empty */
+    fun cachedMixedRows(current: String?): List<MixedRow> {
         val sources = mixed()
         if (sources.isEmpty()) return emptyList()
         val key = mixedKey(current, sources)
@@ -132,6 +157,10 @@ object HomeLayout {
         mixedCache.remove(key, entry)
         return emptyList()
     }
+
+    /** Cached mixed rows for [current] if still within TTL, otherwise empty */
+    fun cachedMixed(current: String?): List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>> =
+        cachedMixedRows(current).map { it.displayName to it.row }
 
     /** Clears cached mixed rows and detaches any in-flight fetches so the next load fetches fresh rows */
     fun clearMixedCache() {
@@ -151,8 +180,8 @@ object HomeLayout {
         }
     }
 
-    /** The first rows of every mixed-in source but [current], named "Row · Source"; loaded after the source's own rows, slow ones are left out */
-    suspend fun loadMixed(current: String?): List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>> {
+    /** The first rows of every mixed-in source but [current], named "Row - Source", with the request each came from */
+    suspend fun loadMixedRows(current: String?): List<MixedRow> {
         val sources = mixed()
         if (sources.isEmpty()) return emptyList()
         val key = mixedKey(current, sources)
@@ -184,11 +213,12 @@ object HomeLayout {
                                 }
                             }.flatMap { it.await() }.map { (list, entry) ->
                                 val name = "${list.name} · ${api.name}"
-                                mixedRequests[name] = MixedRowRequest(api.name, entry.name, entry.data, entry.horizontalImages)
-                                name to com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList(com.lagradost.cloudstream3.HomePageList(name, list.list, list.isHorizontalImages), 1, false)
+                                val request = MixedRowRequest(api.name, entry.name, entry.data, entry.horizontalImages, list.name)
+                                mixedRequests[MixedRequestKey(current, api.name, entry.name, entry.data, entry.horizontalImages, list.name, name)] = request
+                                MixedRow(name, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList(com.lagradost.cloudstream3.HomePageList(name, list.list, list.isHorizontalImages), 1, false), request)
                             }
                         }
-                    }.flatMap { it.await() }.distinctBy { it.first } // a source that answers every request with the same rows: one of each (a repeated row key crashes Home)
+                    }.flatMap { it.await() }.distinctBy { it.displayName } // a source that answers every request with the same rows: one of each (a repeated row key crashes Home)
                 }
                 if (rows.isNotEmpty() && !timedOut.get() && mixedCacheGen.get() == gen) {
                     mixedCache[key] = nowMs() to rows
@@ -202,6 +232,10 @@ object HomeLayout {
         deferred.start()
         return deferred.await()
     }
+
+    /** The first rows of every mixed-in source but [current], named "Row · Source"; loaded after the source's own rows, slow ones are left out */
+    suspend fun loadMixed(current: String?): List<Pair<String, com.lagradost.cloudstream3.ui.home.HomeViewModel.ExpandableHomepageList>> =
+        loadMixedRows(current).map { it.displayName to it.row }
 
     /** The "Customise Home" window: a switch and two arrows for every row of the page that is showing */
     fun showDialog(api: String, names: List<String>) {
