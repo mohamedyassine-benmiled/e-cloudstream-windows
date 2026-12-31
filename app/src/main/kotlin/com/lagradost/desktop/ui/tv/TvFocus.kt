@@ -164,9 +164,21 @@ object TvFocus {
         }
     }
 
-    /** Puts the focus on the first control of [scope] (a dialog opening); false when the panel has no registered control */
+    /**
+     * Puts the focus on the first control of [scope] (a dialog opening); false when the panel has no registered control. "First" is by place
+     * on the screen (top line by the middle of each control, then left), not by the order the controls registered: the items of a LazyRow are
+     * composed while it is measured, after the dialog's footer buttons, so the footer's Close was registered first and took the focus when
+     * the profile picker opened. The middle of a control and not its top edge, because a button is taller than the text box beside it.
+     */
     fun focusFirst(scope: Any): Boolean {
-        val first = synchronized(nodes) { nodes.filter { it.scope == scope && it.enabled && it.requester != null }.minByOrNull { it.order } } ?: return false
+        val first = synchronized(nodes) {
+            nodes.filter { it.scope == scope && it.enabled && it.requester != null }
+                .minWithOrNull(
+                    compareBy<Node> { it.bounds?.let { b -> Math.round(b.center.y / 8f) } ?: Int.MAX_VALUE }
+                        .thenBy { it.bounds?.left ?: Float.MAX_VALUE }
+                        .thenBy { it.order },
+                )
+        } ?: return false
         InputMode.keyboard = true
         return runCatching { first.requester!!.requestFocus() }.getOrDefault(false)
     }

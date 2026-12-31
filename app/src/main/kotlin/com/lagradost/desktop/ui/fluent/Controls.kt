@@ -372,6 +372,8 @@ fun ButtonBase(
     enabled: Boolean = true,
     height: Dp = 32.dp,
     contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp),
+    /** false: not a stop of the remote's focus (the text box's clear X, inside the box the box itself is the stop) */
+    tvFocus: Boolean = true,
     content: @Composable RowScope.(Color) -> Unit,
 ) {
     val c = Fluent.colors
@@ -431,7 +433,10 @@ fun ButtonBase(
                 else -> m
             } }
             .then(if (stroke.alpha > 0f) Modifier.hairBorder(stroke, shape) else Modifier)
-            .fluentClickable(source, enabled, shape, Role.Button, onClick)
+            .let { m ->
+                if (tvFocus) m.fluentClickable(source, enabled, shape, Role.Button, onClick)
+                else m.focusRing(source, shape).hoverable(source, enabled).clickable(source, null, enabled, role = Role.Button, onClick = onClick)
+            }
             .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
@@ -467,9 +472,10 @@ fun IconButton(
     iconSize: Dp = 16.dp,
     enabled: Boolean = true,
     tint: Color? = null,
+    tvFocus: Boolean = true,
 ) {
     val btn = @Composable {
-        ButtonBase(onClick, modifier.width(size).iconLabel(tooltip), kind, enabled, size, PaddingValues(0.dp)) { color ->
+        ButtonBase(onClick, modifier.width(size).iconLabel(tooltip), kind, enabled, size, PaddingValues(0.dp), tvFocus) { color ->
             Icon(glyph, size = iconSize, tint = tint ?: color)
         }
     }
@@ -732,7 +738,7 @@ fun TextBox(
                 )
             }
             if (clearable && value.isNotEmpty() && enabled) {
-                IconButton(Icons.Close, { onValueChange("") }, tooltip = "Clear", size = 24.dp, iconSize = 10.dp, tint = if (focused || hovered) c.textSecondary else c.textTertiary)
+                IconButton(Icons.Close, { onValueChange("") }, tooltip = "Clear", size = 24.dp, iconSize = 10.dp, tint = if (focused || hovered) c.textSecondary else c.textTertiary, tvFocus = false)
             }
         }
     }
