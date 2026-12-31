@@ -138,6 +138,8 @@ internal class TvDetailsModel(
     val cast: List<TvCastModel>,
     val similar: List<com.lagradost.cloudstream3.SearchResponse>,
     val episodesNote: String? = null,
+    /** the episodes are still loading: the episodes row stands in its place as a placeholder (then the note is "Loading episodes…") */
+    val episodePlaceholder: Boolean = false,
     /** the portrait poster when the title has one (shown whole at the right of the header when there is no wide backdrop to fill the page) */
     val poster: String? = null,
     /** the title's artwork headers: given to its pictures on the same host only */
@@ -330,6 +332,9 @@ internal const val TV_ROW_EPISODES = "scroll:episodes"
 internal const val TV_ROW_CAST = "scroll:cast"
 internal const val TV_ROW_SIMILAR = "scroll:similar"
 
+/** The single item of the episodes row while its episodes are loading, failed or absent: the row keeps its key and place, so the focus stays on it */
+internal const val TV_EPISODES_PLACEHOLDER = "placeholder"
+
 /**
  * The rows of the title page as cursor lines: the actions, the dub choices, the season picker and the range chips stay above (they never
  * scroll away); episodes, cast and similar titles scroll under them, so a thousand episodes are one lazy row of a hundred at a time.
@@ -351,6 +356,10 @@ internal fun detailRows(model: TvDetailsModel): DetailLayout {
         val ids = tvUniqueIds(model.episodes.map { it.key })
         val first = model.nextEpisodeKey?.let { k -> model.episodes.indexOfFirst { it.key == k }.takeIf { it >= 0 }?.let { ids[it] } }
         scroll += DetailRow.Episodes(TvLine(TV_ROW_EPISODES, ids, first = first), model.episodes)
+    } else if (model.episodePlaceholder || model.episodesNote != null) {
+        // episodes still loading, failed or none: the episodes row stands in its place (before cast and similar) with one item, so the
+        // note and the loading placeholder show above them and the focus stays on the episodes row when the episodes arrive
+        scroll += DetailRow.Episodes(TvLine(TV_ROW_EPISODES, listOf(TV_EPISODES_PLACEHOLDER), first = TV_EPISODES_PLACEHOLDER), emptyList())
     }
     if (model.cast.isNotEmpty()) scroll += DetailRow.Cast(TvLine(TV_ROW_CAST, tvUniqueIds(model.cast.map { it.key })), model.cast)
     if (model.similar.isNotEmpty()) scroll += DetailRow.Similar(TvLine(TV_ROW_SIMILAR, model.similar.indices.map { "m$it" }), model.similar)
@@ -463,6 +472,44 @@ private fun DetailRowView(
                 model.episodesNote?.let { TvText(it, size = 11.5f, color = c.textSecondary, maxLines = 1, softWrap = false) }
             }
             val rowWidth = 196.dp
+            if (row.episodes.isEmpty()) {
+                val itemId = row.line.items.firstOrNull().orEmpty()
+                val focused by remember(cursor, rowKey, itemId) { derivedStateOf { active && cursor.isAt(rowKey, itemId) } }
+                if (model.episodePlaceholder) {
+                    // still loading: cards of the same size and shape in the episodes' place (no picture, a quiet block), the first one
+                    // carries the focus ring, so the row is where the episodes will be and the focus does not move when they arrive
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 3.dp).testTag("tv-episodes-placeholder"),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        for (i in 0 until 5) {
+                            Column(Modifier.width(rowWidth)) {
+                                Box(
+                                    Modifier.fillMaxWidth().aspectRatio(16f / 9f).then(if (i == 0) Modifier.tvFocus(focused, TvCardShape, 1.05f) else Modifier)
+                                        .clip(TvCardShape).background(Color(0xFF1D1D1D)),
+                                )
+                                Spacer(Modifier.height(5.dp))
+                                Box(Modifier.width(46.dp).height(11.dp).clip(RoundedCornerShape(3.dp)).background(Color(0xFF232323)))
+                                Spacer(Modifier.height(5.dp))
+                                Box(Modifier.width(132.dp).height(10.dp).clip(RoundedCornerShape(3.dp)).background(Color(0xFF1D1D1D)))
+                            }
+                        }
+                    }
+                } else {
+                    // failed or none: the note stands in the episodes' place (above cast and similar), the row itself keeps the focus
+                    Row(
+                        Modifier.padding(horizontal = TvGutter, vertical = 3.dp),
+                    ) {
+                        Row(
+                            Modifier.tvFocus(focused, TvCardShape, 1.02f).clip(TvCardShape).background(Color(0xFF1B1B1B)).testTag("tv-episodes-note").padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            TvText("!", size = 13f, weight = FontWeight.Bold, color = c.accent, maxLines = 1)
+                            TvText(model.episodesNote.orEmpty(), size = 12.5f, color = if (focused) Color.White else c.textSecondary, maxLines = 2)
+                        }
+                    }
+                }
+            } else {
             TvRow(cursor, rowKey, row.line.items, active, itemWidth = rowWidth, spacing = 12.dp) { index, id, focused ->
                 val ep = row.episodes.getOrNull(index) ?: return@TvRow
                 Box(Modifier.padding(vertical = 3.dp).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onEpisode(ep) }) {
@@ -515,6 +562,7 @@ private fun DetailRowView(
                         }
                     }
                 }
+            }
             }
         }
 
@@ -579,9 +627,7 @@ internal fun TvDetailsContent(
             for (row in layout.fixed) {
                 DetailRowView(row, model, cursor, active, onAction, onDub, onSeason, onRange, onJump, onEpisode, onEpisodeMenu, onSimilar)
             }
-            if (layout.scroll.isEmpty()) {
-                model.episodesNote?.let { TvText(it, size = 12.5f, color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = TvGutter, vertical = 8.dp)) }
-            } else {
+            if (layout.scroll.isNotEmpty()) {
                 LazyColumn(
                     state = state, modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentPadding = PaddingValues(top = 2.dp, bottom = 14.dp),
@@ -620,7 +666,7 @@ internal fun TvDetailsKeyLayer(
     // a held OK is the Menu key only on the rows that have a menu (episodes and similar titles); elsewhere a held OK is a plain OK
     TvLayer(TvInput.PAGE, enabled = active, longOk = {
         val focused = rows.firstOrNull { it.line.key == cursor.row }
-        cursor.item != null && (focused is DetailRow.Episodes || focused is DetailRow.Similar)
+        cursor.item != null && ((focused is DetailRow.Episodes && focused.episodes.isNotEmpty()) || focused is DetailRow.Similar)
     }) { press ->
         val row = rows.firstOrNull { it.line.key == cursor.row }
         fun itemIndex(): Int {
@@ -771,11 +817,23 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
             val rangeLabels = rangePairs.map { it.first.str() ?: "${it.second.startEpisode}–${it.second.endEpisode}" }
             val chips = TvEpisodes.chips(eps.size) != null || rangePairs.size > 1
             val jumpLabel = if (chips && playEp != null) "Jump to E${playEp.episode}" else null
-            val episodesNote = if (epModels.isNotEmpty()) buildString {
-                append("${epModels.size} shown")
-                if (eps.any { it.isWatched() }) append(" · ${eps.count { it.isWatched() }} watched")
-                if (eps.any { !it.isWatched() }) append(" · ${eps.count { !it.isWatched() }} unwatched")
-            } else if (episodesRes is Resource.Loading) "Loading episodes…" else null
+            // the episodes' place in the page: while they load a placeholder row stands in it, on failure or with none the note stands
+            // there (above cast and similar); films and live channels have no episode list at all
+            val movieTitle = movieLike || movieRes is Resource.Success
+            val noEpisodesText = data.noEpisodesFoundText.str()?.takeIf { it.isNotBlank() }
+            val loadingEpisodes = !movieTitle && (episodesRes is Resource.Loading || (episodesRes == null && movieRes == null))
+            val episodesNote: String? = when {
+                epModels.isNotEmpty() -> buildString {
+                    append("${epModels.size} shown")
+                    if (eps.any { it.isWatched() }) append(" \u00B7 ${eps.count { it.isWatched() }} watched")
+                    if (eps.any { !it.isWatched() }) append(" \u00B7 ${eps.count { !it.isWatched() }} unwatched")
+                }
+                movieTitle -> null
+                loadingEpisodes -> "Loading episodes\u2026"
+                episodesRes is Resource.Failure -> "The episodes could not be loaded."
+                else -> noEpisodesText ?: "No episodes found."
+            }
+            val episodePlaceholder = !movieTitle && epModels.isEmpty() && loadingEpisodes
             TvDetailsModel(
                 title = data.title.ifBlank { route.name },
                 logo = data.logoUrl,
@@ -799,6 +857,7 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
                 cast = data.actors.orEmpty().mapIndexed { i, a -> TvCastModel("cast:$i", a.actor.name, a.roleString, a.actor.image) }.filter { it.name.isNotBlank() },
                 similar = recommendations.orEmpty(),
                 episodesNote = episodesNote,
+                episodePlaceholder = episodePlaceholder,
             )
         }
     }
