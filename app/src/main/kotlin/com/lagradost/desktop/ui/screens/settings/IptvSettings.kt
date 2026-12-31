@@ -21,12 +21,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.lagradost.desktop.i18n.Tr
 import com.lagradost.desktop.iptv.IptvPlaylist
 import com.lagradost.desktop.iptv.IptvPlaylists
+import com.lagradost.desktop.iptv.ExtensionLiveTv
 import com.lagradost.desktop.iptv.XtreamException
 import com.lagradost.desktop.iptv.XtreamKind
 import com.lagradost.desktop.iptv.XtreamLists
@@ -43,6 +46,7 @@ import com.lagradost.desktop.ui.fluent.ProgressRing
 import com.lagradost.desktop.ui.fluent.TextBox
 import com.lagradost.desktop.ui.fluent.ToggleSwitch
 import com.lagradost.desktop.ui.fluent.cardSurface
+import com.lagradost.desktop.ui.tv.rememberLiveTvProviders
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -56,6 +60,31 @@ import kotlinx.coroutines.withContext
 internal fun IptvCards(initialFocus: FocusRequester? = null, startOnXtream: Boolean = true) {
     AddPlaylistCard(initialFocus, startOnXtream)
     for (p in IptvPlaylists.playlists.toList()) key(p.id) { PlaylistCard(p) }
+    LiveProviderSwitches()
+}
+
+@Composable
+internal fun LiveProviderSwitches() {
+    val providers = rememberLiveTvProviders()
+    if (providers.isEmpty()) return
+    val revision by ExtensionLiveTv.settingsRevision.collectAsState()
+    val disabled = remember(revision) { ExtensionLiveTv.disabled() }
+    Column(
+        Modifier.fillMaxWidth().cardSurface(RoundedCornerShape(FluentShapes.card)).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        FText("Live TV extension providers", style = Fluent.type.bodyStrong)
+        FText("Choose which installed providers show channels in Live TV.", color = Fluent.colors.textSecondary, style = Fluent.type.caption)
+        for (provider in providers) key(provider.key) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                FText(provider.name, Modifier.weight(1f), maxLines = 1, translate = false)
+                ToggleSwitch(
+                    provider.key !in disabled, { ExtensionLiveTv.setEnabled(provider, it) },
+                    Modifier.semantics { contentDescription = provider.name }.testTag("live-provider-${provider.name}"),
+                )
+            }
+        }
+    }
 }
 
 private const val SERVER_HINT = "Server address or full link. Without http:// or https://, https is used; type http:// only if your provider does not support https."

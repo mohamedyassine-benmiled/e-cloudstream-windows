@@ -68,6 +68,7 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.iptv.IptvLiveChannels
+import com.lagradost.desktop.iptv.LiveChannelQueue
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.ui.MpvSurfaceView
 import com.lagradost.desktop.ui.Toasts
@@ -353,11 +354,11 @@ class PlayerSession(
     private var preferredSubLang: String? = getAutoSelectLanguageTagIETF()
     internal var playerActive = false
     private var isNextEpisode = false
-    /**
-     * The live channels of the IPTV playlist the playing channel belongs to (null: not a live channel of an IPTV login). The TV remote's channel
-     * up/down and the player's list change channel through this, inside the same live source only.
-     */
-    private var liveChannels by mutableStateOf<IptvLiveChannels.Listing?>(null)
+    // Channel up/down and the player list stay inside the current playlist or extension.
+    private val extensionLiveQueue = (generator as? RepoLinkGenerator)?.liveQueue
+    private var liveChannels by mutableStateOf<LiveChannelQueue?>(extensionLiveQueue)
+    private var liveTuneJob: Job? = null
+    internal val hasLiveChannels: Boolean get() = (liveChannels?.size ?: 0) > 1
     private var qualityProfile = 1
     private var maxEpisodeSet: Int? = null
     private var requestedStamps = false
@@ -2559,11 +2560,19 @@ class PlayerSession(
 
     /** The same sources again with a fresh player core (the engine of the player changed under a playing video) */
     fun restartPlayback() {
+        if (extensionLiveQueue != null) {
+            liveChannels?.let { switchLiveChannel(it.current, retry = true) }
+            return
+        }
         releaseForReload()
         vm.loadLinks()
     }
 
     fun reloadSources() {
+        if (extensionLiveQueue != null) {
+            restartPlayback()
+            return
+        }
         vm.forceClearCache = true
         releaseForReload()
         vm.loadLinks()
@@ -2576,9 +2585,9 @@ class PlayerSession(
     fun episodes(): List<EpisodeItem> {
         // a live IPTV channel lists the channels around it (a window of them, so a playlist of 20,000 channels makes no list of 20,000)
         liveChannels?.let { live ->
-            val first = (live.current - LIVE_LIST_BEFORE).coerceIn(0, (live.items.size - LIVE_LIST_SIZE).coerceAtLeast(0))
-            val last = (first + LIVE_LIST_SIZE).coerceAtMost(live.items.size)
-            return (first until last).map { i -> EpisodeItem(live.items[i].episode, i, i == live.current, 0f) }
+            val first = (live.current - LIVE_LIST_BEFORE).coerceIn(0, (live.size - LIVE_LIST_SIZE).coerceAtLeast(0))
+            val last = (first + LIVE_LIST_SIZE).coerceAtMost(live.size)
+            return (first until last).map { i -> EpisodeItem(live.episode(i), i, i == live.current, 0f) }
         }
         episodeVersion
         val all = vm.state.generatorState?.allMeta?.filterIsInstance<ResultEpisode>().orEmpty()
@@ -2627,30 +2636,36 @@ class PlayerSession(
         episodeVersion++
     }
 
-    /**
-     * Changes to another channel of the same live IPTV playlist. The links of the new channel come from that playlist's live source (the only
-     * source used), through the same generator path as the first channel: the new channel starts at its live picture and nothing of the channel
-     * before is saved or carried over.
-     */
-    private fun switchLiveChannel(index: Int) {
+    /** Tunes only the selected channel; a newer request supersedes any outstanding tune. */
+    private fun switchLiveChannel(index: Int, retry: Boolean = false) {
         val live = liveChannels ?: return
-        val target = live.items.getOrNull(index) ?: return
-        if (released || index == live.current) return
+        if (released || index !in 0 until live.size || (!retry && index == live.current)) return
+        liveTuneJob?.cancel()
         releaseForReload()
+        vm.beginLiveTune()
         isNextEpisode = false
         resumeMs = 0L
-        liveChannels = live.at(index)
+        val listing = live.at(index)
+        liveChannels = listing
+        loadingText = "Tuning ${listing.episode(index).name.orEmpty()}…"
         episodeVersion++
-        scope.launch {
-            val listing = liveChannels ?: return@launch
-            val page = withContext(Dispatchers.IO) { runCatching { IptvLiveChannels.page(listing, index) }.getOrNull() }
-            if (released || liveChannels?.current != index) return@launch
-            if (page == null) {
+        liveTuneJob = scope.launch {
+            val next = withContext(Dispatchers.IO) {
+                try {
+                    listing.tune()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            if (released || liveChannels !== listing) return@launch
+            if (next == null) {
                 loadingText = null
-                failure = "This channel could not be opened from its playlist."
+                failure = "This channel could not be opened from its source."
                 return@launch
             }
-            vm.attachGenerator(RepoLinkGenerator(listOf(target.episode), page = page), 0)
+            vm.attachGenerator(next, 0)
             vm.loadLinks()
             episodeVersion++
         }

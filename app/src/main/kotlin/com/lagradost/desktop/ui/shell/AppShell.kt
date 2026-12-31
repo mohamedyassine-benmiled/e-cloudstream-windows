@@ -203,6 +203,7 @@ internal val navItems = listOf(
     NavItem("home", "Home", Icons.Home),
     NavItem("search", "Search", Icons.Search),
     NavItem("library", "Library", Icons.Library),
+    NavItem("livetv", "Live TV", Icons.Tv),
     NavItem("schedule", "Schedule", Icons.Calendar, badge = { com.lagradost.desktop.notify.UpdateNotices.unread > 0 }),
     NavItem("downloads", "Downloads", Icons.Download),
 )
@@ -214,6 +215,7 @@ internal fun tabOf(id: String): Tab = when (id) {
     "home" -> Tab.Home
     "search" -> Tab.Search
     "library" -> Tab.Library
+    "livetv" -> Tab.LiveTv
     "schedule" -> Tab.Schedule
     "downloads" -> Tab.Downloads
     "extensions" -> Tab.Extensions
@@ -224,6 +226,7 @@ internal fun Tab.id(): String = when (this) {
     Tab.Home -> "home"
     Tab.Search -> "search"
     Tab.Library -> "library"
+    Tab.LiveTv -> "livetv"
     Tab.Schedule -> "schedule"
     Tab.Downloads -> "downloads"
     Tab.Extensions -> "extensions"
@@ -712,7 +715,7 @@ private fun Page(entry: Entry) {
 private fun PageBody(entry: Entry) {
     when (val r = entry.route) {
         Route.Home -> HomeScreen()
-        Route.LiveTv -> com.lagradost.desktop.ui.tv.TvLiveTv()
+        Route.LiveTv -> com.lagradost.desktop.ui.tv.LiveTvScreen()
         is Route.Search -> SearchScreen(r)
         is Route.Person -> com.lagradost.desktop.ui.screens.person.PersonScreen(r)
         is Route.FullCast -> com.lagradost.desktop.ui.screens.details.FullCastScreen(r)

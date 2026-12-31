@@ -124,11 +124,11 @@ internal val TvAccents: List<Pair<String, Color?>> = listOf(
 
 /** TV mode's Settings: the same preferences as the desktop settings page (Appearance, performance, TV mode, playback, accent) */
 @Composable
-internal fun TvSettings() {
+internal fun TvSettings(initialPage: String? = null) {
     val ctx = DesktopBootstrap.activity
     val cursor = com.lagradost.desktop.core.rememberEntryState("tv.cursor") { TvCursor() }
     // a sub page of Settings (null: the list); IPTV and playlists hosts the playlist cards of the desktop settings page
-    var sub by com.lagradost.desktop.core.rememberEntryState("tvsettings:sub") { mutableStateOf<String?>(null) }
+    var sub by com.lagradost.desktop.core.rememberEntryState("tvsettings:sub") { mutableStateOf(initialPage?.takeIf { it == "iptv" }) }
     var tick by remember { mutableStateOf(0) }
     val prefs = remember { PreferenceManager.getDefaultSharedPreferences(ctx) }
     val autoplayKey = ctx.getString(com.lagradost.cloudstream3.R.string.autoplay_next_key)
@@ -144,7 +144,7 @@ internal fun TvSettings() {
         TvSettingItem("spoilerTitles", "Hide titles of unreached episodes", "An episode ahead shows only its number instead of its name", if (Appearance.hideSpoilerTitles) "On" else "Off"),
         TvSettingItem("smooth", "Smooth motion", "Stops 24 and 25 fps video from juddering", if (Appearance.smoothMotion) "On" else "Off"),
         TvSettingItem("source", "Home source", "The extension whose rows fill Home", navSourceLabel(), header = "Sources and profiles"),
-        TvSettingItem("iptv", "IPTV and playlists", "M3U addresses and Xtream logins: add, remove, switch off", "Open"),
+        TvSettingItem("iptv", "IPTV and playlists", "Manage M3U playlists, Xtream logins and live extension providers", "Open"),
         TvSettingItem("extensions", "Extensions and repositories", "Add repositories, install extensions, extension settings", "Open"),
         TvSettingItem("profiles", "Profiles", "Who is watching: choose, add or edit", navProfileLabel()),
         TvSettingItem("about", "About CloudStream", "Version", AppInfo.version, header = "About"),

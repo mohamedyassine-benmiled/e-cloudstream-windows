@@ -3,9 +3,11 @@ package com.lagradost.desktop.net
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.utils.DataStoreHelper
+import com.lagradost.desktop.core.Entry
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
 import com.lagradost.desktop.runtime.web.CloudflareGate
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Which extensions the user is working with right now, for [CloudflareGate]: a Cloudflare check window is only worth showing for one of them.
@@ -15,7 +17,22 @@ import com.lagradost.desktop.runtime.web.CloudflareGate
  * results). The empty Search page does not count as a search: opening it put AnimePahe's check window on screen.
  */
 object ActiveProviders {
+    private class LiveTune(val entry: Entry, val provider: String)
+    private val liveTune = AtomicReference<LiveTune?>()
+
     internal fun allowWindows() = CheckWindow.popupsEnabled && Navigator.stack.toList().lastOrNull()?.route !is Route.Player
+
+    /** A direct tune can need the same provider window as opening a title page. Only the selected provider is in use. */
+    internal suspend fun <T> tuningLiveChannel(entry: Entry?, provider: String, tune: suspend () -> T): T {
+        if (entry?.route != Route.LiveTv) return tune()
+        val request = LiveTune(entry, provider)
+        liveTune.set(request)
+        try {
+            return tune()
+        } finally {
+            liveTune.compareAndSet(request, null)
+        }
+    }
 
     fun install() {
         CloudflareGate.windowsAllowed = ::allowWindows
@@ -38,6 +55,7 @@ object ActiveProviders {
         val stack = Navigator.stack.toList()
         val top = stack.lastOrNull()?.route
         val out = HashSet<String>()
+        liveTune.get()?.takeIf { it.entry === stack.lastOrNull() }?.let { out += it.provider }
         if (top is Route.Search && top.only == null && !top.query.isNullOrBlank()) APIHolder.allProviders.toList().forEach { out += it.name }
         for (entry in stack) (entry.route as? Route.Details)?.let { out += it.apiName }
         (top as? Route.Search)?.only?.let { out += it }

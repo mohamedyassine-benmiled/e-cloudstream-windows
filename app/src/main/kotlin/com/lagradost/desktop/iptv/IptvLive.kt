@@ -4,6 +4,7 @@ import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.newLiveStreamLoadResponse
+import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.ui.result.buildResultEpisode
 import com.lagradost.cloudstream3.ui.result.getId
@@ -18,10 +19,12 @@ internal object IptvLiveChannels {
     class Item(val channel: IptvChannel, val url: String, val data: String, val episode: ResultEpisode)
 
     /** The channels of one live IPTV source, the one playing at [current] */
-    class Listing(val source: String, val playlistId: String, val items: List<Item>, val current: Int) {
-        val hasNext: Boolean get() = current < items.lastIndex
-        val hasPrev: Boolean get() = current > 0
-        fun at(index: Int) = Listing(source, playlistId, items, index)
+    class Listing(val source: String, val playlistId: String, val items: List<Item>, override val current: Int) : LiveChannelQueue {
+        override val size: Int get() = items.size
+        override fun at(index: Int) = Listing(source, playlistId, items, index)
+        override fun episode(index: Int): ResultEpisode = items[index].episode
+        override suspend fun tune(): RepoLinkGenerator? =
+            page(this, current)?.let { RepoLinkGenerator(listOf(episode(current)), page = it) }
     }
 
     private fun liveApi(name: String, playlistId: String? = null): IptvApi? {

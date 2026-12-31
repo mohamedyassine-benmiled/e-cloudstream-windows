@@ -140,6 +140,7 @@ object CommandPalette {
         CommandEntry("nav-home", "Home", "Navigate", Icons.Home, "start browse feed", "Ctrl+1") { Navigator.goTab(Tab.Home) },
         CommandEntry("nav-search", "Search & Explore", "Navigate", Icons.Search, "find discover movies series anime", "Ctrl+2") { Navigator.goTab(Tab.Search) },
         CommandEntry("nav-library", "Library", "Navigate", Icons.Library, "bookmarks watchlist saved", "Ctrl+3") { Navigator.goTab(Tab.Library) },
+        CommandEntry("nav-livetv", "Live TV", "Navigate", Icons.Tv, "channels IPTV playlists M3U Xtream", null) { Navigator.goTab(Tab.LiveTv) },
         CommandEntry("nav-schedule", "Schedule", "Navigate", Icons.Calendar, "airing calendar episodes", "Ctrl+4") { Navigator.goTab(Tab.Schedule) },
         CommandEntry("nav-downloads", "Downloads & Local videos", "Navigate", Icons.Download, "offline pc files local", "Ctrl+5") { Navigator.goTab(Tab.Downloads) },
         CommandEntry("nav-extensions", "Extensions", "Navigate", Icons.Extensions, "plugins repositories addons", null) { Navigator.goTab(Tab.Extensions) },

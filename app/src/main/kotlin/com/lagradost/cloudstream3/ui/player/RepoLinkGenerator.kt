@@ -4,6 +4,7 @@ import android.util.Log
 import com.lagradost.cloudstream3.APIHolder.getApiFromNameNull
 import com.lagradost.cloudstream3.APIHolder.unixTime
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.isMovieType
 import kotlinx.coroutines.currentCoroutineContext
@@ -13,6 +14,7 @@ import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.desktop.iptv.LiveChannelQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -25,10 +27,14 @@ data class Cache(
     var saturated: Boolean,
 )
 
-class RepoLinkGenerator(
+class RepoLinkGenerator internal constructor(
     episodes: List<ResultEpisode>,
-    val page: LoadResponse? = null,
+    val page: LoadResponse?,
+    internal val liveQueue: LiveChannelQueue?,
+    private val tuneApi: (() -> MainAPI?)?,
 ) : VideoGenerator<ResultEpisode>(episodes) {
+    constructor(episodes: List<ResultEpisode>, page: LoadResponse? = null) : this(episodes, page, null, null)
+
     companion object {
         const val TAG = "RepoLink"
         val cache: HashMap<Pair<String, Int>, Cache> =
@@ -39,7 +45,7 @@ class RepoLinkGenerator(
         }
     }
 
-    override val hasCache = true
+    override val hasCache: Boolean get() = tuneApi == null
     override val canSkipLoading = true
     override fun getId(index: Int): Int? = videos.getOrNull(index)?.id
 
@@ -58,7 +64,7 @@ class RepoLinkGenerator(
     ): Boolean {
         val current = videos.getOrNull(offset) ?: return false
 
-        val currentCache = synchronized(cache) {
+        val currentCache = if (!hasCache) Cache(mutableSetOf(), mutableSetOf(), unixTime, false) else synchronized(cache) {
             cache[current.apiName to current.id] ?: Cache(
                 mutableSetOf(),
                 mutableSetOf(),
@@ -113,7 +119,8 @@ class RepoLinkGenerator(
             }
         }
 
-        val api = getApiFromNameNull(current.apiName) ?: throw Exception("This provider does not exist")
+        val api = (if (tuneApi != null) tuneApi.invoke() else getApiFromNameNull(current.apiName))
+            ?: throw Exception("This provider does not exist")
         val onSubtitle: (com.lagradost.cloudstream3.SubtitleFile) -> Unit = onSubtitle@{ file ->
                 Log.d(TAG, "Loaded SubtitleFile: $file")
                 val correctFile = PlayerSubtitleHelper.getSubtitleData(file)

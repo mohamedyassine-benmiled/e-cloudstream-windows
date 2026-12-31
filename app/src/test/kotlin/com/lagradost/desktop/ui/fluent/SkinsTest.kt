@@ -12,7 +12,7 @@ import kotlin.test.assertTrue
 
 /** The Netflix interface of the special themes (Skins) */
 class SkinsTest {
-    private val pages = setOf("home", "search", "library", "schedule", "downloads", "settings")
+    private val pages = setOf("home", "search", "library", "schedule", "livetv", "downloads", "settings")
 
     @AfterTest
     fun restore() {
@@ -58,6 +58,7 @@ class SkinsTest {
         assertTrue(spec.links.isNotEmpty() && spec.links.all { it in pages })
         assertEquals(spec.links.size, spec.links.toSet().size)
         assertTrue("home" in spec.links)
+        assertTrue("livetv" in spec.links)
     }
 
     @Test

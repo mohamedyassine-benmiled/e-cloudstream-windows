@@ -185,11 +185,11 @@ internal fun TvShell(page: @Composable (Entry) -> Unit) {
     val dialogsOpen = rememberDialogsOpen()
     val overlayOpen = TvOverlays.current != null
     val navFocused = TvNav.focused
-    // the IPTV playlists decide whether Live TV has a place in the navigation (only a login that offers live TV counts); their sources
-    // (live, films, series) are made available to the source picker, Home and Search as soon as TV mode starts
+    // Live TV appears for installed live extensions or enabled live playlists.
     LaunchedEffect(Unit) { tvCatching { IptvPlaylists.load() } }
     LaunchedEffect(Unit) { tvCatching { IptvPlaylists.syncProviders() } }
-    val liveTv = runCatching { IptvPlaylists.playlists.any { it.enabled && it.live != false } }.getOrDefault(false)
+    val liveProviders = rememberLiveTvProviders()
+    val liveTv = liveProviders.isNotEmpty() || IptvPlaylists.playlists.any { it.enabled && it.live != false }
     // after composition, never during it: TvNav.sync writes the cursor's snapshot state, and writing a state read in the same composition
     // (TvCursor.sync reads its lines while it replaces them) makes Compose recompose the shell again and again
     val navItems = remember(liveTv) {
@@ -308,7 +308,7 @@ private fun TvPageRoute(entry: Entry) {
         Route.LiveTv -> TvLiveTv()
         Route.Downloads -> TvDownloads()
         Route.Extensions -> TvExtensions()
-        is Route.Settings -> TvSettings()
+        is Route.Settings -> TvSettings(initialPage = r.page)
         is Route.Details -> TvDetails(entry, r)
         is Route.Section -> TvSection(r)
         Route.History -> TvHistory()

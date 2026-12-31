@@ -3,6 +3,7 @@ package com.lagradost.desktop.tv
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.SideEffect
@@ -17,30 +18,48 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
 import com.lagradost.cloudstream3.APIHolder
+import com.lagradost.cloudstream3.HomePageResponse
+import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newLiveSearchResponse
+import com.lagradost.cloudstream3.newLiveStreamLoadResponse
+import com.lagradost.cloudstream3.ui.player.RepoLinkGenerator
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.NativeKeys
 import com.lagradost.desktop.core.Entry
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
 import com.lagradost.desktop.iptv.IptvPlaylists
+import com.lagradost.desktop.iptv.ExtensionLiveTv
 import com.lagradost.desktop.iptv.XtreamLists
+import com.lagradost.desktop.net.PluginLoadState
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.web.PrivateNetworkGuard
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.FluentTheme
 import com.lagradost.desktop.ui.fluent.InputMode
 import com.lagradost.desktop.ui.fluent.Overlays
+import com.lagradost.desktop.ui.screens.player.tvPlayerScreenForTest
+import com.lagradost.desktop.ui.tv.LiveTvScreen
 import com.lagradost.desktop.ui.tv.TvNav
 import com.lagradost.desktop.ui.tv.TvOverlays
 import com.lagradost.desktop.ui.tv.TvShell
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -52,6 +71,7 @@ import org.junit.Test
 import java.awt.EventQueue
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -73,6 +93,29 @@ class TvLiveOnlyUiTest {
     private lateinit var catcher: FocusRequester
     private var savedNativeUi = false
     private var savedHomePage: String? = null
+    private val registered = mutableListOf<MainAPI>()
+
+    private class LiveExtension(override var name: String, private val slow: Boolean = false) : MainAPI() {
+        override var mainUrl = "https://live-extension.example.test"
+        override val supportedTypes = setOf(TvType.Live)
+        override val hasMainPage = true
+        val tunes = AtomicInteger()
+
+        init { sourcePlugin = "$name.cs3" }
+
+        override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+            if (slow) awaitCancellation()
+            return newHomePageResponse("Community", listOf(newLiveSearchResponse("Community One", "$mainUrl/one")), hasNext = false)
+        }
+
+        override suspend fun load(url: String) = newLiveStreamLoadResponse("Community One", url, "token-${tunes.incrementAndGet()}")
+    }
+
+    private fun register(api: MainAPI) {
+        registered += api
+        APIHolder.allProviders.add(api)
+        PluginLoadState.onPluginsChanged()
+    }
 
     @Before
     fun setUp() {
@@ -111,6 +154,10 @@ class TvLiveOnlyUiTest {
 
     @After
     fun tearDown() {
+        tvPlayerScreenForTest = null
+        ExtensionLiveTv.installed(registered).forEach { ExtensionLiveTv.setEnabled(it, true) }
+        APIHolder.allProviders.removeAll(registered.toSet())
+        if (registered.isNotEmpty()) PluginLoadState.onPluginsChanged()
         added.forEach { runCatching { IptvPlaylists.remove(it) } }
         added.clear()
         runCatching { panel.close() }
@@ -241,6 +288,69 @@ class TvLiveOnlyUiTest {
         assertEquals(null, com.lagradost.desktop.ui.tv.tvLiveGroupOf(all), "the All chip stands for no group filter")
         assertEquals("all", com.lagradost.desktop.ui.tv.tvLiveGroupOf(groupAll), "the group named all stands for itself")
         assertEquals("Sports", com.lagradost.desktop.ui.tv.tvLiveGroupOf(com.lagradost.desktop.ui.tv.tvLiveGroupKey("Sports")))
+    }
+
+    @Test
+    fun installedExtensionsOpenLiveTvAndTheRemoteTunesWithoutWaitingForASlowProvider() {
+        val fast = LiveExtension("Community TV fixture")
+        register(LiveExtension("A slow TV fixture", slow = true))
+        register(fast)
+        tvPlayerScreenForTest = { _, _ -> true }
+        startShell()
+        openNav("livetv")
+        waitFor { hasText("Community One") && hasText("Community TV fixture") && hasText("Community") }
+        assertEquals(0, fast.tunes.get(), "Browsing must only read the catalog")
+
+        press(Key.DirectionDown)
+        press(Key.Enter)
+        waitFor { Navigator.current.route is Route.Player }
+        val generator = (Navigator.current.route as Route.Player).generator as RepoLinkGenerator
+        assertEquals("token-1", generator.videos.single().data)
+        assertEquals("Community One", generator.liveQueue?.episode(0)?.name)
+        assertEquals(1, fast.tunes.get())
+
+        EventQueue.invokeAndWait { Navigator.back() }
+        waitFor { Navigator.current.route is Route.LiveTv && hasText("Community One") }
+        press(Key.Menu)
+        waitFor { hasTag("live-provider-${fast.name}") }
+        val toggle = hasTestTag("live-provider-${fast.name}")
+        repeat(10) {
+            if (compose.onAllNodes(toggle and isFocused()).fetchSemanticsNodes().isEmpty()) press(Key.DirectionDown)
+        }
+        assertTrue(compose.onAllNodes(toggle and isFocused()).fetchSemanticsNodes().isNotEmpty(), "Remote reaches the provider switch")
+        press(Key.Enter)
+        compose.onNodeWithTag("live-provider-${fast.name}").assertIsOff()
+    }
+
+    @Test
+    fun classicLiveTvShowsPlaylistsAndExtensionsTogetherAndObservesTheSharedToggle() = runBlocking<Unit> {
+        val file = Files.createTempFile("classic-live", ".m3u")
+        Files.writeString(file, "#EXTM3U\n#EXTINF:-1 group-title=\"Local\",Playlist One\nhttps://playlist.example.test/one.m3u8\n")
+        try {
+            val playlist = IptvPlaylists.add(file.toString(), wantedName = "Classic M3U fixture").getOrThrow().first
+            added += playlist.id
+            val api = LiveExtension("Classic TV fixture")
+            register(api)
+            TvMode.setForTest(false)
+            // Render the two entry points in the same scene so the Settings switch can change a mounted catalog.
+            compose.setContent {
+                FluentTheme {
+                    androidx.compose.foundation.layout.Row(Modifier.fillMaxSize()) {
+                        Box(Modifier.weight(2f)) { LiveTvScreen() }
+                        Box(Modifier.weight(1f)) { com.lagradost.desktop.ui.screens.settings.LiveProviderSwitches() }
+                    }
+                }
+            }
+            waitFor { hasText("Community One") && hasText("Playlist One") }
+            assertEquals(0, api.tunes.get())
+            val toggle = compose.onNodeWithTag("live-provider-${api.name}")
+            toggle.assertIsOn().performClick()
+            waitFor { !hasText("Community One") && hasText("Playlist One") }
+            toggle.assertIsOff().performClick()
+            waitFor { hasText("Community One") && hasText("Playlist One") }
+        } finally {
+            Files.deleteIfExists(file)
+        }
     }
 
     @Test

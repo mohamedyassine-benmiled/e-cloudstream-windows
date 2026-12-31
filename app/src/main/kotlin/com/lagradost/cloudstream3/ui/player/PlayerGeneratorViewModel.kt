@@ -353,6 +353,14 @@ class PlayerGeneratorViewModel : ViewModel() {
         episodeIndex = index
     }
 
+    /** Supersede the previous channel while the next provider page is still resolving. */
+    internal fun beginLiveTune() {
+        currentJob?.cancel()
+        preloadJob?.cancel()
+        generator = null
+        modifyState { VideoState(instance = instance + 1) }
+    }
+
     /**
      * If duplicate nothing will happen
      * */
@@ -430,12 +438,13 @@ class PlayerGeneratorViewModel : ViewModel() {
         preloadJob?.cancel()
         preloadedForEpisodeId = null
         val index = episodeIndex
+        val requestedGenerator = generator
 
         // Clear old data and reset the state
         modifyState {
             VideoState(
                 loading = Resource.Loading(),
-                generatorState = generator?.let { gen ->
+                generatorState = requestedGenerator?.let { gen ->
                     GeneratorState(
                         meta = gen.videos.getOrNull(index),
                         nextMeta = gen.videos.getOrNull(index + 1),
@@ -448,17 +457,18 @@ class PlayerGeneratorViewModel : ViewModel() {
                 instance = instance + 1
             )
         }
+        val requestedInstance = state.instance
 
         currentJob = viewModelScope.launchSafe {
             // Load more data
             val loadingState = safeApiCall {
-                generator?.generateLinks(
+                requestedGenerator?.generateLinks(
                     sourceTypes = sourceTypes,
                     clearCache = refresh,
                     callback = { link ->
                         if (isActive)
                             modifyState {
-                                add(link)
+                                if (instance == requestedInstance && isActive) add(link) else this
                             }
                     },
                     isCasting = false,
@@ -466,7 +476,7 @@ class PlayerGeneratorViewModel : ViewModel() {
                     subtitleCallback = { link ->
                         if (isActive && isValidSubtitle(link))
                             modifyState {
-                                add(link)
+                                if (instance == requestedInstance && isActive) add(link) else this
                             }
                     })
                 Unit
@@ -478,7 +488,7 @@ class PlayerGeneratorViewModel : ViewModel() {
 
             /** Only mark as success if we have not skipped loading */
             modifyState {
-                if (!isActive) {
+                if (!isActive || instance != requestedInstance) {
                     this
                 } else {
                     when (loading) {

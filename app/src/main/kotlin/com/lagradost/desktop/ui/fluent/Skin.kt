@@ -43,8 +43,11 @@ class SkinSpec(
 object Skins {
     private val netflix = SkinSpec(
         wordmark = "CLOUDSTREAM", wordmarkSp = 22, wordmarkTracking = 0.6f,
-        labels = mapOf("home" to "Home", "search" to "Search", "library" to "My List", "schedule" to "New & Popular", "downloads" to "Downloads", "settings" to "Settings"),
-        links = listOf("home", "search", "schedule", "library", "downloads"),
+        labels = mapOf(
+            "home" to "Home", "search" to "Search", "library" to "My List", "schedule" to "New & Popular",
+            "livetv" to "Live TV", "downloads" to "Downloads", "settings" to "Settings",
+        ),
+        links = listOf("home", "search", "schedule", "library", "livetv", "downloads"),
         cardRadius = 6, buttonRadius = 4.dp,
         play = "Play", more = "More Info", rowTitleSp = 20, seeAll = "Explore All",
     )
@@ -52,7 +55,7 @@ object Skins {
     private val cinema = SkinSpec(
         wordmark = "CloudStream", wordmarkSp = 16, wordmarkTracking = 0f,
         labels = emptyMap(),
-        links = listOf("home", "search", "library", "downloads"),
+        links = listOf("home", "search", "library", "livetv", "downloads"),
         cardRadius = 6, buttonRadius = 6.dp,
         play = "Play", more = "More", rowTitleSp = 16, seeAll = "See all",
     )

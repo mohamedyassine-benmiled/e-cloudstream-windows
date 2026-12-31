@@ -206,6 +206,24 @@ class TvPlayerUiTest {
     }
 
     @Test
+    fun channelKeysCanSkipStillTuningOrFailedChannels() {
+        val host = FakeHost().apply {
+            hasChannels = true
+            live = true
+            loadingText = "Tuning"
+        }
+        start(host)
+        press(Key.PageUp)
+        press(Key.PageDown)
+        compose.runOnIdle {
+            host.loadingText = null
+            host.failure = "Channel unavailable"
+        }
+        press(Key.PageUp)
+        assertEquals(listOf("next", "prev", "next"), host.log)
+    }
+
+    @Test
     fun playerMenusStartOnTheCurrentlyPlayingLineHighlightItAndPickFromThere() {
         val host = FakeHost()
         start(host)

@@ -117,7 +117,7 @@ sealed interface Route {
     /** First run wizard */
     data object Setup : Route
 
-    /** Live TV: the channels of the enabled IPTV playlists (TV mode's Live TV page) */
+    /** Live channels from enabled IPTV playlists and installed extensions. */
     data object LiveTv : Route
 
     /** Dev only: glyph chart */
@@ -133,7 +133,7 @@ sealed interface Route {
 }
 
 enum class Tab(val route: Route) {
-    Home(Route.Home), Search(Route.Search()), Library(Route.Library), Schedule(Route.Schedule), Downloads(Route.Downloads),
+    Home(Route.Home), Search(Route.Search()), Library(Route.Library), LiveTv(Route.LiveTv), Schedule(Route.Schedule), Downloads(Route.Downloads),
     Extensions(Route.Extensions), Settings(Route.Settings())
 }
 
@@ -141,6 +141,7 @@ private fun Route.tab(): Tab? = when (this) {
     Route.Home -> Tab.Home
     is Route.Search -> Tab.Search
     Route.Library -> Tab.Library
+    Route.LiveTv -> Tab.LiveTv
     Route.Schedule -> Tab.Schedule
     Route.Stats -> Tab.Library
     Route.Downloads -> Tab.Downloads

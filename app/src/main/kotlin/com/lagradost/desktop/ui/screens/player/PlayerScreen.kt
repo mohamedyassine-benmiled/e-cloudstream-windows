@@ -767,6 +767,12 @@ private fun PlayerContent(s: PlayerSession) {
         val bare = !e.isCtrlPressed && !e.isShiftPressed && !e.isAltPressed
         if (e.key == Key.Escape) return handleBackAction()
         if (e.key == Key.F11 && bare) { toggleFullscreen(); return true }
+        if (bare && !s.closing && s.hasLiveChannels && menuPage == null && !showEpisodes) {
+            when (e.key) {
+                Key.ChannelUp, Key.PageUp -> { s.nextEpisode(); return true }
+                Key.ChannelDown, Key.PageDown -> { s.prevEpisode(); return true }
+            }
+        }
         val combo = KeyCombo.of(e) ?: return false
         val action = PlayerKeymap.actionFor(combo)
         // While loading / failed / closing, block playback, seek, volume, speed, track, episode, and translate shortcuts

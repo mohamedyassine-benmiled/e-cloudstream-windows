@@ -62,7 +62,7 @@ internal class SessionTvPlayerHost(private val s: PlayerSession) : TvPlayerHost 
         get() = listOfNotNull(s.episodeLabel, s.sourceName, s.resolution).filter { it.isNotBlank() }.joinToString(" · ").takeIf { it.isNotBlank() }
     override val loadingText: String? get() = s.loadingText
     override val failure: String? get() = s.failure
-    override val live: Boolean get() = s.live
+    override val live: Boolean get() = s.live || s.hasLiveChannels
     override val hasNext: Boolean get() = s.hasNext
     override val hasPrev: Boolean get() = s.hasPrev
     override val activeStamp: Any? get() = s.activeStamp
@@ -74,7 +74,7 @@ internal class SessionTvPlayerHost(private val s: PlayerSession) : TvPlayerHost 
     override val playing: Boolean get() = s.status == CSPlayerLoading.IsPlaying
     override val buffering: Boolean get() = s.loadingText == null && s.failure == null && s.status == CSPlayerLoading.IsBuffering
     override val hud: Hud? get() = s.hud
-    override val hasChannels: Boolean get() = s.live && runCatching { s.episodes().size > 1 }.getOrDefault(false)
+    override val hasChannels: Boolean get() = s.hasLiveChannels
     override val mediaKey: Any? get() = Triple(s.title, s.episodeLabel, s.sourceName)
     override fun clearHud(h: Hud) = s.clearHud(h)
     override fun showHud(glyph: String, text: String, fraction: Float?) = s.showHud(glyph, text, fraction)

@@ -38,9 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.border
 import androidx.lifecycle.viewModelScope
 import com.lagradost.cloudstream3.SearchResponse
-import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.mvvm.Resource
-import com.lagradost.cloudstream3.newLiveSearchResponse
 import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
@@ -55,20 +53,16 @@ import com.lagradost.cloudstream3.utils.DataStore.getFolderName
 import com.lagradost.desktop.DesktopBootstrap
 import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
-import com.lagradost.desktop.core.Tab
 import com.lagradost.desktop.core.appVm
 import com.lagradost.desktop.core.ioTask
 import com.lagradost.desktop.core.observeAsState
 import com.lagradost.desktop.core.rememberEntryState
-import com.lagradost.desktop.iptv.Channels
-import com.lagradost.desktop.iptv.IptvPlaylists
 import com.lagradost.desktop.tv.TvCursor
 import com.lagradost.desktop.tv.TvInput
 import com.lagradost.desktop.tv.TvKey
 import com.lagradost.desktop.tv.TvLayer
 import com.lagradost.desktop.tv.TvLine
 import com.lagradost.desktop.tv.TvMove
-import com.lagradost.desktop.ui.components.RemoteImage
 import com.lagradost.desktop.ui.fluent.Fluent
 import com.lagradost.desktop.ui.fluent.watchedFraction
 import com.lagradost.desktop.ui.screens.home.openCard
@@ -333,150 +327,6 @@ internal fun TvLibrary() {
             }
         },
     )
-}
-
-// ---------------------------------------------------------------------------------------------
-// Live TV
-// ---------------------------------------------------------------------------------------------
-
-private class TvChannel(val card: SearchResponse, val group: String)
-
-/**
- * The keys of the group chips of Live TV: prefixed, so the All chip and a channel group literally named "all" are two different chips
- * (with plain group names both had the key "all": picking the group went to All and the cursor could not tell them apart).
- */
-internal const val TV_LIVE_GROUP_ALL = "\u0000all"
-internal fun tvLiveGroupKey(group: String): String = "g:$group"
-/** The group a chip key stands for: null for the All chip, the group's own name otherwise */
-internal fun tvLiveGroupOf(key: String?): String? = if (key == null || key == TV_LIVE_GROUP_ALL) null else key.removePrefix("g:")
-
-/** TV mode's Live TV: the channels of the enabled IPTV playlists, by group */
-@Composable
-internal fun TvLiveTv() {
-    val cursor = rememberEntryState("tv.cursor") { TvCursor() }
-    LaunchedEffect(Unit) { tvCatching { IptvPlaylists.load() } }
-    // only a login that offers live TV: a films/series-only login has no live source and nothing to tune here
-    val playlists = IptvPlaylists.playlists.filter { it.enabled && it.live != false }
-    val wanted = playlists.map { it.id }
-    // kept with the page's entry: coming Back from a channel returns to the same list, the same group and without reading the playlists again
-    var loading by rememberEntryState("tvlivetv:loading") { mutableStateOf(true) }
-    var channels by rememberEntryState("tvlivetv:channels") { mutableStateOf<List<TvChannel>>(emptyList()) }
-    var loadedFor by rememberEntryState("tvlivetv:loaded") { mutableStateOf<List<String>?>(null) }
-    var group by rememberEntryState("tvlivetv:group") { mutableStateOf<String?>(null) }
-    LaunchedEffect(wanted) {
-        if (loadedFor == wanted) {
-            // the same live logins as when the list was read: keep the channels (the live list of a login only changes when it is added or edited)
-            loading = false
-            return@LaunchedEffect
-        }
-        loading = true
-        // the channels of every live login (Xtream and M3U), made off the UI thread: a big login has thousands of them
-        var failed = false
-        val out = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val out = ArrayList<TvChannel>()
-            for (p in playlists) {
-                val read = runCatching { Channels.of(p) }
-                val list = read.getOrNull()
-                // a login whose channels could not be read (a dropped connection, a server error) is not the same as a login with no channels
-                if (list == null) {
-                    tvCatching { throw read.exceptionOrNull() ?: IllegalStateException("no channel list") }
-                    failed = true
-                    continue
-                }
-                // the live source of the playlist: its own name, so a channel always opens in the live lane of its own login
-                val api = com.lagradost.desktop.iptv.IptvApi(p.id, p.name)
-                for (c in list) {
-                    val card = tvCatching { with(api) { newLiveSearchResponse(c.name, c.url, TvType.Live, false) { posterUrl = c.logo } } }.getOrNull() ?: continue
-                    out += TvChannel(card, c.group)
-                }
-            }
-            out
-        }
-        channels = out
-        // only a read that worked is remembered: a failed one is not cached as "no channels", the next visit reads the playlists again
-        if (!failed) loadedFor = wanted
-        loading = false
-    }
-    val groups = remember(channels) { channels.map { it.group }.filter { it.isNotBlank() }.distinct() }
-    if (group != null && group !in groups) group = null
-    val shown = remember(channels, group) { if (group == null) channels else channels.filter { it.group == group } }
-    val active = LocalTvPageActive.current
-    if (playlists.isEmpty()) {
-        val ids = listOf("settings")
-        SideEffect { cursor.sync(listOf(TvLine("empty", ids))) }
-        TvCursorKeys(cursor, active, longOk = false, onOk = { Navigator.goTab(Tab.Settings) })
-        Column(Modifier.fillMaxSize()) {
-            TvPageHeading("Live TV")
-            Row(Modifier.padding(horizontal = TvGutter, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TvText("No IPTV playlist yet", size = 18f, heading = true, weight = FontWeight.SemiBold, maxLines = 1)
-                    TvText("Add an IPTV playlist in Settings to watch live channels here, tuned by the remote.", size = 12.5f, color = Fluent.colors.textSecondary, maxLines = 2)
-                }
-                val focused by remember(cursor, active) { derivedStateOf { active && cursor.isAt("empty", "settings") } }
-                TvButton("Open Settings", focused, primary = true) { Navigator.goTab(Tab.Settings) }
-            }
-        }
-        return
-    }
-    // the group chips are the first line, the channels a grid under them
-    val columns = tvColumns(148.dp, 14.dp)
-    // two channels of a playlist may share address and name: numbered keys, a lazy grid needs unique ones
-    val channelIds = remember(shown) { tvUniqueIds(shown.indices.map { "${shown[it].card.url}|${shown[it].card.name}" }) }
-    val lines = remember(groups, channelIds, columns, group) {
-        listOfNotNull(
-            if (groups.size > 1) TvLine("groups", listOf(TV_LIVE_GROUP_ALL) + groups.map(::tvLiveGroupKey)) else null,
-            *gridLines("channels", channelIds, columns).toTypedArray(),
-        )
-    }
-    SideEffect { cursor.sync(lines) }
-    TvCursorKeys(cursor, active, longOk = false, onOk = {
-        when {
-            cursor.row == "groups" -> {
-                val picked = tvLiveGroupOf(cursor.item)
-                group = picked
-                cursor.focus("channels:0", shown.firstOrNull()?.let { "${it.card.url}|${it.card.name}" })
-            }
-            else -> {
-                val at = channelIds.indexOf(cursor.item)
-                shown.getOrNull(at)?.card?.let { openCard(it) }
-            }
-        }
-    }, onMenu = {})
-    Column(Modifier.fillMaxSize()) {
-        TvPageHeading("Live TV", "${channels.size} channels" + (group?.let { " · $it" } ?: ""))
-        if (groups.size > 1) {
-            TvRow(cursor, "groups", listOf(TV_LIVE_GROUP_ALL) + groups.map(::tvLiveGroupKey), active, itemWidth = 118.dp, spacing = 8.dp) { index, id, focused ->
-                val label = if (index == 0) "All" else groups[index - 1]
-                val selected = (index == 0 && group == null) || (index > 0 && groups[index - 1] == group)
-                Box(
-                    Modifier.fillMaxWidth().height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.05f).clip(RoundedCornerShape(15.dp))
-                        .background(if (focused) Fluent.colors.accent else if (selected) Color(0xFF343434) else Color(0xFF1F1F1F)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TvText(label, size = 12f, weight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
-                }
-            }
-        }
-        if (loading && channels.isEmpty()) TvNotice("Loading channels…", "Reading the IPTV playlists.")
-        else if (shown.isEmpty()) TvNotice("No channels", "The enabled playlists have no channels in this group.")
-        else TvGrid(cursor, "channels", channelIds, columns, active, contentPadding = PaddingValues(start = TvGutter, end = TvGutter, top = 6.dp, bottom = 20.dp)) { index, _, focused ->
-            val ch = shown[index]
-            val c = Fluent.colors
-            Column(Modifier.fillMaxWidth()) {
-                Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).tvFocus(focused, TvCardShape, 1.06f).clip(TvCardShape).background(if (focused) Color(0xFF2E2E2E) else c.card), contentAlignment = Alignment.Center) {
-                    if (!ch.card.posterUrl.isNullOrBlank()) {
-                        RemoteImage(ch.card.posterUrl, null, null, Modifier.fillMaxSize().padding(10.dp), androidx.compose.ui.layout.ContentScale.Fit)
-                    } else {
-                        TvText(ch.card.name.take(2).uppercase(), size = 22f, heading = true, weight = FontWeight.Bold, color = Color(0xCCFFFFFF), maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                    }
-                    Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Brush.verticalGradient(listOf(Color.Transparent, Color(0x66000000)))))
-                }
-                Spacer(Modifier.height(5.dp))
-                TvText(ch.card.name, size = 12f, maxLines = 1, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) Color.White else Color(0xCCFFFFFF))
-                if (ch.group.isNotBlank()) TvText(ch.group, size = 10.5f, color = c.textTertiary, maxLines = 1, lineHeight = 13f)
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

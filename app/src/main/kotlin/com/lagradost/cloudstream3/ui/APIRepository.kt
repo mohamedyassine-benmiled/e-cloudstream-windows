@@ -82,11 +82,21 @@ class APIRepository(val api: MainAPI) {
     val hasQuickSearch = api.hasQuickSearch
     val vpnStatus = api.vpnStatus
 
-    suspend fun load(url: String): Resource<LoadResponse> {
+    suspend fun load(url: String): Resource<LoadResponse> = load(url, useCache = true)
+
+    /** A live tune may generate a short-lived token even before loadLinks is called. */
+    internal suspend fun loadFresh(url: String): Resource<LoadResponse> = load(url, useCache = false)
+
+    private suspend fun load(url: String, useCache: Boolean): Resource<LoadResponse> {
         return safeApiCall {
             withTimeout(getTimeout(api.loadTimeoutMs)) {
                 if (isInvalidData(url)) throw ErrorLoadingException()
                 val fixedUrl = api.fixUrl(url)
+                if (!useCache) {
+                    return@withTimeout api.load(fixedUrl)?.also { response ->
+                        response.tags = response.tags?.filter { it.isNotBlank() }
+                    } ?: throw ErrorLoadingException()
+                }
                 val lookingForHash = Pair(api.name, fixedUrl)
 
                 val cached = cache.withLock {

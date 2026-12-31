@@ -379,7 +379,12 @@ internal class TvPlayerUi(val host: TvPlayerHost, private val scope: CoroutineSc
             return
         }
         if (host.loadingText != null) {
-            if (press.key == TvKey.Back || press.key == TvKey.Stop) { cancelSeek(); leave() }
+            when (press.key) {
+                TvKey.Back, TvKey.Stop -> { cancelSeek(); leave() }
+                TvKey.ChannelUp -> runCmd(TvPlayerCmd.ChannelUp, hasChan)
+                TvKey.ChannelDown -> runCmd(TvPlayerCmd.ChannelDown, hasChan)
+                else -> Unit
+            }
             return
         }
         if (press.key == TvKey.Back) {
