@@ -262,6 +262,34 @@ class TvUiRenderTest {
                 TvDetailsContent(detailModel, detailsCursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
             }
 
+            // 2b. Title page v5: a landscape backdrop filling the page behind the content, and a title with only a portrait poster (whole at the
+            // right of the header, a soft enlarged copy behind); some episodes have no still (the show's artwork softly behind the big number)
+            fun detailWith(backdrop: String?, poster: String?): TvDetailsModel = TvDetailsModel(
+                title = detailModel.title, logo = null, backdrop = backdrop, facts = detailModel.facts, plot = detailModel.plot, actions = detailModel.actions,
+                dubs = detailModel.dubs, selectedDubIndex = 0, seasons = detailModel.seasons, selectedSeasonIndex = 3, ranges = detailModel.ranges,
+                selectedRangeIndex = rangeIndex, jumpLabel = detailModel.jumpLabel, nextEpisodeKey = "e412",
+                episodes = episodes.mapIndexed { i, e -> if (i % 4 == 1) TvEpisodeModel(e.key, e.code, e.title, null, e.progress, e.watched, e.current, fallback = poster, number = i + 1) else e },
+                cast = detailModel.cast, similar = detailModel.similar, episodesNote = detailModel.episodesNote,
+                poster = poster, posterHeaders = mapOf("Referer" to "https://site.test/"), artSource = poster,
+            )
+            val heroRows = listOf(
+                TvLine("fixed:actions", detailModel.actions.map { it.id }),
+                TvLine("fixed:dubs", detailModel.dubs.indices.map { "d$it" }),
+                TvLine("fixed:seasons", detailModel.seasons.indices.map { "s$it" }),
+                TvLine("fixed:ranges", detailModel.ranges.indices.map { "r$it" } + "jump"),
+                TvLine(TV_ROW_EPISODES, episodes.map { it.key }, first = "e403"),
+                TvLine(TV_ROW_CAST, detailModel.cast.map { it.key }),
+                TvLine(TV_ROW_SIMILAR, detailModel.similar.indices.map { "m$it" }),
+            )
+            val detailsV5Cursor = TvCursor().also { it.sync(heroRows); it.focus("fixed:actions", "play") }
+            both("details-v5") {
+                TvDetailsContent(detailWith("gen:backdrop:The Lantern Keepers", "gen:poster:The Lantern Keepers"), detailsV5Cursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+            }
+            val detailsPosterCursor = TvCursor().also { it.sync(heroRows); it.focus("fixed:actions", "play") }
+            both("details-poster-v5") {
+                TvDetailsContent(detailWith(null, "gen:poster:The Lantern Keepers"), detailsPosterCursor, active = true, onAction = {}, onDub = { _, _ -> }, onSeason = { _, _ -> }, onRange = { _, _ -> }, onJump = {}, onEpisode = {}, onEpisodeMenu = {}, onSimilar = {}, onSimilarMenu = {})
+            }
+
             // 3. Player controls over a made-up frame: the bar and the Skip prompt, and the source menu open on the playing line
             both("player-controls-v3") {
                 TvPlayerPreview(

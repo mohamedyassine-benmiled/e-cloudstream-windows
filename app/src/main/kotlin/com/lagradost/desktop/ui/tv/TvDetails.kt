@@ -35,6 +35,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -99,6 +101,12 @@ internal class TvEpisodeModel(
     val spoiler: Boolean = false,
     /** the viewer chose "Show spoiler" for this episode */
     val revealed: Boolean = false,
+    /** the headers of the still (the show's own when the still is on the show's host), and the show's artwork under an episode without a still */
+    val stillHeaders: Map<String, String>? = null,
+    val fallback: String? = null,
+    val fallbackHeaders: Map<String, String>? = null,
+    /** the episode number shown large when there is no still */
+    val number: Int = 0,
 ) {
     val covered: Boolean get() = spoiler && !revealed
 }
@@ -130,7 +138,21 @@ internal class TvDetailsModel(
     val cast: List<TvCastModel>,
     val similar: List<com.lagradost.cloudstream3.SearchResponse>,
     val episodesNote: String? = null,
+    /** the portrait poster when the title has one (shown whole at the right of the header when there is no wide backdrop to fill the page) */
+    val poster: String? = null,
+    /** the title's artwork headers: given to its pictures on the same host only */
+    val posterHeaders: Map<String, String>? = null,
+    /** the address of the title's main artwork: the host [posterHeaders] belong to */
+    val artSource: String? = null,
 )
+
+/** The title's headers for a picture on the same host as its main artwork (the desktop rule for episode stills, logo and cast); null otherwise */
+internal fun sameHostHeaders(url: String?, source: String?, headers: Map<String, String>?): Map<String, String>? {
+    if (headers.isNullOrEmpty() || url.isNullOrBlank() || source.isNullOrBlank()) return null
+    fun host(u: String) = runCatching { java.net.URI(u.trim()).host?.lowercase() }.getOrNull()
+    val h = host(url) ?: return null
+    return headers.takeIf { h == host(source) }
+}
 
 internal fun tvEpisodeKey(ep: ResultEpisode): String = ep.id?.toString() ?: "${ep.season ?: 0}:${ep.episode}:${ep.headerName.orEmpty()}"
 
@@ -181,6 +203,8 @@ internal fun tvEpisodeModels(
     openIds: Set<Int>?,
     revealed: Set<Int>,
     hideSpoilerTitles: Boolean,
+    fallback: String? = null,
+    fallbackHeaders: Map<String, String>? = null,
 ): List<TvEpisodeModel> = eps.map { ep ->
     val spoiler = openIds != null && ep.id !in openIds && !isSeasonPack(ep)
     val covered = spoiler && ep.id !in revealed
@@ -189,6 +213,10 @@ internal fun tvEpisodeModels(
         tvEpisodeKey(ep), "E${ep.episode}", title, ep.poster, ep.progressFraction(), ep.isWatched(),
         resumeKey != null && tvEpisodeKey(ep) == resumeKey && resumePosition > 0,
         spoiler = spoiler, revealed = ep.id in revealed,
+        // the show's headers when the still is on the show's host (another host, TMDB for instance, does not get them); the show's artwork
+        // under an episode without a still, as on the desktop title page
+        stillHeaders = sameHostHeaders(ep.poster, fallback, fallbackHeaders),
+        fallback = fallback, fallbackHeaders = fallbackHeaders, number = ep.episode,
     )
 }
 
@@ -208,17 +236,19 @@ internal fun tvFacts(d: ResultData): List<String> = listOfNotNull(
 @Composable
 internal fun TvDetailsHero(model: TvDetailsModel, modifier: Modifier = Modifier) {
     val c = Fluent.colors
+    val hasBackdrop = !model.backdrop.isNullOrBlank()
+    val poster = model.poster?.takeIf { it.isNotBlank() }
     Box(modifier.fillMaxWidth().height(196.dp)) {
-        if (!model.backdrop.isNullOrBlank()) {
-            TvArtImage(model.backdrop, Modifier.fillMaxSize(), ContentScale.Crop, alpha = 0.6f)
-        } else {
-            Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF1A2E3B), Color(0xFF101010)))))
+        // only a portrait poster: shown whole at the right of the header (the soft enlarged copy fills the page behind it, see TvDetailsBackdrop)
+        if (!hasBackdrop && poster != null) {
+            TvArtImage(
+                poster, Modifier.align(Alignment.TopEnd).padding(top = TvEdgeTop, end = TvGutter).height(168.dp).width(112.dp).clip(RoundedCornerShape(10.dp)).testTag("tv-details-poster"),
+                ContentScale.Fit, headers = sameHostHeaders(poster, model.artSource, model.posterHeaders),
+            )
         }
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x26101010), 0.45f to Color(0xA6101010), 1f to c.bg)))
-        Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xD9101010), 0.5f to Color(0x80101010), 1f to Color.Transparent)))
-        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(0.72f).padding(start = TvGutter, end = TvGutter, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (!hasBackdrop && poster != null) 0.68f else 0.72f).padding(start = TvGutter, end = TvGutter, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (!model.logo.isNullOrBlank() && LocalTvArtwork.current == null) {
-                RemoteImage(model.logo, null, model.title, Modifier.height(44.dp).width(240.dp), ContentScale.Fit, alignment = Alignment.CenterStart)
+                RemoteImage(model.logo, sameHostHeaders(model.logo, model.artSource, model.posterHeaders), model.title, Modifier.height(44.dp).width(240.dp), ContentScale.Fit, alignment = Alignment.CenterStart)
             } else {
                 TvText(model.title, size = 30f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 36f)
             }
@@ -231,6 +261,39 @@ internal fun TvDetailsHero(model: TvDetailsModel, modifier: Modifier = Modifier)
                 }
             }
             model.plot?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 12.5f, color = Color(0xD9FFFFFF), maxLines = 3, lineHeight = 16.5f) }
+        }
+    }
+}
+
+/**
+ * The big picture behind the whole title page: a wide backdrop fills the page from the top (16:9) and fades into the page towards the bottom
+ * and the text side, so the text and rows lie over it as before and focus never moves. With only a portrait poster, the poster's soft enlarged
+ * copy fills the page and the poster itself is shown whole at the right of the header (TvDetailsHero).
+ */
+@Composable
+private fun TvDetailsBackdrop(model: TvDetailsModel, modifier: Modifier = Modifier) {
+    val c = Fluent.colors
+    val backdrop = model.backdrop?.takeIf { it.isNotBlank() }
+    val poster = model.poster?.takeIf { it.isNotBlank() }
+    Box(modifier.fillMaxSize()) {
+        when {
+            backdrop != null -> {
+                TvArtImage(
+                    backdrop, Modifier.fillMaxWidth().aspectRatio(16f / 9f).align(Alignment.TopCenter), ContentScale.Crop, alpha = 0.72f,
+                    headers = sameHostHeaders(backdrop, model.artSource, model.posterHeaders),
+                )
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x33101010), 0.26f to Color(0x99101010), 0.46f to Color(0xE6101010), 0.63f to c.bg, 1f to c.bg)))
+                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xD9101010), 0.42f to Color(0x73101010), 0.72f to Color.Transparent)))
+            }
+            poster != null -> {
+                TvSoftImage(
+                    poster, sameHostHeaders(poster, model.artSource, model.posterHeaders),
+                    Modifier.fillMaxSize().graphicsLayer { scaleX = 1.35f; scaleY = 1.35f }, alpha = 0.5f,
+                )
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0f to Color(0x4D101010), 0.30f to Color(0xA6101010), 0.60f to c.bg, 1f to c.bg)))
+                Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(0f to Color(0xCC101010), 0.5f to Color(0x66101010), 1f to Color(0x1A101010))))
+            }
+            else -> Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF1A2E3B), Color(0xFF101010)))))
         }
     }
 }
@@ -396,16 +459,30 @@ private fun DetailRowView(
                 Box(Modifier.padding(vertical = 3.dp).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onEpisode(ep) }) {
                     Column(Modifier.width(rowWidth)) {
                         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).tvFocus(focused, TvCardShape, 1.05f).clip(TvCardShape).background(if (focused) Color(0xFF2E2E2E) else Color(0xFF1B1B1B))) {
-                            if (ep.covered) {
-                                // an episode ahead of the viewer while spoilers are hidden: no still (it would give the story away), a dark card and a word
-                                Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF26323C), Color(0xFF14181C)))))
-                                Box(Modifier.fillMaxSize().background(Color(0x66000000)))
-                                Box(Modifier.align(Alignment.Center).clip(RoundedCornerShape(50)).background(Color(0x99000000)).padding(horizontal = 11.dp, vertical = 5.dp)) {
-                                    TvText("Spoiler hidden", size = 11f, weight = FontWeight.SemiBold, color = Color.White, maxLines = 1, softWrap = false)
+                            when {
+                                ep.covered -> {
+                                    // an episode ahead of the viewer while spoilers are hidden: the desktop look, a tiny stretched smear of the still
+                                    // under the dark cover and the "Spoiler — show" chip (never the sharp picture); the show's own artwork when no still
+                                    Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color(0xFF26323C), Color(0xFF14181C)))))
+                                    val softUrl = ep.still ?: ep.fallback
+                                    val softHeaders = if (ep.still != null) ep.stillHeaders else ep.fallbackHeaders
+                                    if (!softUrl.isNullOrBlank()) TvSoftImage(softUrl, softHeaders, Modifier.fillMaxSize().graphicsLayer { scaleX = 1.25f; scaleY = 1.25f }, tiny = true)
+                                    Box(Modifier.fillMaxSize().background(Color(0x8C000000)))
+                                    Box(Modifier.align(Alignment.Center).clip(RoundedCornerShape(50)).background(Color(0xB3000000)).padding(horizontal = 10.dp, vertical = 5.dp)) {
+                                        TvText("Spoiler — show", size = 10.5f, weight = FontWeight.SemiBold, color = Color.White, maxLines = 1, softWrap = false)
+                                    }
                                 }
-                            } else {
-                                TvArtwork(ep.still, null, ep.title.ifBlank { model.title + " " + ep.code }, Modifier.fillMaxSize())
-                                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
+                                ep.still.isNullOrBlank() -> {
+                                    // no still: the show's artwork softly behind a large episode number, as on the desktop title page
+                                    if (!ep.fallback.isNullOrBlank()) TvSoftImage(ep.fallback, ep.fallbackHeaders, Modifier.fillMaxSize().graphicsLayer { scaleX = 1.3f; scaleY = 1.3f }, alpha = 0.9f)
+                                    Box(Modifier.fillMaxSize().background(Color(0x59000000)))
+                                    TvText((if (ep.number > 0) ep.number else index + 1).toString(), size = 36f, heading = true, weight = FontWeight.Bold, color = Color(0xCCFFFFFF), maxLines = 1, modifier = Modifier.align(Alignment.Center).testTag("tv-episode-number-${ep.key}"))
+                                }
+                                else -> {
+                                    // the still with the show's headers when it is on the show's host (a site needing its Referer showed empty cards before)
+                                    TvArtwork(ep.still, ep.stillHeaders, ep.title.ifBlank { model.title + " " + ep.code }, Modifier.fillMaxSize())
+                                    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
+                                }
                             }
                             if (ep.watched) {
                                 Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(20.dp).clip(CircleShape).background(Fluent.colors.accent), contentAlignment = Alignment.Center) {
@@ -438,7 +515,7 @@ private fun DetailRowView(
                 val person = row.cast.firstOrNull { it.key == id } ?: return@TvRow
                 Row(Modifier.padding(vertical = 4.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(Modifier.size(46.dp).tvFocus(focused, CircleShape, 1.08f).clip(CircleShape).background(Color(0xFF2A2A2A)), contentAlignment = Alignment.Center) {
-                        if (!person.image.isNullOrBlank()) TvArtImage(person.image, Modifier.fillMaxSize(), ContentScale.Crop)
+                        if (!person.image.isNullOrBlank()) TvArtImage(person.image, Modifier.fillMaxSize(), ContentScale.Crop, headers = sameHostHeaders(person.image, model.artSource, model.posterHeaders))
                         else TvText(person.name.split(" ").mapNotNull { it.firstOrNull()?.uppercase() }.take(2).joinToString(""), size = 14f, weight = FontWeight.SemiBold, color = Color(0xCCFFFFFF), maxLines = 1)
                     }
                     Column {
@@ -486,20 +563,24 @@ internal fun TvDetailsContent(
     val scrollKeys = remember(layout) { layout.scroll.map { it.line.key } }
     val scrollAt = scrollKeys.indexOf(cursor.row)
     LaunchedEffect(cursor.row, scrollKeys) { if (scrollAt >= 0) keepListIndex(state, scrollAt) }
-    Column(modifier.fillMaxSize()) {
-        TvDetailsHero(model)
-        for (row in layout.fixed) {
-            DetailRowView(row, model, cursor, active, onAction, onDub, onSeason, onRange, onJump, onEpisode, onEpisodeMenu, onSimilar)
-        }
-        if (layout.scroll.isEmpty()) {
-            model.episodesNote?.let { TvText(it, size = 12.5f, color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = TvGutter, vertical = 8.dp)) }
-        } else {
-            LazyColumn(
-                state = state, modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(top = 2.dp, bottom = 14.dp),
-            ) {
-                itemsIndexed(layout.scroll, key = { _, r -> r.line.key }) { _, row ->
-                    DetailRowView(row, model, cursor, active, onAction, onDub, onSeason, onRange, onJump, onEpisode, onEpisodeMenu, onSimilar)
+    Box(modifier.fillMaxSize()) {
+        // the backdrop fills the page behind the content (16:9 at the top, fading to the page bottom and text side); the rows keep their places
+        TvDetailsBackdrop(model)
+        Column(Modifier.fillMaxSize()) {
+            TvDetailsHero(model)
+            for (row in layout.fixed) {
+                DetailRowView(row, model, cursor, active, onAction, onDub, onSeason, onRange, onJump, onEpisode, onEpisodeMenu, onSimilar)
+            }
+            if (layout.scroll.isEmpty()) {
+                model.episodesNote?.let { TvText(it, size = 12.5f, color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(horizontal = TvGutter, vertical = 8.dp)) }
+            } else {
+                LazyColumn(
+                    state = state, modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(top = 2.dp, bottom = 14.dp),
+                ) {
+                    itemsIndexed(layout.scroll, key = { _, r -> r.line.key }) { _, row ->
+                        DetailRowView(row, model, cursor, active, onAction, onDub, onSeason, onRange, onJump, onEpisode, onEpisodeMenu, onSimilar)
+                    }
                 }
             }
         }
@@ -653,7 +734,12 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
     val openIds: Set<Int>? = tvOpenEpisodeIds(eps, hideSpoilers, if (vm.hasCloudProgress()) ({ ep -> vm.cloudEpisodeIsRevealed(ep) }) else null)
     val model: TvDetailsModel? = remember(d, eps, movieEp, ranges, selectedRangeIdx, seasons, selectedSeasonIdx, resume, recommendations, watch, trailers, route.name, dubs, dubIdx, hideSpoilers, hideSpoilerTitles, revealed) {
         d?.let { data ->
-            val epModels = tvEpisodeModels(eps, resumeTarget?.let { tvEpisodeKey(it) }, resumeTarget?.position ?: 0L, openIds, revealed, hideSpoilerTitles)
+            // the show's own artwork under episodes without a still (its headers go to stills on the same host only)
+            val fallbackArt = data.backgroundPosterUrl ?: data.posterImage ?: route.poster
+            val epModels = tvEpisodeModels(
+                eps, resumeTarget?.let { tvEpisodeKey(it) }, resumeTarget?.position ?: 0L, openIds, revealed, hideSpoilerTitles,
+                fallback = fallbackArt, fallbackHeaders = data.posterHeaders,
+            )
             val inLib = watch != null && watch != WatchType.NONE
             val movieLike = playEp?.let { it.tvType?.isMovieType() == true } ?: false
             val label = when {
@@ -679,7 +765,11 @@ internal fun TvDetails(entry: Entry, route: Route.Details) {
             TvDetailsModel(
                 title = data.title.ifBlank { route.name },
                 logo = data.logoUrl,
-                backdrop = data.backgroundPosterUrl ?: data.posterBackgroundImage ?: data.posterImage ?: route.poster,
+                // a wide backdrop fills the page behind the content; with only a portrait poster that poster is shown whole at the right of the header
+                backdrop = data.backgroundPosterUrl ?: data.posterBackgroundImage,
+                poster = data.posterImage ?: route.poster,
+                posterHeaders = data.posterHeaders,
+                artSource = data.backgroundPosterUrl ?: data.posterImage ?: route.poster,
                 facts = tvFacts(data),
                 plot = data.plotText.str(),
                 actions = actions,

@@ -687,13 +687,30 @@ val TvNavHeight: Dp = 46.dp
 /** Tests and screenshots draw generated pictures here instead of loading the addresses (null in the app: the pictures are loaded) */
 val LocalTvArtwork = androidx.compose.runtime.staticCompositionLocalOf<((String?) -> androidx.compose.ui.graphics.ImageBitmap?)?> { null }
 
-/** A picture of a card, backdrop or still: loaded from its address, or one made for a screenshot */
+/** A picture of a card, backdrop or still: loaded from its address (with the title's headers when it is on the title's host), or one made for a screenshot */
 @Composable
-internal fun TvArtImage(url: String?, modifier: Modifier, contentScale: androidx.compose.ui.layout.ContentScale = androidx.compose.ui.layout.ContentScale.Crop, alpha: Float = 1f) {
+internal fun TvArtImage(
+    url: String?,
+    modifier: Modifier,
+    contentScale: androidx.compose.ui.layout.ContentScale = androidx.compose.ui.layout.ContentScale.Crop,
+    alpha: Float = 1f,
+    headers: Map<String, String>? = null,
+) {
     val made = LocalTvArtwork.current?.invoke(url)
     if (made != null) {
         androidx.compose.foundation.Image(made, null, modifier, contentScale = contentScale, alpha = alpha)
     } else if (!url.isNullOrBlank()) {
-        com.lagradost.desktop.ui.components.RemoteImage(url, null, null, modifier, contentScale, alpha)
+        com.lagradost.desktop.ui.components.RemoteImage(url, headers, null, modifier, contentScale, alpha)
+    }
+}
+
+/** A soft (or tiny stretched) picture behind text, a covered spoiler or an episode without a still: made art in tests/renders, else SoftImage */
+@Composable
+internal fun TvSoftImage(url: String?, headers: Map<String, String>?, modifier: Modifier, alpha: Float = 1f, tiny: Boolean = false) {
+    val made = LocalTvArtwork.current?.invoke(url)
+    if (made != null) {
+        androidx.compose.foundation.Image(made, null, modifier, contentScale = androidx.compose.ui.layout.ContentScale.Crop, alpha = alpha)
+    } else if (!url.isNullOrBlank()) {
+        com.lagradost.desktop.ui.components.SoftImage(url, headers, modifier, alpha = alpha, tiny = tiny)
     }
 }
