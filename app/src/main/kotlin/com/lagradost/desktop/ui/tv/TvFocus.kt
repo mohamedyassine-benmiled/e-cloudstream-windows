@@ -74,7 +74,10 @@ object TvFocus {
     /** The group of the focused control (TvFocus.FOOTER for a panel's footer buttons) */
     fun focusedGroup(): String? = synchronized(nodes) { nodes.firstOrNull { it.focused }?.group }
 
-    private fun live(): List<Node> = synchronized(nodes) { nodes.filter { it.enabled && it.bounds != null } }
+    private fun live(): List<Node> = synchronized(nodes) { nodes.filter { it.enabled && it.bounds != null && !it.bounds!!.isEmpty } }
+
+    /** How many controls are registered (tests: none at all on the desktop) */
+    internal fun sizeForTest(): Int = synchronized(nodes) { nodes.size }
 
     /** Moves the real focus one step in [dir]; false when nothing registered has the focus */
     fun move(dir: TvMove): Boolean {
@@ -171,6 +174,9 @@ object TvFocus {
      * the profile picker opened. The middle of a control and not its top edge, because a button is taller than the text box beside it.
      */
     fun focusFirst(scope: Any): Boolean {
+        // TV mode only: on the desktop the dialog's own focus trap takes the focus and InputMode stays as it always was, so Enter still
+        // presses the main button instead of whatever the first control is
+        if (!com.lagradost.desktop.tv.TvMode.active) return false
         val first = synchronized(nodes) {
             nodes.filter { it.scope == scope && it.enabled && it.requester != null }
                 .minWithOrNull(
@@ -190,6 +196,8 @@ object TvFocus {
  */
 @Composable
 internal fun Modifier.tvFocusNode(enabled: Boolean = true, group: String? = null): Modifier {
+    // TV mode only: on the desktop every clickable would otherwise register itself and track its position for nothing
+    if (!com.lagradost.desktop.tv.TvMode.active) return this
     val scope = LocalTvFocusScope.current
     val localGroup = LocalTvFocusGroup.current
     val g = group ?: localGroup
