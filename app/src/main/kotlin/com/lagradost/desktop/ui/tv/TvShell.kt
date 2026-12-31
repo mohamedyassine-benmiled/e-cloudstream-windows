@@ -72,6 +72,13 @@ internal fun tvDialogOpen(): Boolean = hasPlayerModalDialog()
  */
 fun tvKey(e: KeyEvent): Boolean? {
     if (!TvMode.active) return null
+    // The TV keyboard, questions and menus lie over everything, dialogs and the first-run wizard included: while one is open it is the only
+    // receiver of the remote's keys. Nothing below them sees an arrow, OK or Back, and no key falls through to the window's desktop handling
+    // (which would move the real Compose focus of the page behind, or close its dialog).
+    if (TvOverlays.isOpen) {
+        TvInput.handle(e)
+        return true
+    }
     if (Navigator.current.route is Route.Setup) return null
     // TV mode is driven by keys: while one of the app's own controls has the focus (in a dialog, or the hosted playlist panel) its focus ring
     // shows whatever the pointer did before
@@ -84,8 +91,6 @@ fun tvKey(e: KeyEvent): Boolean? {
             else -> {}
         }
     }
-    // our own menus, questions and keyboard lie over everything, dialogs included (the keyboard opened from a dialog's text box)
-    if (TvOverlays.isOpen) return TvInput.handle(e)
     // a dialog of the app has the keys: Compose's focus moves inside it, Back closes it (NativeApp maps the TV Back keys to Escape there).
     // The reader starts fresh when the keys come back, so a key held while the dialog opened is not taken for held now
     if (tvDialogOpen()) {
@@ -125,6 +130,11 @@ fun TvShell() {
     val route = entry.route
     val isPlayer = route is Route.Player
     val isSetup = route is Route.Setup
+    // TV mode is driven by a remote, never touch: the Android views of extension dialogs can take focus on every control, not only text fields
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        com.lagradost.desktop.runtime.TouchMode.forceKeyboard = true
+        onDispose { com.lagradost.desktop.runtime.TouchMode.forceKeyboard = false }
+    }
     val dialogsOpen = rememberDialogsOpen()
     val overlayOpen = TvOverlays.current != null
     val navFocused = TvNav.focused
@@ -160,6 +170,9 @@ fun TvShell() {
                 }
             }
         }
+        // a locked profile: the cover hides the pages, and the PIN pad and the profile picker are drawn over it (inside the shell, below the dialogs;
+        // outside the shell the window drew it after the shell, over the PIN pad)
+        if (com.lagradost.desktop.ui.shell.PinLock.covered) com.lagradost.desktop.ui.shell.LockCover()
         // the app's dialogs: extension settings and login forms (Android dialogs drawn by the runtime), engine questions, Fluent dialogs, toasts
         com.lagradost.desktop.ui.FluentRequestDialogs()
         com.lagradost.desktop.ui.LegacyOverlays()

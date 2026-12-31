@@ -240,7 +240,9 @@ internal fun EditTextNode(view: EditText, modifier: Modifier) {
         view.onEditorAction(if (imeOption == 0 || imeOption == EditorInfo.IME_ACTION_UNSPECIFIED) EditorInfo.IME_ACTION_DONE else imeOption)
     }
 
-    // TV mode: OK opens the on-screen keyboard of TV mode for this field (a password field hides what is typed), the arrows leave the field
+    // TV mode: OK opens the on-screen keyboard of TV mode for this field (a password field hides what is typed), the arrows leave the field.
+    // The field keeps the real focus under the keyboard: the keyboard's layer consumes every key while it is open, so the page behind never
+    // moves and the field is still the focused control when the keyboard closes (Done, Cancel or Back)
     val tvFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
     fun tvFieldKey(e: androidx.compose.ui.input.key.KeyEvent): Boolean {
         val tv = TvTextInput.keyHandler ?: return false
@@ -252,9 +254,19 @@ internal fun EditTextNode(view: EditText, modifier: Modifier) {
             Key.DirectionRight -> androidx.compose.ui.focus.FocusDirection.Right
             else -> null
         }
-        if (dir != null) { runCatching { tvFocusManager.moveFocus(dir) }; return true }
+        if (dir != null) {
+            val d = when (dir) {
+                androidx.compose.ui.focus.FocusDirection.Up -> 0
+                androidx.compose.ui.focus.FocusDirection.Down -> 1
+                androidx.compose.ui.focus.FocusDirection.Left -> 2
+                androidx.compose.ui.focus.FocusDirection.Right -> 3
+                else -> -1
+            }
+            if (d >= 0 && TvTextInput.onDirection?.invoke(d) == true) return true
+            runCatching { tvFocusManager.moveFocus(dir) }
+            return true
+        }
         if (e.key == Key.Enter || e.key == Key.NumPadEnter) {
-            runCatching { tvFocusManager.clearFocus() }
             tv(e, view.textState().toString(), password, { next -> view.onUserTextChanged(next) }, { runCatching { focusRequester.requestFocus() } })
             return true
         }

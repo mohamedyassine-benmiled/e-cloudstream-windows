@@ -163,6 +163,9 @@ class EntryStateStore {
 
     operator fun contains(key: String): Boolean = key in values
 
+    /** Reads a stored value without creating it (tests and debugging) */
+    internal fun peek(key: String): Any? = values[key]
+
     val size: Int get() = values.size
 
     fun clear() = values.clear()

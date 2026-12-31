@@ -28,6 +28,7 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+// (onFocusChanged is used by the header chip and the panel's focus guard)
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -45,6 +46,7 @@ import com.lagradost.desktop.ui.fluent.InputMode
 import com.lagradost.desktop.ui.fluent.Overlays
 import com.lagradost.desktop.ui.screens.settings.IptvCards
 import androidx.compose.runtime.withFrameNanos
+import com.lagradost.desktop.ui.tv.tvFocusNode
 
 /**
  * TV Settings > IPTV and playlists. The playlist cards of the desktop settings page ([IptvCards]: add an M3U address or an Xtream login,
@@ -58,13 +60,14 @@ import androidx.compose.runtime.withFrameNanos
  * The panel is drawn larger than on a desktop (1.3x) so its words and controls hold at ten feet, and it scrolls when it does not fit.
  */
 @Composable
-internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = false) {
+internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = true) {
     val c = Fluent.colors
     val base = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val headerFocus = remember { FocusRequester() }
     val panelFocus = remember { FocusRequester() }
     var headerFocused by remember { mutableStateOf(false) }
+    var panelFocused by remember { mutableStateOf(false) }
     val dialogOpen = Overlays.dialogs.isNotEmpty() || DesktopUiHost.androidDialogs.isNotEmpty() || DesktopUiHost.popups.isNotEmpty()
     var hadDialog by remember { mutableStateOf(false) }
 
@@ -87,7 +90,19 @@ internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = false) 
         else if (hadDialog) {
             hadDialog = false
             withFrameNanos { }
-            runCatching { headerFocus.requestFocus() }
+            // back into the panel (its first field), or the header chip when the form has no enabled field
+            if (!runCatching { panelFocus.requestFocus() }.getOrDefault(false)) runCatching { headerFocus.requestFocus() }
+        }
+    }
+    // the focus stays inside this page: when a result cleared the control that had it (a button switched off while busy, a cleared field),
+    // the panel's first field or the header chip takes it again, so the remote never stops answering
+    LaunchedEffect(panelFocused, headerFocused, dialogOpen, TvOverlays.isOpen) {
+        if (!com.lagradost.desktop.tv.TvMode.active) return@LaunchedEffect
+        if (dialogOpen || TvOverlays.isOpen || panelFocused || headerFocused) return@LaunchedEffect
+        withFrameNanos { }
+        withFrameNanos { }
+        if (!panelFocused && !headerFocused && !dialogOpen && !TvOverlays.isOpen) {
+            if (!runCatching { panelFocus.requestFocus() }.getOrDefault(false)) runCatching { headerFocus.requestFocus() }
         }
     }
     // Back: the shell's own Back handling (the navigation) stays out of this page while it is open
@@ -96,6 +111,8 @@ internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = false) 
         else finishIptvBack(InputMode.textInputFocused, headerFocus, onBack)
     }
 
+    val focusScope = remember { Any() }
+    CompositionLocalProvider(LocalTvFocusScope provides focusScope) {
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 2.dp),
@@ -107,6 +124,7 @@ internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = false) 
                     .border(if (headerFocused) 2.dp else 1.dp, if (headerFocused) Color.White else Color(0xFF3A3A3A), RoundedCornerShape(8.dp))
                     .background(if (headerFocused) Color(0xFF2E2E2E) else Color(0xFF1A1A1A), RoundedCornerShape(8.dp))
                     .focusRequester(headerFocus)
+                    .tvFocusNode(group = "header")
                     .onFocusChanged { headerFocused = it.isFocused }
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onBack() }
                     .padding(horizontal = 16.dp, vertical = 6.dp)
@@ -123,7 +141,8 @@ internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = false) 
         // the hosted playlist cards, larger for the sofa; real Compose focus and scrolling do the rest
         Box(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = TvGutter, vertical = 4.dp)
-                .background(Color(0xFF151515), RoundedCornerShape(12.dp)).border(1.dp, Color(0xFF2B2B2B), RoundedCornerShape(12.dp)),
+                .background(Color(0xFF151515), RoundedCornerShape(12.dp)).border(1.dp, Color(0xFF2B2B2B), RoundedCornerShape(12.dp))
+                .onFocusChanged { panelFocused = it.hasFocus },
         ) {
             CompositionLocalProvider(LocalDensity provides Density(base.density * 1.3f, base.fontScale)) {
                 val scroll = rememberScrollState()
@@ -135,6 +154,7 @@ internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = false) 
                 }
             }
         }
+    }
     }
 }
 

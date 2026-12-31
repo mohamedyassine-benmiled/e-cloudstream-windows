@@ -35,6 +35,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -74,6 +79,28 @@ fun AndroidDialogHost(dialog: Dialog) {
     LaunchedEffect(dialog) { shown = true }
     val appearState = animateFloatAsState(if (shown) 1f else 0f)
     if (dialog is com.lagradost.desktop.isolate.CheckDialog) { CheckFrame(dialog, appearState); return }
+    // TV mode: the dialog is a panel of its own. Its first field or button takes the remote's focus when it opens (no mouse needed), the
+    // remote's arrows move inside it (ui.AndroidViewFocus, NativeKeys) and the focus never leaves it while it is open
+    val tv = com.lagradost.desktop.tv.TvMode.active
+    val hostFocus = remember(dialog) { androidx.compose.ui.focus.FocusRequester() }
+    var hasFocus by remember(dialog) { mutableStateOf(false) }
+    LaunchedEffect(dialog, tv) {
+        if (!tv) return@LaunchedEffect
+        // the dialog's views are laid out a frame or two after it shows: wait for the first control, then give it the remote's focus
+        repeat(120) {
+            androidx.compose.runtime.withFrameNanos { }
+            if (decor.hasFocus()) return@LaunchedEffect
+            val first = AndroidViewFocus.firstFocusable(decor) ?: return@repeat
+            first.requestFocus()
+            androidx.compose.runtime.withFrameNanos { }
+            if (decor.hasFocus()) return@LaunchedEffect
+        }
+    }
+    val focusTrap = if (tv) Modifier
+        .focusRequester(hostFocus)
+        .onFocusChanged { hasFocus = it.hasFocus }
+        .focusProperties { onExit = { cancelFocusChange() } }
+        .focusGroup() else Modifier
 
     // Decor size follows the window layout (MATCH_PARENT fills the available width)
     val fillWidth = layoutWidth == ViewGroup.LayoutParams.MATCH_PARENT || isSheet || isAlert
@@ -86,6 +113,7 @@ fun AndroidDialogHost(dialog: Dialog) {
 
     BoxWithConstraints(
         Modifier.fillMaxSize()
+            .then(focusTrap)
             .drawBehind {
                 val a = dim * appearState.value
                 if (a > 0f) drawRect(Color.Black.copy(alpha = a))

@@ -106,9 +106,14 @@ internal fun Modifier.tvPointer(): Modifier {
 @Composable
 internal fun TvTextInputBridge() {
     val active = TvMode.active
+    // the frame clock of the composition: withFrameNanos waits for a frame of this window (a plain coroutine scope has none and threw)
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     DisposableEffect(active) {
-        if (!active) return@DisposableEffect onDispose {}
-        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+        if (!active) {
+            com.lagradost.desktop.runtime.TouchMode.forceKeyboard = false
+            return@DisposableEffect onDispose {}
+        }
+        com.lagradost.desktop.runtime.TouchMode.forceKeyboard = true
         com.lagradost.desktop.runtime.ui.TvTextInput.set(
             handler = { _, current, password, apply, restore ->
                 TvOverlays.keyboard(
@@ -119,10 +124,14 @@ internal fun TvTextInputBridge() {
                 true
             },
             focus = { token, focused -> com.lagradost.desktop.ui.fluent.InputMode.setTextInputFocused(token, focused) },
+            direction = { dir ->
+                if (!TvMode.active) false
+                else com.lagradost.desktop.ui.AndroidViewFocus.topDialogDecor()?.let { decor -> com.lagradost.desktop.ui.AndroidViewFocus.move(decor, dir) } ?: false
+            },
         )
         onDispose {
             com.lagradost.desktop.runtime.ui.TvTextInput.clear()
-            scope.cancel()
+            com.lagradost.desktop.runtime.TouchMode.forceKeyboard = false
         }
     }
 }

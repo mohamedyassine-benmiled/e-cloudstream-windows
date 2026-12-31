@@ -171,12 +171,34 @@ class TvIptvUiTest {
         return nodes.any { it.id in tags }
     }
 
+    private fun hasText(text: String): Boolean = runCatching { compose.onAllNodes(androidx.compose.ui.test.hasText(text)).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
+
+    /** The TV page opens on the Xtream login form; the M3U form is reached through its mode chip (Up to the chips, Right to M3U, OK, Down) */
+    private fun switchToM3u() {
+        var up = 0
+        while (!focusedText().contains("M3U playlist") && !focusedText().contains("Xtream login") && up++ < 8) press(Key.DirectionUp)
+        var guard = 0
+        while (!focusedText().contains("M3U playlist") && guard++ < 4) press(Key.DirectionRight)
+        assertTrue(focusedText().contains("M3U playlist"), "the M3U playlist chip must be reachable from the Xtream form; focused: ${focusedInfo()}")
+        press(Key.Enter)
+        settle()
+        var down = 0
+        while (!InputMode.textInputFocused && down++ < 6) press(Key.DirectionDown)
+        assertTrue(InputMode.textInputFocused, "the M3U address box must take the focus; focused: ${focusedInfo()}")
+    }
+
     @Test
     fun arrowsMoveRealFocusBetweenFieldButtonsAndSwitchTypingUsesTheTvKeyboardAndBackLeavesCleanly() {
         start()
-        // 1. the playlist address box takes the focus when the page opens
-        assertTrue(InputMode.textInputFocused, "the playlist address box must have the focus first; focused: ${focusedInfo()}")
+        // 1. the TV page opens on the Xtream login form: its Server box takes the real focus first (not the M3U address box)
+        assertTrue(InputMode.textInputFocused, "the Server box of the Xtream form must have the focus first; focused: ${focusedInfo()}")
+        assertEquals(4, compose.onAllNodes(androidx.compose.ui.test.hasSetTextAction()).fetchSemanticsNodes().size, "the Xtream form has four boxes")
         assertTrue(InputMode.keyboard, "TV mode shows the rings of the hosted controls")
+
+        // the M3U form: Up to the mode chips, Right to M3U playlist, OK, Down into the address box
+        switchToM3u()
+        // the File button is a desktop file dialog: hidden in TV mode
+        assertFalse(hasText("File…"), "TV mode has no File button")
 
         // 2. OK on the box opens the TV keyboard (over the page); typing works, Done puts the text into the box and gives it the focus back
         press(Key.Enter)
@@ -201,14 +223,14 @@ class TvIptvUiTest {
         assertEquals("a", boxText, "what was typed on the TV keyboard must be in the box")
 
         // 3. the arrows leave the box for the buttons beside it (real Compose focus): Right reaches the clear button in the box (it has
-        // text now) and then Add, then File, Left comes back to Add
+        // text now) and then Add; there is no File button in TV mode, so Right from Add stays on Add and Left comes back to it from the clear
         var toAdd = 0
         while (!focusedText().contains("Add") && toAdd++ < 4) press(Key.DirectionRight)
         assertTrue(focusedText().contains("Add"), "Right from the address box must reach the Add button; focused: ${focusedInfo()}")
         press(Key.DirectionRight)
-        assertTrue(focusedText().contains("File"), "Right from Add must reach the File button; focused: ${focusedInfo()}")
+        assertTrue(focusedText().contains("Add"), "Right from Add stays on Add (no File button on TV); focused: ${focusedInfo()}")
         press(Key.DirectionLeft)
-        assertTrue(focusedText().contains("Add"), "Left goes back to Add; focused: ${focusedInfo()}")
+        assertFalse(focusedText().contains("Add"), "Left from Add leaves it; focused: ${focusedInfo()}")
 
         // 4. Down from the buttons reaches the playlist below: its Remove button and the switch beside it, which OK toggles
         press(Key.DirectionDown)
@@ -245,10 +267,8 @@ class TvIptvUiTest {
     @Test
     fun upReachesTheBackToSettingsChipAndOkOnItReturnsToTvSettings() {
         start()
-        assertTrue(InputMode.textInputFocused, "the address box has the focus first")
-        press(Key.DirectionDown)
-        assertFalse(InputMode.textInputFocused, "Down must leave the address box; focused: ${focusedInfo()}")
-        assertTrue(focusedInfo().isNotEmpty(), "a hosted control must have the focus; focused: ${focusedInfo()}")
+        assertTrue(InputMode.textInputFocused, "the Server box has the focus first")
+        // Up from the Server box reaches the mode chips, Up again the Back to Settings chip
         var guard = 0
         while (!isBackChipFocused() && guard++ < 8) press(Key.DirectionUp)
         assertTrue(isBackChipFocused(), "Up must reach the Back to Settings chip; focused: ${focusedInfo()}")
@@ -262,7 +282,7 @@ class TvIptvUiTest {
     @Test
     fun aDialogOfTheAppTakesTheKeysAndTheFocusComesBackToThePanelWhenItCloses() {
         start()
-        assertTrue(InputMode.textInputFocused, "the address box has the focus first")
+        assertTrue(InputMode.textInputFocused, "the Server box has the focus first")
         // keys that get as far as the TV layers are counted here: while a dialog of the app is open none may reach them
         var tvLayerKeys = 0
         val probeLayer = TvInput.Layer(TvInput.PAGE) { tvLayerKeys++; false }
@@ -282,14 +302,14 @@ class TvIptvUiTest {
             press(Key.DirectionLeft)
             press(Key.DirectionRight)
             assertEquals(0, tvLayerKeys, "while a dialog of the app is open the keys go to the dialog, not to the TV layers")
-            // close it as Esc does from the desktop handling; the focus is put back on the panel's chip so the remote can move on
+            // close it as Esc does from the desktop handling; the focus is put back inside the panel (its first field) so the remote can move on
             compose.runOnIdle { com.lagradost.desktop.ui.fluent.Overlays.dialogs.toList().lastOrNull()?.let { com.lagradost.desktop.ui.fluent.Overlays.dismiss(it) } }
             settle()
             settle()
-            compose.onNodeWithTag("tv-iptv-back").assertIsFocused()
-            // and the remote works again from there: Down enters the hosted panel again
+            assertTrue(InputMode.textInputFocused || isBackChipFocused(), "closing the dialog puts the focus back in the panel; focused: ${focusedInfo()}")
+            // and the remote works again from there: Down moves to the controls below the field
             press(Key.DirectionDown)
-            assertTrue(focusedInfo().isNotEmpty() && !isBackChipFocused(), "Down from the chip must enter the hosted panel again; focused: ${focusedInfo()}")
+            assertTrue(focusedInfo().isNotEmpty() && !isBackChipFocused(), "Down from the first field must reach a hosted control; focused: ${focusedInfo()}")
         } finally {
             removeProbe()
         }

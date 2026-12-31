@@ -713,6 +713,7 @@ private fun DialogLayerEntry(
     }
 
     val dialogFocus = remember { FocusRequester() }
+    val dialogScope = remember(dialog) { Any() }
     var hasFocus by remember { mutableStateOf(false) }
     LaunchedEffect(isTopActive) {
         if (!isTopActive) return@LaunchedEffect
@@ -720,9 +721,11 @@ private fun DialogLayerEntry(
         withFrameNanos {}
         if (!hasFocus) {
             val restored = runCatching { dialogFocus.restoreFocusedChild() }.getOrDefault(false)
-            if (!restored && !runCatching { dialogFocus.requestFocus() }.getOrDefault(false)) {
-                // nothing in the dialog can take focus: clear whatever behind the scrim had it
-                runCatching { focusManager.clearFocus() }
+            if (!restored && !com.lagradost.desktop.ui.tv.TvFocus.focusFirst(dialogScope)) {
+                if (!runCatching { dialogFocus.requestFocus() }.getOrDefault(false)) {
+                    // nothing in the dialog can take focus: clear whatever behind the scrim had it
+                    runCatching { focusManager.clearFocus() }
+                }
             }
         }
     }
@@ -760,6 +763,7 @@ private fun DialogLayerEntry(
     }
 
     val z = entry.order * 2f
+    androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvFocusScope provides dialogScope) {
     if (dialog.fullscreen) {
         Box(
             Modifier
@@ -800,6 +804,7 @@ private fun DialogLayerEntry(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -837,13 +842,15 @@ internal fun ContentDialogCard(d: Overlays.Dialog, windowWidth: Dp, windowHeight
             Box(Modifier.heightIn(max = bodyMax)) { d.body(dismiss) }
         }
         if (d.primary != null || d.secondary != null || d.close != null) {
-            Row(
-                Modifier.fillMaxWidth().background(c.bgPane.copy(alpha = if (c.dark) 0.6f else 0.8f)).padding(24.dp, 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (d.primary != null) Button(d.primary, { act(d.onPrimary) }, Modifier.weight(1f), ButtonKind.Accent, enabled = d.primaryEnabled())
-                if (d.secondary != null) Button(d.secondary, { act(d.onSecondary) }, Modifier.weight(1f))
-                if (d.close != null) Button(d.close, { act(d.onClose) }, Modifier.weight(1f))
+            androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvFocusGroup provides com.lagradost.desktop.ui.tv.TvFocus.FOOTER) {
+                Row(
+                    Modifier.fillMaxWidth().background(c.bgPane.copy(alpha = if (c.dark) 0.6f else 0.8f)).padding(24.dp, 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (d.primary != null) Button(d.primary, { act(d.onPrimary) }, Modifier.weight(1f), ButtonKind.Accent, enabled = d.primaryEnabled())
+                    if (d.secondary != null) Button(d.secondary, { act(d.onSecondary) }, Modifier.weight(1f))
+                    if (d.close != null) Button(d.close, { act(d.onClose) }, Modifier.weight(1f))
+                }
             }
         }
     }

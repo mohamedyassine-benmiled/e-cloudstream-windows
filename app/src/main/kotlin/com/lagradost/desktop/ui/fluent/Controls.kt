@@ -3,6 +3,7 @@
 package com.lagradost.desktop.ui.fluent
 
 import kotlinx.coroutines.launch
+import com.lagradost.desktop.ui.tv.tvFocusNode
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.graphics.graphicsLayer
@@ -255,6 +256,7 @@ fun Modifier.fluentClickable(
     role: Role? = Role.Button,
     onClick: () -> Unit,
 ): Modifier = this
+    .tvFocusNode(enabled)
     .focusRing(source, shape)
     .hoverable(source, enabled)
     .clickable(source, null, enabled, role = role, onClick = onClick)
@@ -654,9 +656,21 @@ fun TextBox(
             Key.DirectionRight -> androidx.compose.ui.focus.FocusDirection.Right
             else -> null
         }
-        if (dir != null) { runCatching { tvFocus.moveFocus(dir) }; return true }
+        if (dir != null) {
+            val move = when (dir) {
+                androidx.compose.ui.focus.FocusDirection.Up -> com.lagradost.desktop.tv.TvMove.Up
+                androidx.compose.ui.focus.FocusDirection.Down -> com.lagradost.desktop.tv.TvMove.Down
+                androidx.compose.ui.focus.FocusDirection.Left -> com.lagradost.desktop.tv.TvMove.Left
+                androidx.compose.ui.focus.FocusDirection.Right -> com.lagradost.desktop.tv.TvMove.Right
+                else -> null
+            }
+            if (move != null && com.lagradost.desktop.ui.tv.TvFocus.hasFocus()) com.lagradost.desktop.ui.tv.TvFocus.move(move)
+            else runCatching { tvFocus.moveFocus(dir) }
+            return true
+        }
         if (event.key == Key.Enter || event.key == Key.NumPadEnter) {
-            runCatching { tvFocus.clearFocus() }
+            // the box keeps the real focus under the TV keyboard: the keyboard's layer consumes every key while it is open (so nothing types into
+            // the box twice and the page behind never moves), and the box still has the ring and comes back to typing when the keyboard closes
             com.lagradost.desktop.ui.tv.TvOverlays.keyboard(
                 title = placeholder.ifBlank { "Type here" }, initial = value, hint = placeholder.ifBlank { null },
                 password = visualTransformation != androidx.compose.ui.text.input.VisualTransformation.None,
@@ -701,6 +715,7 @@ fun TextBox(
                     modifier = Modifier
                         .fillMaxWidth()
                         .let { if (focusRequester != null) it.focusRequester(focusRequester) else it }
+                        .tvFocusNode(enabled)
                         .focusRequester(tvFieldFocus)
                         .onFocusChanged {
                             focused = it.isFocused

@@ -18,13 +18,23 @@ object TvTextInput {
     @Volatile
     var onFieldFocus: ((Any, Boolean) -> Unit)? = null
 
-    fun set(handler: ((KeyEvent, String, Boolean, (String) -> Unit, () -> Unit) -> Boolean)?, focus: ((Any, Boolean) -> Unit)?) {
+    /** An arrow key on a field of an extension dialog: direction 0 up, 1 down, 2 left, 3 right; true when TV mode moved the focus itself */
+    @Volatile
+    var onDirection: ((Int) -> Boolean)? = null
+
+    fun set(
+        handler: ((KeyEvent, String, Boolean, (String) -> Unit, () -> Unit) -> Boolean)?,
+        focus: ((Any, Boolean) -> Unit)?,
+        direction: ((Int) -> Boolean)? = null,
+    ) {
         keyHandler = handler
         onFieldFocus = focus
+        onDirection = direction
     }
 
     fun clear() {
         keyHandler = null
         onFieldFocus = null
+        onDirection = null
     }
 }

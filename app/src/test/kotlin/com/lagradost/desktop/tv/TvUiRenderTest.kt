@@ -323,7 +323,7 @@ class TvUiRenderTest {
             try {
                 both("iptv-settings-v3") {
                     CompositionLocalProvider(LocalTvPageActive provides true) {
-                        Box(Modifier.fillMaxSize()) { TvIptvSettings(onBack = {}) }
+                        Box(Modifier.fillMaxSize()) { TvIptvSettings(onBack = {}, startOnXtream = false) }
                     }
                 }
             } finally {

@@ -228,7 +228,7 @@ internal fun PinPad(expected: String?, onDone: (String) -> Unit, onCancel: () ->
         FText(message, style = Fluent.type.body, color = if (wrong > 0 && typed.isEmpty() && first == null) c.critical else c.textSecondary)
         Row(Modifier.graphicsLayer { translationX = shake.value }, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             repeat(PinLock.LENGTH) { i ->
-                Box(Modifier.size(14.dp).background(if (i < typed.length) c.text else c.control, CircleShape))
+                Box(Modifier.size(14.dp).background(if (i < typed.length) c.text else c.control, CircleShape).testTag(if (i < typed.length) "tv-pin-dot-filled-$i" else "tv-pin-dot-empty-$i"))
             }
         }
         if (tvMode) {
@@ -283,8 +283,21 @@ fun LockCover() {
     val c = Fluent.colors
     val ctx = DesktopBootstrap.activity
     fun current() = runCatching { DataStoreHelper.getAccounts(ctx).firstOrNull { it.keyIndex == DataStoreHelper.selectedKeyIndex } }.getOrNull()
+    val tv = com.lagradost.desktop.tv.TvMode.active
+    val scope = remember { Any() }
+    val enterFocus = remember { FocusRequester() }
+    val dialogOpen = Overlays.dialogs.isNotEmpty() || com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isNotEmpty() || com.lagradost.desktop.ui.DesktopUiHost.popups.isNotEmpty()
+    // TV mode: the lock is a panel of its own (a PIN pad or profile picker opens over it); with no dialog open the remote starts on Enter PIN and
+    // never moves onto the page hidden behind the cover
+    LaunchedEffect(tv, dialogOpen) {
+        if (!tv || dialogOpen) return@LaunchedEffect
+        com.lagradost.desktop.ui.fluent.InputMode.keyboard = true
+        androidx.compose.runtime.withFrameNanos { }
+        runCatching { enterFocus.requestFocus() }
+    }
+    androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvFocusScope provides scope) {
     Box(
-        Modifier.fillMaxSize().background(c.bg)
+        Modifier.fillMaxSize().background(c.bg).testTag("tv-lock-cover")
             // presses and the wheel stop here (only those: a parent that takes every event cancels its own buttons' clicks)
             .pointerInput(Unit) {
                 awaitPointerEventScope {
@@ -303,9 +316,10 @@ fun LockCover() {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 com.lagradost.desktop.ui.fluent.Button("Enter PIN", {
                     current()?.let { com.lagradost.desktop.core.AppVms.get<com.lagradost.cloudstream3.ui.account.AccountViewModel>().handleAccountSelect(it, ctx, true) }
-                }, kind = ButtonKind.Accent, height = 40.dp)
+                }, Modifier.focusRequester(enterFocus), kind = ButtonKind.Accent, height = 40.dp)
                 com.lagradost.desktop.ui.fluent.Button("Profiles", { showAccountPicker(forStartup = true) }, height = 40.dp)
             }
         }
+    }
     }
 }

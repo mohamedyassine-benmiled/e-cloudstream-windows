@@ -278,8 +278,9 @@ fun ApplicationScope.NativeWindow() {
                                     AppShell()
                                 }
                             }
-                            // a profile with a PIN that nobody unlocked yet: its pages stay hidden (under the PIN pad and the profile picker)
-                            com.lagradost.desktop.ui.shell.LockCover()
+                            // a profile with a PIN that nobody unlocked yet: its pages stay hidden (under the PIN pad and the profile picker).
+                            // TV mode draws the cover inside its shell, below the dialogs (TvShell); drawing it here as well would cover the PIN pad
+                            if (!com.lagradost.desktop.tv.TvMode.active) com.lagradost.desktop.ui.shell.LockCover()
                             // the page dims for a moment before a video page takes its place (see Navigator.go)
                             PlayerEntryDimOverlay()
                             // the native video player draws these in its controls window (this layer is behind the video then)
@@ -454,6 +455,30 @@ object NativeKeys {
             else -> return false
         }
         val fm = focusManager ?: return false
+        // TV mode: an extension dialog (Android views drawn by the runtime) moves the remote's focus among its fields, check boxes and buttons
+        if (com.lagradost.desktop.tv.TvMode.active) {
+            val androidDecor = com.lagradost.desktop.ui.AndroidViewFocus.topDialogDecor()
+            if (androidDecor != null) {
+                val d = when (direction) {
+                    androidx.compose.ui.focus.FocusDirection.Up -> 0
+                    androidx.compose.ui.focus.FocusDirection.Down -> 1
+                    androidx.compose.ui.focus.FocusDirection.Left -> 2
+                    else -> 3
+                }
+                if (com.lagradost.desktop.ui.AndroidViewFocus.move(androidDecor, d)) return true
+            }
+        }
+        // TV mode: the controls using the toolkit's focus (setup wizard, IPTV panel, dialogs) move by their real layout (ui.tv.TvFocus)
+        if (com.lagradost.desktop.tv.TvMode.active && com.lagradost.desktop.ui.tv.TvFocus.hasFocus()) {
+            val move = when (direction) {
+                androidx.compose.ui.focus.FocusDirection.Left -> com.lagradost.desktop.tv.TvMove.Left
+                androidx.compose.ui.focus.FocusDirection.Right -> com.lagradost.desktop.tv.TvMove.Right
+                androidx.compose.ui.focus.FocusDirection.Up -> com.lagradost.desktop.tv.TvMove.Up
+                else -> com.lagradost.desktop.tv.TvMove.Down
+            }
+            com.lagradost.desktop.ui.tv.TvFocus.move(move)
+            return true
+        }
         if (runCatching { fm.moveFocus(direction) }.getOrDefault(false)) return true
         // while a dialog is open, Compose's moveFocus above stays inside its focus group; skip the top-bar Tab-order walk
         if (Overlays.dialogs.isNotEmpty()) return true

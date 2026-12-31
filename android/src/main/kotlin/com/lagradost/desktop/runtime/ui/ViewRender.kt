@@ -473,8 +473,9 @@ private fun viewModifier(view: View): Modifier {
         m = m.hoverable(interaction).pointerInput(view) { detectAndroidTouches(view) }
     }
     if (visible && (view.isFocusable() || view.isClickable()) && view !is EditText) {
-        // touch mode: like Android, only focusableInTouchMode views take focus while using the mouse
-        val canFocus = !com.lagradost.desktop.runtime.TouchMode.inTouchMode || view.isFocusableInTouchMode()
+        // touch mode: like Android, only focusableInTouchMode views take focus while using the mouse; TV mode (a remote, never touch) can focus
+        // every control so buttons and check boxes of an extension's dialog are reachable
+        val canFocus = com.lagradost.desktop.runtime.TouchMode.forceKeyboard || !com.lagradost.desktop.runtime.TouchMode.inTouchMode || view.isFocusableInTouchMode()
         m = m.focusRequester(focusRequester)
             .focusProperties { this.canFocus = canFocus }
             .onFocusChanged { view.dispatchFocusChanged(it.isFocused) }

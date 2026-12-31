@@ -33,11 +33,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import androidx.core.content.edit
 import androidx.preference.PreferenceManager
 import com.lagradost.cloudstream3.APIHolder
@@ -87,7 +92,34 @@ private enum class Step(val title: String) { Welcome("Welcome"), Extensions("Add
 fun SetupScreen() {
     val c = Fluent.colors
     var step by remember { mutableStateOf(Step.Welcome) }
-    Box(Modifier.fillMaxSize().background(c.bg), contentAlignment = Alignment.Center) {
+    val tv = com.lagradost.desktop.tv.TvMode.active
+    val focusScope = remember { Any() }
+    val primaryFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val backFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val skipFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val primaryLabel = if (step == Step.Done) "Start watching" else "Next"
+    // TV mode: each step starts with the focus on its main button (Next / Start watching); Back goes to the previous step
+    LaunchedEffect(step, tv) {
+        if (!tv) return@LaunchedEffect
+        com.lagradost.desktop.ui.fluent.InputMode.keyboard = true
+        androidx.compose.runtime.withFrameNanos { }
+        runCatching { primaryFocus.requestFocus() }
+    }
+    val backKey: (androidx.compose.ui.input.key.KeyEvent) -> Boolean = { e ->
+        if (!tv || e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) false
+        else {
+            val raw = if (e.key == androidx.compose.ui.input.key.Key.Unknown) com.lagradost.desktop.tv.TvKeys.rawCode(e) else 0L
+            if (step.ordinal > 0 && com.lagradost.desktop.isTvDialogBack(true, e.key, raw, com.lagradost.desktop.ui.fluent.InputMode.textInputFocused)) {
+                step = Step.entries[step.ordinal - 1]
+                true
+            } else false
+        }
+    }
+    Box(
+        Modifier.fillMaxSize().background(c.bg).onPreviewKeyEvent { e -> backKey(e) },
+        contentAlignment = Alignment.Center,
+    ) {
+        androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvFocusScope provides focusScope) {
         Column(
             Modifier.widthIn(max = 760.dp).fillMaxWidth().fillMaxHeight(0.92f).padding(24.dp)
                 .fluentShadow(40.dp, RoundedCornerShape(FluentShapes.overlay)).background(c.layer, RoundedCornerShape(FluentShapes.overlay)).hairBorder(c.stroke, RoundedCornerShape(FluentShapes.overlay)),
@@ -108,13 +140,16 @@ fun SetupScreen() {
                     Step.Done -> DoneStep()
                 }
             }
-            Row(Modifier.fillMaxWidth().background(c.bgPane.copy(alpha = 0.6f)).padding(24.dp, 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (step != Step.Done) Button("Skip setup", { finish() }, kind = ButtonKind.Subtle)
-                Box(Modifier.weight(1f))
-                if (step.ordinal > 0) Button("Back", { step = Step.entries[step.ordinal - 1] })
-                if (step == Step.Done) Button("Start watching", { finish() }, kind = ButtonKind.Accent, icon = Icons.Play)
-                else Button("Next", { step = Step.entries[step.ordinal + 1] }, kind = ButtonKind.Accent)
+            androidx.compose.runtime.CompositionLocalProvider(com.lagradost.desktop.ui.tv.LocalTvFocusGroup provides com.lagradost.desktop.ui.tv.TvFocus.FOOTER) {
+                Row(Modifier.fillMaxWidth().background(c.bgPane.copy(alpha = 0.6f)).padding(24.dp, 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (step != Step.Done) Button("Skip setup", { finish() }, Modifier.focusRequester(skipFocus), kind = ButtonKind.Subtle)
+                    Box(Modifier.weight(1f))
+                    if (step.ordinal > 0) Button("Back", { step = Step.entries[step.ordinal - 1] }, Modifier.focusRequester(backFocus))
+                    if (step == Step.Done) Button(primaryLabel, { finish() }, Modifier.focusRequester(primaryFocus), kind = ButtonKind.Accent, icon = Icons.Play)
+                    else Button(primaryLabel, { step = Step.entries[step.ordinal + 1] }, Modifier.focusRequester(primaryFocus), kind = ButtonKind.Accent)
+                }
             }
+        }
         }
     }
 }
@@ -135,21 +170,49 @@ private fun WelcomeStep() {
     val prefs = remember { PreferenceManager.getDefaultSharedPreferences(ctx) }
     var selected by remember { mutableStateOf(prefs.getString(ctx.getString(R.string.locale_key), null) ?: "en") }
     var filter by remember { mutableStateOf("") }
+    val langs = appLanguages.filter { filter.isBlank() || it.first.contains(filter, true) || it.second.contains(filter, true) }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val rowFocus = remember { HashMap<String, androidx.compose.ui.focus.FocusRequester>() }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val tv = com.lagradost.desktop.tv.TvMode.active
+    // TV mode: Up from the footer buttons goes to the language list at the chosen language (not the bottom row of a list of sixty)
+    androidx.compose.runtime.DisposableEffect(tv) {
+        if (!tv) return@DisposableEffect onDispose {}
+        val hook: (com.lagradost.desktop.tv.TvMove) -> Boolean? = { dir ->
+            if (dir == com.lagradost.desktop.tv.TvMove.Up && com.lagradost.desktop.ui.tv.TvFocus.focusedGroup() == com.lagradost.desktop.ui.tv.TvFocus.FOOTER) {
+                val at = langs.indexOfFirst { it.second == selected }.coerceAtLeast(0)
+                scope.launch {
+                    // the chosen language at the top of the list, so the rows after it (Down) are visible too
+                    listState.scrollToItem(at)
+                    androidx.compose.runtime.withFrameNanos { }
+                    androidx.compose.runtime.withFrameNanos { }
+                    val fr = rowFocus[selected] ?: rowFocus[listState.layoutInfo.visibleItemsInfo.firstOrNull()?.key as? String]
+                    fr?.let { runCatching { it.requestFocus() } }
+                }
+                true
+            } else null
+        }
+        com.lagradost.desktop.ui.tv.TvFocus.moveOverride = hook
+        onDispose { if (com.lagradost.desktop.ui.tv.TvFocus.moveOverride === hook) com.lagradost.desktop.ui.tv.TvFocus.moveOverride = null }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         com.lagradost.desktop.ui.components.brandLogo()?.let { androidx.compose.foundation.Image(it, "CloudStream", Modifier.size(64.dp)) }
         FText("Welcome to CloudStream", style = Fluent.type.title.copy(fontSize = 34.sp, lineHeight = 42.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Black))
         FText("Stream movies, series and anime from the extensions you add. First, pick the language of the app.", color = c.textSecondary)
         TextBox(filter, { filter = it }, Modifier.fillMaxWidth(), placeholder = "Search languages", leadingIcon = Icons.Language)
-        val langs = appLanguages.filter { filter.isBlank() || it.first.contains(filter, true) || it.second.contains(filter, true) }
-        val listState = androidx.compose.foundation.lazy.rememberLazyListState()
         LaunchedEffect(Unit) { langs.indexOfFirst { it.second == selected }.takeIf { it > 2 }?.let { listState.scrollToItem(it - 2) } }
         LazyColumn(Modifier.weight(1f, fill = true).heightIn(max = 380.dp).scrollIndicator(listState, Fluent.colors.text.copy(alpha = 0.3f)), state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             items(langs, key = { it.second }) { (name, tag) ->
                 val source = rememberInteraction()
                 val hovered by source.collectIsHoveredAsState()
+                val rowRequester = remember(tag) { androidx.compose.ui.focus.FocusRequester() }
+                androidx.compose.runtime.DisposableEffect(tag) {
+                    rowFocus[tag] = rowRequester
+                    onDispose { if (rowFocus[tag] === rowRequester) rowFocus.remove(tag) }
+                }
                 val shape = RoundedCornerShape(com.lagradost.desktop.ui.fluent.FluentShapes.row)
                 Row(
-                    Modifier.fillMaxWidth().height(36.dp).clip(shape)
+                    Modifier.fillMaxWidth().height(36.dp).focusRequester(rowRequester).clip(shape)
                         .background(if (tag == selected) c.subtleHover else if (hovered) c.subtleHover else Color.Transparent, shape)
                         .fluentClickable(source, true, shape, Role.RadioButton) {
                             selected = tag

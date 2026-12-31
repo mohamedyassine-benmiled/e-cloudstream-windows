@@ -18,6 +18,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -46,8 +47,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * Settings > Stremio add-ons, TV playlists and torrents: the IPTV playlists, each a source of its own (see [IptvPlaylists]).
- * [initialFocus]: the first input of the form starts with the focus (TV mode); [startOnXtream]: which form is open first (TV opens on the
- * playlist address box it had before films and series were added; the Xtream chip switches to the login form).
+ * [initialFocus]: the first input of the form starts with the focus (TV mode); [startOnXtream]: which form is open first (the Xtream login
+ * form by default; the M3U chip switches to the playlist address box).
  */
 @Composable
 internal fun IptvCards(initialFocus: FocusRequester? = null, startOnXtream: Boolean = true) {
@@ -74,6 +75,16 @@ private fun AddPlaylistCard(initialFocus: FocusRequester?, startOnXtream: Boolea
     val c = Fluent.colors
     val scope = rememberCoroutineScope()
     val nameFocus = remember { FocusRequester() }
+    val signInFocus = remember { FocusRequester() }
+    val addFocus = remember { FocusRequester() }
+    fun focusAfter(busyFrame: FocusRequester, onDone: Boolean, fallback: FocusRequester?) {
+        if (!com.lagradost.desktop.tv.TvMode.active) return
+        scope.launch {
+            androidx.compose.runtime.withFrameNanos { }
+            if (onDone) { if (fallback == null || !runCatching { fallback.requestFocus() }.getOrDefault(false)) runCatching { busyFrame.requestFocus() } }
+            else runCatching { busyFrame.requestFocus() }
+        }
+    }
     var mode by remember { mutableStateOf(if (startOnXtream) AddMode.Xtream else AddMode.M3u) }
     var name by remember { mutableStateOf("") }
     var server by remember { mutableStateOf("") }
@@ -101,7 +112,11 @@ private fun AddPlaylistCard(initialFocus: FocusRequester?, startOnXtream: Boolea
                 // the cleared form disables the Sign in button that had the TV remote's focus: the first field takes it again, so the
                 // remote can move on to the new playlist's buttons
                 if (com.lagradost.desktop.tv.TvMode.active) scope.launch { androidx.compose.runtime.withFrameNanos { }; runCatching { nameFocus.requestFocus() } }
-            }.onFailure { note = reason(it) to false }
+            }.onFailure {
+                note = reason(it) to false
+                // busy disabled the Sign in button that had the remote's focus: it takes it again so a wrong password can be typed over
+                focusAfter(signInFocus, onDone = false, fallback = null)
+            }
         }
     }
 
@@ -113,8 +128,11 @@ private fun AddPlaylistCard(initialFocus: FocusRequester?, startOnXtream: Boolea
         scope.launch {
             val r = withContext(Dispatchers.IO) { IptvPlaylists.add(address, wanted) }
             busy = false
-            r.onSuccess { (p, n) -> text = ""; note = Tr.f("Added {0}: {1} channels. Pick it as the source on Home.", p.name, n) to true }
-                .onFailure { note = reason(it) to false }
+            r.onSuccess { (p, n) ->
+                text = ""; note = Tr.f("Added {0}: {1} channels. Pick it as the source on Home.", p.name, n) to true
+                // the cleared form disabled the Add button: the address box takes the focus again
+                focusAfter(addFocus, onDone = true, fallback = initialFocus)
+            }.onFailure { note = reason(it) to false; focusAfter(addFocus, onDone = false, fallback = null) }
         }
     }
 
@@ -156,15 +174,16 @@ private fun AddPlaylistCard(initialFocus: FocusRequester?, startOnXtream: Boolea
                 TextBox(user, { user = it }, Modifier.weight(1f), placeholder = "User name", leadingIcon = Icons.Person, enabled = !busy, onSubmit = ::signIn, height = 36.dp)
                 TextBox(pass, { pass = it }, Modifier.weight(1f), placeholder = "Password", leadingIcon = Icons.Lock, enabled = !busy, onSubmit = ::signIn, height = 36.dp, clearable = false, visualTransformation = passwordShown)
                 Button(if (showPass) "Hide" else "Show", { showPass = !showPass }, kind = ButtonKind.Subtle, icon = if (showPass) Icons.Hide else Icons.Eye, height = 36.dp, enabled = !busy)
-                Button(if (busy) "Signing in…" else "Sign in", ::signIn, kind = ButtonKind.Accent, icon = Icons.Check, height = 36.dp, enabled = !busy && server.isNotBlank() && user.isNotBlank() && pass.isNotEmpty())
+                Button(if (busy) "Signing in…" else "Sign in", ::signIn, Modifier.focusRequester(signInFocus), kind = ButtonKind.Accent, icon = Icons.Check, height = 36.dp, enabled = !busy && server.isNotBlank() && user.isNotBlank() && pass.isNotEmpty())
             }
             if (insecure) FText(UNENCRYPTED, style = Fluent.type.caption, color = c.caution, maxLines = 3)
         } else {
             FText("Paste an M3U playlist address. Its channels become a source with a TV guide.", style = Fluent.type.caption, color = c.textSecondary, maxLines = 3)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextBox(text, { text = it }, Modifier.weight(1f), placeholder = "https://…/playlist.m3u", leadingIcon = Icons.Link, enabled = !busy, focusRequester = initialFocus, onSubmit = { add(text) }, height = 36.dp)
-                Button(if (busy) "Adding…" else "Add", { add(text) }, kind = ButtonKind.Accent, icon = Icons.Add, height = 36.dp, enabled = !busy && text.isNotBlank())
-                Button("File…", { pickFile() }, icon = Icons.Folder, height = 36.dp, enabled = !busy)
+                Button(if (busy) "Adding…" else "Add", { add(text) }, Modifier.focusRequester(addFocus), kind = ButtonKind.Accent, icon = Icons.Add, height = 36.dp, enabled = !busy && text.isNotBlank())
+                // a file picker is a desktop window of its own: no use on a TV with a remote
+                if (!com.lagradost.desktop.tv.TvMode.active) Button("File…", { pickFile() }, icon = Icons.Folder, height = 36.dp, enabled = !busy)
             }
         }
         note?.let { (message, ok) -> FText(message, style = Fluent.type.caption, color = if (ok) c.success else c.critical, maxLines = 4, translate = false) }

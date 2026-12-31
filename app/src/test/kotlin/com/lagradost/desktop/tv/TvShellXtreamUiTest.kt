@@ -602,21 +602,14 @@ class TvShellXtreamUiTest {
         press(Key.Enter)
         flushEdt()
         frames(3)
-        waitFor { compose.onAllNodesWithTag("tv-iptv-back").fetchSemanticsNodes().isNotEmpty() && InputMode.textInputFocused }
+        waitFor { compose.onAllNodesWithTag("tv-iptv-back").fetchSemanticsNodes().isNotEmpty() && InputMode.textInputFocused && focusedFieldIndex() == 1 }
 
-        // the panel opens on the M3U address box; Up reaches the mode chips, Left the Xtream login chip, OK opens the Xtream form
-        press(Key.DirectionUp)
-        var guard = 0
-        while (!focusedText().contains("Xtream login") && guard++ < 4) press(Key.DirectionLeft)
-        assertTrue(focusedText().contains("Xtream login"), "the Xtream login chip must be reachable from the address box: '${focusedText()}'")
-        press(Key.Enter)
-        flushEdt()
-        frames(3)
+        // the panel opens on the Xtream login form (not M3U), its Server box focused
         waitFor { textFieldNodes().size == 4 }
         assertTrue(hasText("Sign in") && hasText("Show"))
+        waitFor { InputMode.textInputFocused && focusedFieldIndex() == 1 }
 
-        // to the Server box (the fields are, in order: Name, Server, User name, Password)
-        press(Key.DirectionDown)
+        // the fields are, in order: Name, Server, User name, Password; the Server box has the focus
         moveToField(1)
 
         // server address with the on-screen keyboard
@@ -664,6 +657,7 @@ class TvShellXtreamUiTest {
         assertEquals(bullet.repeat(pass.length), fieldValues()[3], "the password box shows one dot per character while masked")
 
         // Show: Right reaches the Show button; OK turns it into Hide and the keyboard then shows the password
+        var guard = 0
         press(Key.DirectionRight)
         assertTrue(focusedText().contains("Show"), "Right from the Password box must reach the Show button; focused '${focusedText()}'")
         press(Key.Enter)

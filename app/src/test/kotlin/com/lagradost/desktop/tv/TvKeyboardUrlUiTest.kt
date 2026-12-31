@@ -127,8 +127,9 @@ class TvKeyboardUrlUiTest {
         compose.waitForIdle()
     }
 
+    /** The text in the focused box (the Xtream form opens on its Server box, which is the second of its four boxes) */
     private fun boxText(): String =
-        compose.onAllNodes(androidx.compose.ui.test.hasSetTextAction()).fetchSemanticsNodes()
+        compose.onAllNodes(isFocused()).fetchSemanticsNodes()
             .firstNotNullOfOrNull { it.config.getOrNull(SemanticsProperties.EditableText)?.text }.orEmpty()
 
     /** The keys of the letter page to type [wanted] from where the cursor is now (it starts on 'q', row 1 column 0) */
@@ -166,8 +167,8 @@ class TvKeyboardUrlUiTest {
     @Test
     fun theRemoteTypesAServerUrlOnTheKeyboardAndDoneCancelAndBackCloseIt() {
         start()
-        // the address box of the playlist form takes the real focus first
-        assertTrue(InputMode.textInputFocused, "the playlist address box must have the focus first")
+        // the TV IPTV page opens on the Xtream login form: its Server box takes the real focus first
+        assertTrue(InputMode.textInputFocused, "the Server box of the Xtream login form must have the focus first")
 
         // OK opens the on-screen keyboard over the page
         press(Key.Enter)

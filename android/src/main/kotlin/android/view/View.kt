@@ -1153,12 +1153,12 @@ open class View : Drawable.Callback {
 
     fun requestFocus(): Boolean = requestFocus(FOCUS_DOWN)
     fun requestFocus(direction: Int): Boolean = requestFocus(direction, null)
-    open fun isInTouchMode(): Boolean = com.lagradost.desktop.runtime.TouchMode.inTouchMode
+    open fun isInTouchMode(): Boolean = com.lagradost.desktop.runtime.TouchMode.inTouchMode && !com.lagradost.desktop.runtime.TouchMode.forceKeyboard
 
     open fun requestFocus(direction: Int, previouslyFocusedRect: Rect?): Boolean {
         if (!isFocusable() && !mFocusableInTouchMode && this !is ViewGroup) return false
-        // Android: in touch mode only focusableInTouchMode views can take focus
-        if (this !is ViewGroup && isInTouchMode() && !mFocusableInTouchMode) return false
+        // Android: in touch mode only focusableInTouchMode views can take focus (TV mode is never in touch mode)
+        if (this !is ViewGroup && isInTouchMode() && !mFocusableInTouchMode && !com.lagradost.desktop.runtime.TouchMode.forceKeyboard) return false
         focusRequest.intValue++
         return true
     }
