@@ -1,8 +1,9 @@
-name: e-cloudstream Windows build
+name: e-cloudstream Windows and Linux build
 
 # Test build for the experimental native-resume fork: runs the resume unit
-# tests and produces a portable ZIP, MSI and Inno Setup installer. These are
-# unsigned test packages published as an unofficial Eimon prerelease.
+# tests, produces a portable ZIP, MSI and Inno Setup installer on Windows and the
+# Linux packages on Ubuntu, and publishes both together as an unofficial, unsigned
+# Eimon prerelease (nothing is published when a test or either build fails).
 
 on:
   push:
@@ -69,13 +70,6 @@ jobs:
           & $iscc "/DAppVersion=$ver" "tools\installer\cloudstream.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
 
-      - name: Write artifact checksums
-        shell: pwsh
-        run: |
-          $files = Get-ChildItem dist/release/* -File | Where-Object { $_.Extension -in '.zip', '.msi', '.exe' }
-          if ($files.Count -ne 3) { throw "Expected portable ZIP, MSI and setup EXE" }
-          $files | ForEach-Object { "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() )  $($_.Name)" } | Set-Content dist/release/SHA256SUMS.txt
-
       - name: Upload portable ZIP
         uses: actions/upload-artifact@v4
         with:
@@ -90,7 +84,6 @@ jobs:
           path: |
             dist/release/*.msi
             dist/release/*-setup.exe
-            dist/release/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Upload test reports
@@ -103,30 +96,66 @@ jobs:
             android/build/reports/tests/
             library/build/reports/tests/
 
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools rpm xz-utils curl
+
+      - name: Build Linux packages
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:linuxPackages -PrequireRpm=true --no-daemon
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudStream-Linux-NativeTest-Packages
+          path: dist/release/*-linux-x64.*
+          if-no-files-found: error
+
+  publish:
+    needs: [build-and-test, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: CloudStream-*-NativeTest-*
+          path: packages
+          merge-multiple: true
+
       - name: Publish Eimon GitHub prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: pwsh
         run: |
-          $ver = (Select-String -Path "app/build.gradle.kts" -Pattern 'val desktopVersion = "([^"]+)"').Matches.Groups[1].Value
-          if (-not $ver) { throw "Desktop version not found" }
-          $tag = "v$ver.$env:GITHUB_RUN_NUMBER"
-          @'
-          e-cloudstream — an independent, unofficial CloudStream/cs3d fork directed by @mohamedyassine-benmiled.
-
-          New in 1.0.8: touch double-tap seeking on the video (left half -10 seconds, right half +10 seconds), retaining mouse double-click fullscreen. Touch singles still toggle playback after the double-tap interval. Windows WebView cookies are refreshed on Android API reads, encrypted flushing is functional, incomplete/stale snapshots are rejected, and live browser-default user agents are reported where available. Live AniKoto session retention and physical touchscreen acceptance still need user testing; these are not claims that server-side sign-outs are proven fixed.
-
-          Includes upstream main through b9085f8 (upstream 1.0.7), preserving e-cloudstream branding, fork-owned updates and account/cloud capabilities. Android and extension sources/binaries are not changed by this Windows release. Existing installed data paths and upgrade identities remain unchanged.
-
-          Cloud title progress and native Watching – New Episodes require an extension advertising the corresponding host capabilities. The series page projects the saved account position, treats earlier same-season/same-edition episodes as watched, and uses the existing spoiler toggle without importing cloud records into local history. New Episodes opens the newest eligible episode in the saved audio edition at zero after fresh validation. Stock/older hosts and older extension adapters retain their fallback behaviour.
-
-          Windows touchscreen support: vertical page/list swipes, horizontal poster-shelf swipes, tap-versus-drag handling, and touch-aware player controls. Settings → Appearance → Touchscreen swipes offers Auto / On / Off; On is a fallback for drivers without touch-source detection and also enables mouse drag-to-scroll. Maximized window controls and the navigation dock remain accessible during touch use. Single-finger support; physical touchscreen acceptance testing remains necessary.
-
-          Account Continue Watching is an ordinary row inside its owning provider when an extension advertises the required capabilities, retaining progress/remaining time, pagination and native episode/timestamp resume. Other extensions are unchanged, and no extension update is needed for row placement.
-
-          Includes unsigned setup EXE, MSI and portable ZIP, with the experimental native account-resume bridge enabled. The app is named e-cloudstream; versions no longer use the -eimon suffix. Existing data folders, launcher and upgrade identity are retained. Older builds may need this setup downloaded manually after the repository rename. Check SHA256SUMS.txt before installation.
-          '@ | Set-Content release-notes.md -Encoding utf8
-          $assets = @(Get-ChildItem dist/release -File | Where-Object { $_.Extension -in '.exe', '.msi', '.zip' -or $_.Name -eq 'SHA256SUMS.txt' } | ForEach-Object { $_.FullName })
-          if ($assets.Count -ne 4) { throw "Expected EXE, MSI, ZIP and checksums" }
-          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "e-cloudstream $ver (build $env:GITHUB_RUN_NUMBER)" --notes-file release-notes.md --prerelease
-          if ($LASTEXITCODE -ne 0) { throw "GitHub release publication failed" }
+          set -euo pipefail
+          ver=$(sed -n 's/^val desktopVersion = "\([^"]*\)".*/\1/p' app/build.gradle.kts)
+          test -n "$ver"
+          mapfile -t files < <(find packages -type f \( -name '*.zip' -o -name '*.msi' -o -name '*.exe' -o -name '*-linux-x64.*' \) | sort)
+          printf '%s\n' "${files[@]}"
+          if [ "${#files[@]}" -ne 8 ]; then echo "Expected 3 Windows and 5 Linux packages" >&2; exit 1; fi
+          (for f in "${files[@]}"; do (cd "$(dirname "$f")" && sha256sum "$(basename "$f")"); done) > SHA256SUMS.txt
+          gh release create "v$ver.$GITHUB_RUN_NUMBER" "${files[@]}" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "e-cloudstream $ver (build $GITHUB_RUN_NUMBER)" \
+            --notes-file .github/release-notes.md --prerelease
