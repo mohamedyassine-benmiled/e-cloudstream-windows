@@ -532,6 +532,10 @@ class TvUiRenderTest {
                     }
                 }
                 showEditLogin(syntheticXtream)
+                // Overlays.show posts the dialog to the EDT; let it arrive before the off-screen
+                // scene (rendered on the test worker) starts observing the dialog state.
+                java.awt.EventQueue.invokeAndWait { }
+                assertTrue(Overlays.dialogs.any { it.title == "Edit login" }, "the edit-login dialog is present")
                 both("iptv-edit-password-v4") {
                     CompositionLocalProvider(LocalTvPageActive provides true) {
                         Box(Modifier.fillMaxSize()) {

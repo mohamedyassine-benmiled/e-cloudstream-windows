@@ -3,6 +3,7 @@ package com.lagradost.desktop.platform
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.graphics.Color
 import com.lagradost.desktop.DesktopPlatform
 import com.sun.jna.Library
@@ -108,7 +109,9 @@ object WinTheme {
         cachedAccent = accent
         if (lastSnapshot != snapshot) {
             lastSnapshot = snapshot
-            systemRevision++
+            // refreshIfChanged runs on Dispatchers.IO (and from WM_SETTINGCHANGE); apply the
+            // Compose state change in its own snapshot so the observer stays on its owner thread.
+            Snapshot.withMutableSnapshot { systemRevision++ }
         }
     }
 

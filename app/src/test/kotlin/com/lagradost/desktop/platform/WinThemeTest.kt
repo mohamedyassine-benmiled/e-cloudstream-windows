@@ -1,7 +1,12 @@
 package com.lagradost.desktop.platform
 
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.graphics.Color
 import com.lagradost.desktop.ui.fluent.FluentFonts
+import com.lagradost.desktop.ui.fluent.FluentTheme
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -76,6 +81,35 @@ class WinThemeTest {
         WinTheme.refreshIfChanged()
         assertEquals(2, WinTheme.systemRevision)
         assertEquals(customAccent.base, WinTheme.cachedSystemAccent.base)
+    }
+
+    @Test
+    fun aBackgroundThemeChangeDoesNotTouchTheComposeOwnerFromTheIoThread() {
+        WinTheme.isWindowsForTest = true
+        // Light Windows theme differs from the cached default: the app's own FluentTheme effect
+        // performs the refresh on Dispatchers.IO and bumps the revision from there.
+        WinTheme.darkReaderForTest = { false }
+        WinTheme.accentReaderForTest = { AccentPalette.Default }
+        val observed = CountDownLatch(1)
+        val scene = ImageComposeScene(64, 64) {
+            FluentTheme {
+                val revision = WinTheme.systemRevision
+                SideEffect { if (revision > 0) observed.countDown() }
+            }
+        }
+        try {
+            scene.render(0)
+            var nanos = 20_000_000L
+            while (!observed.await(10, TimeUnit.MILLISECONDS)) {
+                check(nanos < 2_000_000_000L) { "the theme change never reached the composition" }
+                scene.render(nanos)
+                nanos += 20_000_000L
+            }
+            assertEquals(1, WinTheme.systemRevision)
+            scene.render(nanos)
+        } finally {
+            scene.close()
+        }
     }
 
     @Test
