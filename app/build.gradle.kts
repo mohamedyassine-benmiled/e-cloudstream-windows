@@ -1728,6 +1728,32 @@ fun linuxTvDesktopEntry(execLine: String, iconName: String): String = buildStrin
     append("StartupWMClass=CloudStream\n")
 }
 
+/**
+ * Every way the Linux app starts carries --add-opens=java.desktop/java.awt.event=ALL-UNNAMED: the TV remote's raw X11 key codes are read
+ * from java.awt.event.KeyEvent. jpackage-style images keep their options in lib/app/<name>.cfg; Compose's Linux image starts the runtime
+ * through bin/CloudStream (a shell script), where JAVA_TOOL_OPTIONS (read by every java launcher) is exported before anything else runs.
+ */
+fun patchLinuxLauncherOptions(root: File) {
+    val option = "--add-opens=java.desktop/java.awt.event=ALL-UNNAMED"
+    File(root, "lib/app").listFiles { f -> f.isFile && f.name.endsWith(".cfg") }.orEmpty().forEach { cfg ->
+        val text = cfg.readText()
+        if (!text.contains(option)) {
+            val sep = if (text.isEmpty() || text.endsWith("\n")) "" else "\n"
+            cfg.writeText(text + sep + "java-options=$option\n")
+        }
+    }
+    val launcher = File(root, "bin/CloudStream")
+    if (launcher.isFile) {
+        val text = launcher.readText()
+        if (text.startsWith("#!") && !text.contains(option)) {
+            val lines = text.lines().toMutableList()
+            lines.add(1, "JAVA_TOOL_OPTIONS=\"\${'$'}{JAVA_TOOL_OPTIONS:+${'$'}JAVA_TOOL_OPTIONS }$option\"; export JAVA_TOOL_OPTIONS")
+            launcher.writeText(lines.joinToString("\n"))
+            launcher.setExecutable(true, false)
+        }
+    }
+}
+
 fun fixLinuxImagePermissions(root: File) {
     runLinuxCmd("chmod", "-R", "u=rwX,go=rX", root.absolutePath)
     File(root, "bin").listFiles()?.forEach { if (it.isFile) it.setExecutable(true, false) }
@@ -1759,6 +1785,7 @@ tasks.register("linuxImage") {
         license.asFile.copyTo(File(root, "LICENSE"), overwrite = true)
         File(root, "README-LINUX.txt").writeText(readme.asFile.readText().replace("\r\n", "\n"))
         File(root, "install-desktop-entry.sh").writeText(desktopScript.asFile.readText().replace("\r\n", "\n"))
+        patchLinuxLauncherOptions(root)
         compressLinuxRuntime(root)
         fixLinuxImagePermissions(root)
         println("linuxImage: ${root.absolutePath}")
@@ -1899,6 +1926,8 @@ tasks.register("linuxAppImage") {
                 """
                 #!/bin/sh
                 set -e
+                JAVA_TOOL_OPTIONS="${dl}{JAVA_TOOL_OPTIONS:+${dl}JAVA_TOOL_OPTIONS }--add-opens=java.desktop/java.awt.event=ALL-UNNAMED"
+                export JAVA_TOOL_OPTIONS
                 HERE="${dl}(dirname "${dl}(readlink -f "${dl}0")")"
                 exec "${dl}HERE/usr/opt/cloudstream/bin/CloudStream" "${dl}@"
                 """.trimIndent() + "\n",

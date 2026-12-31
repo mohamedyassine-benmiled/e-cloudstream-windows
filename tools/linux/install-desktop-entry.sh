@@ -11,7 +11,7 @@ cat > "$apps/cloudstream.desktop" <<EOF
 Type=Application
 Name=CloudStream
 Comment=Watch films, series and live TV through extensions
-Exec="$dir/bin/CloudStream" %u
+Exec=env JAVA_TOOL_OPTIONS=--add-opens=java.desktop/java.awt.event=ALL-UNNAMED "$dir/bin/CloudStream" %u
 Icon=$icon
 Terminal=false
 Categories=AudioVideo;Video;Player;
@@ -24,7 +24,7 @@ Type=Application
 Name=CloudStream TV
 GenericName=TV media player
 Comment=Watch films, series and live TV with a remote
-Exec="$dir/bin/CloudStream" --tv
+Exec=env JAVA_TOOL_OPTIONS=--add-opens=java.desktop/java.awt.event=ALL-UNNAMED "$dir/bin/CloudStream" --tv
 Icon=$icon
 Terminal=false
 Categories=AudioVideo;Video;Player;TV;
