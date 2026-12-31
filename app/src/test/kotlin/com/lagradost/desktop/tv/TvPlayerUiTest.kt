@@ -382,6 +382,8 @@ class TvPlayerUiTest {
         press(Key.Enter)
         assertEquals(listOf("skip"), host.log)
         assertNull(host.activeStamp)
+        assertEquals("playpause", ui.cursor.item, "after Skip the cursor goes to Play/Pause, not to the button that took Skip's place (Back 10 s)")
+        assertTrue(ui.buttons.none { it == com.lagradost.desktop.tv.TvPlayerButton.Skip }, "the Skip button is gone from the bar after skipping")
         advance(6_000)
         frames(2)
 

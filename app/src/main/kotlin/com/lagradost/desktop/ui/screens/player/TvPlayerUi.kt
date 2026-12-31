@@ -282,7 +282,9 @@ internal class TvPlayerUi(val host: TvPlayerHost, private val scope: CoroutineSc
         menuButtonOf = null
         when (b) {
             TvPlayerButton.PlayPause -> runCmd(TvPlayerCmd.TogglePlay, false)
-            TvPlayerButton.Skip -> if (host.activeStamp != null) host.skipStamp()
+            // after skipping, the Skip button is gone from the bar: the cursor goes to Play/Pause instead of being left on the button that
+            // took its place (Back 10 s)
+            TvPlayerButton.Skip -> if (host.activeStamp != null) { host.skipStamp(); showBar(TvPlayerButton.PlayPause.id) }
             TvPlayerButton.Rewind -> host.seekBy(-10_000)
             TvPlayerButton.Forward -> host.seekBy(10_000)
             TvPlayerButton.Next -> runCmd(TvPlayerCmd.NextEpisode, false)
