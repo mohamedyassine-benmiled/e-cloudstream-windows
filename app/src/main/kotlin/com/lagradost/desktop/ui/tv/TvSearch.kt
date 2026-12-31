@@ -154,6 +154,7 @@ internal fun TvSearch(route: Route.Search) {
     val openKeyboard: (String) -> Unit = { initial ->
         TvOverlays.keyboard(
             title = "Search", initial = initial, hint = "Titles, genres, people…", doneLabel = "Search",
+            action = "search",
             onChange = { query = it },
             onDone = { text ->
                 query = text

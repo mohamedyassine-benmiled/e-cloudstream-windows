@@ -79,6 +79,9 @@ class TvKeyboardModel(initial: String = "") {
     /** A character from a real keyboard */
     fun type(hardware: String) { text += hardware }
 
+    /** Replaces the whole text at once: the phone's keyboard typed it on the bridge (shown the same way as remote typing) */
+    fun replace(next: String) { text = next }
+
     /** The Delete key of a real keyboard */
     fun backspace() { if (text.isNotEmpty()) text = text.dropLast(1) }
 

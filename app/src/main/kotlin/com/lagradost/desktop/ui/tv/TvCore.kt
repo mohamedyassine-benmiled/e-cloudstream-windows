@@ -32,13 +32,16 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import com.lagradost.desktop.tv.TvCursor
 import com.lagradost.desktop.tv.TvInput
 import com.lagradost.desktop.tv.TvKeyboardKeys
+import com.lagradost.desktop.tv.TvPhoneBridge
 import com.lagradost.desktop.tv.TvKeyboardModel
 import com.lagradost.desktop.tv.TvKey
 import com.lagradost.desktop.tv.TvLayer
@@ -379,6 +383,8 @@ sealed class TvOverlay {
     class Keyboard(
         override val title: String, val initial: String, val hint: String? = null, val password: Boolean = false,
         val doneLabel: String = "Done", val onChange: ((String) -> Unit)? = null, val onDone: (String) -> Unit, val onCancel: () -> Unit = {},
+        /** The IME action the phone typing bridge shows for this field: "search", "done" or "next" */
+        val action: String = "done",
     ) : TvOverlay()
 }
 
@@ -396,8 +402,8 @@ object TvOverlays {
         current = TvOverlay.Confirm(title, text, confirmLabel, cancelLabel, onConfirm, onCancel)
     }
 
-    fun keyboard(title: String, initial: String, hint: String? = null, password: Boolean = false, doneLabel: String = "Done", onChange: ((String) -> Unit)? = null, onDone: (String) -> Unit, onCancel: () -> Unit = {}) {
-        current = TvOverlay.Keyboard(title, initial, hint, password, doneLabel, onChange, onDone, onCancel)
+    fun keyboard(title: String, initial: String, hint: String? = null, password: Boolean = false, doneLabel: String = "Done", onChange: ((String) -> Unit)? = null, onDone: (String) -> Unit, onCancel: () -> Unit = {}, action: String = "done") {
+        current = TvOverlay.Keyboard(title, initial, hint, password, doneLabel, onChange, onDone, onCancel, action)
     }
 
     /** Picks an entry: the menu closes first, so the action may open the next one (a keyboard, another menu) */
@@ -553,7 +559,7 @@ private fun TvConfirmOverlay(o: TvOverlay.Confirm) {
 private fun TvKeyboardOverlay(o: TvOverlay.Keyboard) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
         TvKeyboardPanel(
-            title = o.title, initial = o.initial, hint = o.hint, password = o.password, doneLabel = o.doneLabel,
+            title = o.title, initial = o.initial, hint = o.hint, password = o.password, doneLabel = o.doneLabel, action = o.action,
             onChange = o.onChange, onDone = o.onDone, onCancel = o.onCancel,
         )
     }
@@ -563,6 +569,11 @@ private fun TvKeyboardOverlay(o: TvOverlay.Keyboard) {
  * The on-screen keyboard of TV mode: the text being typed and a grid of keys the remote moves on, while a real keyboard types into it too.
  * A password field shows one dot per character ([password]); the symbols page (the "#+=" key) has the punctuation of a server URL. It shows
  * with [TvOverlays.keyboard] over the page, or inside a page as part of it.
+ *
+ * While it is open it is the field of the phone typing bridge (TV mode on Linux, when the bridge runs; [TvPhoneBridge]): the phone's
+ * keyboard types the whole text at once, shown here the same way as remote typing (passwords masked), its Done/Search does what the Done key
+ * does, and what the remote types goes back to the phone. The remote's keys keep working while the phone types. The hint that one can type
+ * on the phone shows only while the bridge is connected.
  */
 @Composable
 internal fun TvKeyboardPanel(
@@ -575,18 +586,53 @@ internal fun TvKeyboardPanel(
     onChange: ((String) -> Unit)? = null,
     onDone: (String) -> Unit,
     onCancel: () -> Unit,
+    /** The IME action the phone typing bridge shows for this field: "search", "done" or "next" */
+    action: String = "done",
 ) {
     val c = Fluent.colors
     val model = remember { TvKeyboardModel(initial) }
     var revision by remember { mutableStateOf(0) }
     val cursor = remember { TvCursor() }
     val lines = remember(revision) { model.lines() }
-    fun changed() { revision++; onChange?.invoke(model.text) }
+    val token = remember { Any() }
+    val alive = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
+    val currentOnChange = rememberUpdatedState(onChange)
+    val currentOnDone = rememberUpdatedState(onDone)
+    val currentOnCancel = rememberUpdatedState(onCancel)
+    fun changed() {
+        revision++
+        currentOnChange.value?.invoke(model.text)
+        TvPhoneBridge.updateValue(token, model.text)
+    }
     fun finish(done: Boolean) {
+        if (!alive.compareAndSet(true, false)) return
         val text = model.text
+        // the bridge hears first that the field is gone (before onDone may open the next keyboard)
+        TvPhoneBridge.blur(token)
         // a keyboard that was opened as an overlay closes itself first, then the caller gets its text (or its cancel)
         if (TvOverlays.current is TvOverlay.Keyboard) TvOverlays.current = null
-        if (done) onDone(text) else onCancel()
+        if (done) currentOnDone.value(text) else currentOnCancel.value()
+    }
+    DisposableEffect(token) {
+        alive.set(true)
+        TvPhoneBridge.focus(
+            token, label = title, value = model.text, password = password, action = action,
+            onText = { text ->
+                // on the UI thread while this keyboard is the bridge's field: the phone typed the whole text
+                if (alive.get()) {
+                    model.replace(text)
+                    revision++
+                    currentOnChange.value?.invoke(model.text)
+                    // the bridge already knows this text; updateValue ignores the same text (nothing is echoed back to the phone)
+                    TvPhoneBridge.updateValue(token, model.text)
+                }
+            },
+            onAction = { if (alive.get()) finish(true) },
+        )
+        onDispose {
+            alive.set(false)
+            TvPhoneBridge.blur(token)
+        }
     }
     fun type(key: String) {
         when (key) {
@@ -624,6 +670,14 @@ internal fun TvKeyboardPanel(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TvText(title, size = 18f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
+            val bridgeConnected by TvPhoneBridge.connected.collectAsState()
+            if (bridgeConnected) {
+                TvText(
+                    "You can type on your phone", size = 11f, color = c.accent, weight = FontWeight.SemiBold, maxLines = 1, softWrap = false,
+                    modifier = Modifier.testTag("tv-keyboard-phone"),
+                )
+                Spacer(Modifier.width(10.dp))
+            }
             TvText(if (password) "Hidden while you type" else "Type here or on a keyboard", size = 11f, color = c.textTertiary, maxLines = 1, softWrap = false)
         }
         val shown = model.display(password)

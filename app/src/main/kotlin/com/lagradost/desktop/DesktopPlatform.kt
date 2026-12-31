@@ -21,6 +21,9 @@ object DesktopPlatform {
         get() = isWindowsOverrideForTest ?: osIsWindows
     val isMac = System.getProperty("os.name").lowercase(Locale.ROOT).contains("mac")
 
+    /** Linux (the phone typing bridge's socket exists only there; see gtv-remote-bridge) */
+    val isLinux: Boolean get() = !isWindows && !isMac
+
     /** Validates and normalizes an http/https URI string, returning null if invalid. */
     internal fun parseHttpUri(url: String): URI? {
         if (url.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
