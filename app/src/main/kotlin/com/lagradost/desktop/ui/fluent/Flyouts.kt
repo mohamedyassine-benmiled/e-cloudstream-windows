@@ -535,7 +535,7 @@ object Overlays {
         val body: @Composable (dismiss: () -> Unit) -> Unit,
     )
 
-    private val DESTRUCTIVE = listOf("remove", "clear", "reset", "erase", "delete", "cancel", "uninstall", "sign out", "log out", "restart", "stop")
+    private val DESTRUCTIVE = listOf("remove", "clear", "reset", "erase", "delete", "cancel", "uninstall", "sign out", "log out", "restart", "stop", "close and switch")
 
     internal fun isDestructive(label: String?): Boolean =
         label?.lowercase()?.let { text -> DESTRUCTIVE.any { it in text } } == true

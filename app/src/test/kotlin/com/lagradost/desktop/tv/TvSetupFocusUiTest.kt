@@ -145,6 +145,25 @@ class TvSetupFocusUiTest {
         }
     }
 
+    /** Holds OK longer than a tap (down, a wait, release) on whatever control has the real Compose focus */
+    private fun holdOk() {
+        compose.waitForIdle()
+        clock += 400
+        var focused = compose.onAllNodes(isFocused()).fetchSemanticsNodes()
+        if (focused.isEmpty()) {
+            compose.runOnIdle { runCatching { catcher.requestFocus() } }
+            compose.waitForIdle()
+        }
+        val target = if (compose.onAllNodes(isFocused()).fetchSemanticsNodes().isNotEmpty()) compose.onNode(isFocused()) else compose.onNodeWithTag("tv-setup-catcher")
+        target.performKeyInput { keyDown(Key.Enter) }
+        clock += 500
+        frames(1)
+        focused = compose.onAllNodes(isFocused()).fetchSemanticsNodes()
+        if (focused.isNotEmpty()) compose.onNode(isFocused()).performKeyInput { keyUp(Key.Enter) }
+        EventQueue.invokeAndWait { }
+        frames(3)
+    }
+
     private fun focusedText(): String {
         val nodes = compose.onAllNodes(isFocused()).fetchSemanticsNodes()
         return nodes.firstNotNullOfOrNull { it.config.getOrNull(SemanticsProperties.Text)?.joinToString("") { t -> t.text } }.orEmpty()
@@ -153,6 +172,21 @@ class TvSetupFocusUiTest {
     private fun hasText(text: String): Boolean = runCatching { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
 
     private val locales = listOf("en", "fr", "de", "es", "it", "pt", "ar", "ja", "ko", "ru")
+
+    @Test
+    fun aHeldOkOnNextAndSkipSetupActsOnceWithoutBecomingAMenuKey() {
+        start()
+        assertTrue(focusedText().contains("Next"), "step 1 opens with Next focused, was '${focusedText()}'")
+        // a held OK on Next advances exactly one step (also it must be a plain OK on a setup control, never a Menu key)
+        holdOk()
+        assertTrue(hasText("Add extensions"), "a held OK on Next moves to Add extensions, not further")
+        assertTrue(focusedText().contains("Next"), "step 2 opens with Next focused, was '${focusedText()}'")
+        // step 2 footer: Left from Next reaches Back, Left again Skip setup
+        press(Key.DirectionLeft, 2)
+        assertTrue(focusedText().contains("Skip setup"), "Left x2 from Next must focus Skip setup, was '${focusedText()}'")
+        holdOk()
+        assertTrue(Navigator.current.route is Route.Home, "a held OK on Skip setup finishes the wizard and goes Home, was ${Navigator.current.route}")
+    }
 
     @Test
     @OptIn(InternalComposeUiApi::class)

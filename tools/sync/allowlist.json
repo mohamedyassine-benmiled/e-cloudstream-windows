@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "entrypoint": "src/launcher.mjs",
+  "notes": "Exact runtime closure of src/launcher.mjs from the private e-cloudstream-sync repository. Tests, docs, Docker/Compose files, .env, server data, certificates, databases, web/, healthcheck.mjs, server.mjs, and owner.mjs are deliberately excluded.",
+  "files": [
+    "package.json",
+    "src/client.mjs",
+    "src/connect.mjs",
+    "src/crypto.mjs",
+    "src/launcher.mjs",
+    "src/merge.mjs",
+    "src/pairing.mjs",
+    "src/prefs.mjs",
+    "src/profile.mjs",
+    "src/types.mjs"
+  ],
+  "forbiddenLiterals": [
+    "192.168.",
+    "C:\\Users",
+    "I:\\"
+  ]
+}

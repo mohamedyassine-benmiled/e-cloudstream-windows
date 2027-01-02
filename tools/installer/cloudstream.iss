@@ -89,9 +89,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
 
 [InstallDelete]
-; remove previous program and runtime files on in-place upgrades so stale jars are never left behind (settings live in %APPDATA%\CloudStream)
+; remove previous program, runtime and bundled E-Cloudstream Sync files on in-place upgrades so stale files are never left behind (settings and E-Cloudstream Sync data live outside {app})
 Type: filesandordirs; Name: "{app}\app"
 Type: filesandordirs; Name: "{app}\runtime"
+Type: filesandordirs; Name: "{app}\eimon-sync"
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -106,9 +107,10 @@ Name: "{autodesktop}\{#ShortcutName}"; Filename: "{app}\{#AppExe}"; Tasks: deskt
 Filename: "{app}\{#AppExe}"; Description: "Start e-cloudstream"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; only the program: the settings live in %APPDATA%\CloudStream and are not touched
+; only the program: the settings live in %APPDATA%\CloudStream and E-Cloudstream Sync data in %LOCALAPPDATA%\EimonSync; neither is touched
 Type: filesandordirs; Name: "{app}\app"
 Type: filesandordirs; Name: "{app}\runtime"
+Type: filesandordirs; Name: "{app}\eimon-sync"
 
 [Code]
 var

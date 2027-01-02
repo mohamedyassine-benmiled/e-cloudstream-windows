@@ -112,13 +112,22 @@ object TrustStore {
                 // in the background, for the next start; only a first start (no copy at all) waits for it.
                 if (!file.isFile) build(file)
                 else if (!fresh) {
-                    // In windowed runs, defer daily background rebuild until after startup reveal so it never competes with first-frame CPU.
-                    com.lagradost.desktop.core.ioTask {
+                    // Queue the refresh on the startup executor: calling ioTask here would lazily initialize CoreKt/Dispatchers.IO on this
+                    // return-fast path (and on the startup path), which can cost far more than submitting this background task.
+                    com.lagradost.desktop.platform.StartupScheduler.submit(
+                        com.lagradost.desktop.platform.StartupTaskExecutor.Priority.NON_CRITICAL,
+                        "trust-store-refresh",
+                    ) {
                         if (com.lagradost.desktop.core.NativeUi.active) {
-                            runCatching { com.lagradost.desktop.ui.Startup.awaitRevealed() }
-                            kotlinx.coroutines.delay(5_000L)
+                            // In windowed runs, defer daily background rebuild until after startup reveal so it never competes with first-frame CPU.
+                            com.lagradost.desktop.core.ioTask {
+                                runCatching { com.lagradost.desktop.ui.Startup.awaitRevealed() }
+                                kotlinx.coroutines.delay(5_000L)
+                                runCatching { build(next) }
+                            }
+                        } else {
+                            runCatching { build(next) }
                         }
-                        runCatching { build(next) }
                     }
                 }
                 if (file.isFile) {

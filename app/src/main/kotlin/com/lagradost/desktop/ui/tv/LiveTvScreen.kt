@@ -81,7 +81,7 @@ private const val REFRESH = "refresh"
 private const val FILTERS = "groups"
 private const val GRID = "channels"
 
-private class Channel(
+internal class Channel(
     val id: String,
     val card: SearchResponse,
     val category: String,
@@ -89,8 +89,8 @@ private class Channel(
     val queue: ExtensionLiveTv.Queue? = null,
 )
 
-private class ChannelRead(val channels: List<Channel> = emptyList(), val incomplete: Boolean = false)
-private data class CompletedRead(val refresh: Int, val result: ChannelRead)
+internal class ChannelRead(val channels: List<Channel> = emptyList(), val incomplete: Boolean = false)
+internal data class CompletedRead(val refresh: Int, val result: ChannelRead)
 private data class SourceRead(val result: ChannelRead?, val loading: Boolean)
 private data class PlaylistKey(val id: String, val name: String, val revision: Long)
 private data class ExtensionKey(val provider: ExtensionLiveProvider, val profile: Int, val revision: Long)
@@ -117,28 +117,53 @@ private suspend fun readExtension(provider: ExtensionLiveProvider, profile: Int)
     }, incomplete = read.incomplete)
 }
 
+/**
+ * One revalidation of a source, run once per composition of the source (each time its page is entered, and when its key or refresh
+ * count changes). The previous result stays in [reads] until the new one is stored, so the cards stay on the screen meanwhile.
+ * `read(fresh)` receives `fresh = true` only after a Refresh press; otherwise the playlist's own TTL (`Channels`) decides whether
+ * there is any network I/O.
+ */
+internal suspend fun revalidateRead(
+    key: Any, refresh: Int, reads: MutableMap<Any, CompletedRead>, read: suspend (Boolean) -> ChannelRead,
+) {
+    val previous = reads[key]
+    val result = try {
+        read(refresh != (previous?.refresh ?: 0))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        ChannelRead(incomplete = true)
+    }
+    currentCoroutineContext().ensureActive()
+    reads[key] = CompletedRead(refresh, keepEarlierChannels(result, previous, refresh))
+}
+
+/**
+ * What a source shows after one revalidation. An incomplete read (a failure, or an extension that stopped part way through its list) never
+ * replaces a complete earlier list of the same refresh: the earlier channels stay and the source is marked incomplete. A Refresh press (a new
+ * refresh count) asks for what the source has now, so its partial list is shown as it is, unless it is empty.
+ */
+internal fun keepEarlierChannels(result: ChannelRead, previous: CompletedRead?, refresh: Int): ChannelRead {
+    if (!result.incomplete || previous == null) return result
+    val earlier = previous.result
+    val sameRefresh = previous.refresh == refresh
+    return if (result.channels.isEmpty() || (sameRefresh && !earlier.incomplete)) {
+        ChannelRead(earlier.channels, incomplete = true)
+    } else {
+        result
+    }
+}
+
 @Composable
 private fun ReadSource(
     key: Any, refresh: Int, reads: SnapshotStateMap<Any, CompletedRead>, read: suspend (Boolean) -> ChannelRead,
 ): SourceRead {
     val cached = reads[key]
-    // A Back navigation may reuse completed data, never the in-progress state of a cancelled composition.
-    var loading by remember(key, refresh) { mutableStateOf(cached?.refresh != refresh || cached.result.incomplete) }
+    // Cards from an earlier visit are shown while this visit revalidates them; only a source never read before starts empty.
+    var loading by remember(key, refresh) { mutableStateOf(true) }
     LaunchedEffect(key, refresh) {
-        val previous = reads[key]
         try {
-            if (previous?.refresh == refresh && !previous.result.incomplete) return@LaunchedEffect
-            val result = try {
-                read(refresh != (previous?.refresh ?: 0))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                ChannelRead(incomplete = true)
-            }
-            currentCoroutineContext().ensureActive()
-            reads[key] = CompletedRead(refresh, if (result.incomplete && result.channels.isEmpty()) {
-                ChannelRead(previous?.result?.channels.orEmpty(), incomplete = true)
-            } else result)
+            revalidateRead(key, refresh, reads, read)
         } finally {
             loading = false
         }
@@ -170,6 +195,8 @@ internal fun LiveTvScreen(tv: Boolean = false) {
     val playlistKeys = playlists.map { PlaylistKey(it.id, it.name, IptvPlaylists.revision(it.id)) }
     val extensionKeys = extensions.map { ExtensionKey(it, profile, settingsRevisions.getOrDefault(it.key, 0L)) }
     val wanted = playlistKeys + extensionKeys
+    // The cards of the last read stay with this navigation entry, so re-entering Live TV shows them at once while each source
+    // is revalidated. A playlist's own TTL (Channels.of) decides whether its re-entry does any I/O; Refresh forces it.
     val reads = rememberEntryState("live:reads") { mutableStateMapOf<Any, CompletedRead>() }
     LaunchedEffect(wanted) { reads.keys.retainAll(wanted.toSet()) }
     val playlistResults = playlists.mapIndexed { index, playlist ->
@@ -343,7 +370,7 @@ private fun ChannelCard(channel: Channel, tv: Boolean, focused: Boolean, open: (
     val shape = TvCardShape
     Column(
         Modifier.fillMaxWidth().then(if (tv) Modifier.tvFocus(focused, shape, 1.04f) else Modifier)
-            .clip(shape).background(c.card).clickable(role = Role.Button, onClick = open)
+            .clip(shape).background(if (tv) TvTokens.Panel else c.card).clickable(role = Role.Button, onClick = open)
             .testTag("live-tv-channel").padding(bottom = 8.dp),
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f), contentAlignment = Alignment.Center) {

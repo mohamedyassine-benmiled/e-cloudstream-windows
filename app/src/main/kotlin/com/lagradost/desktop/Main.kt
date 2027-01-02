@@ -70,12 +70,18 @@ fun main(args: Array<String>) {
     // Atomically bind the primary IPC socket before any initialization; if another instance holds it,
     // claim a secondary window slot or forward arguments to the running primary instance and exit.
     // (a plain start while the app runs opens a second window of its own, see MultiInstance; a link always goes to the first one)
+    // Open before the port is bound: a start that asks from now on must not open Default next to an unanswered chooser.
+    com.lagradost.desktop.sync.StartupResolution.app.begin()
     if (!SingleInstanceIpc.startServer()) {
-        if (com.lagradost.desktop.platform.MultiInstance.becomeSecondWindow(args)) {
+        // what answers on the primary port decides: this data folder's own window (READY/PENDING), or something else (UNKNOWN)
+        val first = com.lagradost.desktop.platform.MultiInstance.firstWindowStatus()
+        if (com.lagradost.desktop.platform.MultiInstance.becomeSecondWindow(args, first)) {
             println("CloudStream is running: starting window ${com.lagradost.desktop.platform.MultiInstance.number}.")
         } else if (SingleInstanceIpc.sendArgsToExistingInstance(args)) {
             println("Forwarded arguments to running CloudStream instance.")
             exitProcess(0)
+        } else if (com.lagradost.desktop.platform.MultiInstance.startBesideOtherOwner(args, first)) {
+            println("The CloudStream IPC port is used by another program: starting window ${com.lagradost.desktop.platform.MultiInstance.number} on its own port.")
         } else if (!SingleInstanceIpc.startServer()) {
             System.err.println("CloudStream IPC port is occupied and the running instance did not respond; exiting.")
             exitProcess(1)
@@ -191,19 +197,20 @@ fun main(args: Array<String>) {
     com.lagradost.desktop.platform.StartupProfile.mark("application initialised")
     // upstream CloudStreamApp is the SingletonImageLoader.Factory, so the loader exists before any activity
     SingletonImageLoader.setSafe { buildImageLoader(AndroidRuntime.context) }
-    Warmups.startWindow(lightPc)
+    // The runtime above already opened the Default data folder (settings, renderer and window state, log): the window
+    // needs them. Work on the profile's own content (Warmups, cache cleanup, engine) waits until Default is chosen.
     // Attach MainActivity synchronously so DesktopBootstrap.activity is non-null before NativeWindow() composes,
     // and run engine startup (outbound clients, TrustStore await, themes/locale, cache, downloads, OAuth) on a background thread.
     // Before any extension loads: extensions ask what the host supports while they start.
     if (System.getProperty("cloudstream.nativeResume.experimental") != "false") {
         com.lagradost.cloudstream3.resume.NativeResumeBridge.installHostUi(reportsProgress = true)
     }
-    DesktopBootstrap.startEngineAsync()
-    com.lagradost.desktop.platform.StartupScheduler.submit(
-        com.lagradost.desktop.platform.StartupTaskExecutor.Priority.NON_CRITICAL,
-        "video-cache-prune",
-    ) {
-        runCatching { com.lagradost.desktop.player.VideoDiskCache.pruneStale() }
+    // The engine/Default UI is started by StartupSyncHost once the normal-startup profile chooser
+    // resolves (immediately when there is nothing to choose). Do not attach MainActivity or run its
+    // onCreate before that decision: a synced-profile choice exits through E-Cloudstream Sync's handoff.
+    // cleans the Default data folder, so only once Default is the choice
+    com.lagradost.desktop.core.ioTask {
+        pruneVideoCacheWhenLocal(DesktopBootstrap.engineReady) { com.lagradost.desktop.player.VideoDiskCache.pruneStale() }
     }
     com.lagradost.desktop.core.NativeUi.active = true
     com.lagradost.desktop.platform.StartupProfile.mark("engine start launched")
@@ -238,16 +245,7 @@ fun main(args: Array<String>) {
 
     // Mouse "back" button navigates back, like Android's back gesture (respects open player menus/panels/fullscreen first)
     Toolkit.getDefaultToolkit().addAWTEventListener({ event ->
-        if (event is MouseEvent && event.id == MouseEvent.MOUSE_RELEASED && event.button == 4) {
-            if (!com.lagradost.desktop.ui.shell.PinLock.covered &&
-                com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() &&
-                com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isEmpty()
-            ) {
-                if (com.lagradost.desktop.ui.screens.player.PlayerKeys.onBack?.invoke() != true) {
-                    com.lagradost.desktop.core.Navigator.back()
-                }
-            }
-        }
+        if (event is MouseEvent && event.id == MouseEvent.MOUSE_RELEASED && event.button == 4) onMouseBack()
     }, AWTEvent.MOUSE_EVENT_MASK)
 
     // Single EDT barrier for UI-thread affinity work and Compose snapshot state pre-touching before the first composition:
@@ -288,12 +286,40 @@ fun main(args: Array<String>) {
     runCatching { appIdReady.get() }
     com.lagradost.desktop.platform.DiscordRpc.connectIfEnabled()
 
+    // Plain normal launch facts only. The saved StartProfile ("Open the app with this profile") is
+    // deliberately not read here: synced profiles must still be offered, and StartupNavigation
+    // honors the local account preference only once Default is chosen (or no chooser is shown).
+    com.lagradost.desktop.sync.StartupLaunch.launch = com.lagradost.desktop.sync.StartupSyncPolicy.detect(
+        env = System.getenv(),
+        arguments = args.toList(),
+        properties = listOf("cloudstream.data", "cloudstream.ipcport", "cloudstream.downloads")
+            .mapNotNull { key -> System.getProperty(key)?.let { key to it } }.toMap(),
+        multiInstanceNumber = com.lagradost.desktop.platform.MultiInstance.number,
+        switchingUnsupported = com.lagradost.desktop.sync.SyncEnvironment.resolve().appImage,
+    )
+
     application(exitProcessOnExit = false) {
         NativeWindow()
     }
     // Stop background services (downloads, torrent server, Discord IPC) and exit
     runCatching { com.lagradost.desktop.platform.DiscordRpc.disconnect() }
     exitProcess(0)
+}
+
+internal suspend fun pruneVideoCacheWhenLocal(engineReady: kotlinx.coroutines.Deferred<Unit>, prune: () -> Unit) {
+    engineReady.await()
+    runCatching(prune)
+}
+
+/** The mouse's Back button; nothing behind the startup screens takes it */
+internal fun onMouseBack(back: () -> Unit = { com.lagradost.desktop.core.Navigator.back() }) {
+    if (com.lagradost.desktop.sync.StartupResolution.app.blocking) return
+    if (!com.lagradost.desktop.ui.shell.PinLock.covered &&
+        com.lagradost.desktop.ui.fluent.Overlays.dialogs.isEmpty() &&
+        com.lagradost.desktop.ui.DesktopUiHost.androidDialogs.isEmpty()
+    ) {
+        if (com.lagradost.desktop.ui.screens.player.PlayerKeys.onBack?.invoke() != true) back()
+    }
 }
 
 /** Logs UI exceptions instead of Compose's modal error dialog, keeping the window usable */

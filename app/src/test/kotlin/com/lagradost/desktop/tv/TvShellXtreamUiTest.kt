@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.isFocused
@@ -314,6 +315,17 @@ class TvShellXtreamUiTest {
     private fun hasTextContaining(text: String): Boolean = runCatching { compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
     private fun routeIs(clazz: Class<out Route>): Boolean = Navigator.current.route::class.java == clazz
 
+    private fun assertSelectedKey(id: String) {
+        compose.onNodeWithTag("tv-key-$id").assertIsSelected()
+    }
+
+    /** The action key (Shift, #+=, …) that has the keyboard cursor now */
+    private fun selectedAction(): String? = TvKeyboardKeys.actions.firstOrNull { id ->
+        runCatching {
+            compose.onNodeWithTag("tv-key-$id").fetchSemanticsNode().config.getOrNull(SemanticsProperties.Selected) == true
+        }.getOrDefault(false)
+    }
+
     private fun focusedText(): String {
         val nodes = compose.onAllNodes(isFocused()).fetchSemanticsNodes()
         return nodes.firstNotNullOfOrNull { it.config.getOrNull(SemanticsProperties.Text)?.joinToString("") { t -> t.text } }.orEmpty()
@@ -388,14 +400,27 @@ class TvShellXtreamUiTest {
         flushEdt()
         frames(2)
         beforeDone?.invoke()
-        // Done: to the last letter row, down to the actions, along to Done (the last action), OK
+        // Done: to the last letter row, down to the actions, along to Done (the last action), OK. The action row wraps around its seven keys
+        // and remembers the action it was left on (Clear on a field that was cleared first), so walk from the action that really has the cursor.
         keys.clear()
         while (row < 3) down()
-        down()
-        row = 4
-        repeat(7) { keys += Key.DirectionRight }
-        keys += Key.Enter
+        down() // k3 -> actions
         for (k in keys) press(k)
+        flushEdt()
+        frames(1)
+        val action = selectedAction()
+        assertNotNull(action, "an action key must have the keyboard cursor")
+        val at = TvKeyboardKeys.actions.indexOf(action)
+        val doneAt = TvKeyboardKeys.actions.indexOf(TvKeyboardKeys.DONE)
+        val right = (doneAt - at + TvKeyboardKeys.actions.size) % TvKeyboardKeys.actions.size
+        repeat(right) { press(Key.DirectionRight) }
+        assertSelectedKey(TvKeyboardKeys.DONE)
+        // the action row wraps: Right from Done (the rightmost key) goes to Shift (the first), Left from Shift returns to Done
+        press(Key.DirectionRight)
+        assertSelectedKey(TvKeyboardKeys.SHIFT)
+        press(Key.DirectionLeft)
+        assertSelectedKey(TvKeyboardKeys.DONE)
+        press(Key.Enter)
         flushEdt()
         frames(2)
     }

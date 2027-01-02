@@ -46,8 +46,8 @@ class TvKeyboardModel(initial: String = "") {
     val rows: List<List<String>>
         get() = if (symbols) TvKeyboardKeys.symbols else TvKeyboardKeys.letters.map { row -> if (shift) row.map { it.uppercase() } else row }
 
-    /** The keys as cursor lines: the four rows are one grid (moving up and down keeps the column), the actions a row of their own */
-    fun lines(): List<TvLine> = rows.mapIndexed { i, keys -> TvLine("k$i", keys, group = "keys") } + TvLine("actions", TvKeyboardKeys.actions)
+    /** The keys as cursor lines: the four rows are one grid (moving up and down keeps the column), the actions a row of their own; every row wraps left and right around its own ends */
+    fun lines(): List<TvLine> = rows.mapIndexed { i, keys -> TvLine("k$i", keys, group = "keys", wrap = true) } + TvLine("actions", TvKeyboardKeys.actions, wrap = true)
 
     /** The character a key types, null for the action keys */
     fun char(key: String): String? = when (key) {

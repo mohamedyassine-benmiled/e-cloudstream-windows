@@ -1,7 +1,6 @@
 package com.lagradost.desktop.ui.tv
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Box
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -76,6 +76,9 @@ import com.lagradost.desktop.ui.screens.home.playCard
 import com.lagradost.desktop.ui.screens.home.resumeSubtitle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+
+/** The area above the rows (the focused card's details or the featured slide): from the bottom of the navigation to the first row */
+internal val TvHomeHeaderHeight: Dp = 170.dp
 
 /** One row of the TV Home: cards to move along, or a message with an action (always something to focus, even while loading or after an error) */
 internal sealed class TvHomeEntry {
@@ -149,30 +152,32 @@ internal fun TvCard(
     Column(modifier.width(width).padding(vertical = 3.dp)) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
-                .tvFocus(focused, TvCardShape, if (landscape) 1.05f else 1.07f)
+                .tvFocus(focused, TvCardShape, TvScale.CARD, lift = true)
                 .clip(TvCardShape)
-                .background(if (focused) Color(0xFF2E2E2E) else c.card),
+                .background(TvTokens.Panel),
         ) {
             TvArtwork(
                 thumb, headers, card.name, Modifier.fillMaxSize(),
                 alignment = if (landscape) tvCropAlignment(0.22f) else Alignment.Center,
             )
-            // the bottom of the still fades into the card so the progress bar reads on any picture
-            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(26.dp).background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
             card.watchedFraction()?.let { f ->
-                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp).background(Color(0x40FFFFFF))) {
-                    Box(Modifier.fillMaxWidth(f.coerceIn(0f, 1f)).height(3.dp).background(c.accent))
+                // the bottom of the still fades into the card so the progress bar reads on any picture
+                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(34.dp).background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
+                val bar = RoundedCornerShape(2.dp)
+                Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = 10.dp, vertical = 8.dp).fillMaxWidth().height(3.dp).clip(bar).background(Color(0x57FFFFFF))) {
+                    Box(Modifier.fillMaxWidth(f.coerceIn(0f, 1f)).height(3.dp).clip(bar).background(c.accent))
                 }
             }
         }
-        Spacer(Modifier.height(6.dp))
+        // the gap keeps the label clear of the focused card, its ring and its shadow (poster rows 8 dp, wide Continue watching cards 12 dp)
+        Spacer(Modifier.height(if (landscape) 12.dp else 8.dp))
         TvText(
-            card.name, size = if (landscape) 11.5f else 12f, maxLines = if (landscape) 1 else 2,
+            card.name, size = 14f, maxLines = if (landscape) 1 else 2,
             weight = if (focused) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (focused) Color.White else Color(0xCCFFFFFF), lineHeight = 15f,
+            color = if (focused) c.text else c.textSecondary, lineHeight = 18f,
         )
         val sub = subtitle ?: if (landscape) null else typeLabel(card.type)
-        if (!sub.isNullOrBlank()) TvText(sub, size = 10.5f, color = if (focused) Color(0xE6FFFFFF) else c.textTertiary, maxLines = 1, lineHeight = 14f)
+        if (!sub.isNullOrBlank()) TvText(sub, size = 12f, color = c.textTertiary, maxLines = 1, lineHeight = 16f)
     }
 }
 
@@ -228,19 +233,19 @@ internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackTe
     val still = card is DataStoreHelper.ResumeWatchingResult
     // only a portrait poster (no wide backdrop, not an episode still): the poster whole at the right over its soft copy in the header band
     val posterRight = poster != null && !hasWide && !still
-    Box(modifier.fillMaxWidth().height(196.dp)) {
+    Box(modifier.fillMaxWidth().height(TvHomeHeaderHeight)) {
         if (posterRight) {
             TvArtImage(
-                poster, Modifier.align(Alignment.TopEnd).padding(top = TvEdgeTop, end = TvGutter).height(168.dp).width(112.dp).clip(RoundedCornerShape(10.dp)).testTag("tv-home-hero-poster"),
+                poster, Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = TvGutter).height(150.dp).width(100.dp).clip(TvCardShape).testTag("tv-home-hero-poster"),
                 ContentScale.Crop, headers = card?.posterHeaders,
             )
         }
         Column(
-            Modifier.align(Alignment.BottomStart).padding(start = TvGutter, end = TvGutter, bottom = 8.dp).fillMaxWidth(if (posterRight) 0.68f else 0.72f),
+            Modifier.align(Alignment.BottomStart).padding(start = TvGutter, end = TvGutter, bottom = if (card == null) 14.dp else 20.dp).fillMaxWidth(if (posterRight) 0.68f else 0.72f),
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
             val title = info?.title ?: card?.name ?: fallbackTitle
-            TvText(title, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f, modifier = Modifier.testTag("tv-home-hero-title"))
+            TvText(title, size = 36f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 44f, modifier = Modifier.testTag("tv-home-hero-title"))
             val facts = buildList {
                 val year = info?.date?.take(4)?.takeIf { it.length == 4 } ?: Regex("""\((19|20)\d\d\)""").find(card?.name.orEmpty())?.value?.trim('(', ')')
                 year?.let { add(it) }
@@ -253,13 +258,16 @@ internal fun TvHomeHero(card: SearchResponse?, fallbackTitle: String, fallbackTe
             if (facts.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     for ((i, f) in facts.withIndex()) {
-                        if (i > 0) TvText("•", size = 12f, color = c.textTertiary, maxLines = 1)
-                        TvText(f, size = 12.5f, color = if (f.startsWith("★")) Color(0xFFFFC53D) else c.textSecondary, weight = if (f.startsWith("★")) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
+                        if (i > 0) TvText("•", size = 13f, color = c.textTertiary, maxLines = 1)
+                        TvText(f, size = 13f, color = if (f.startsWith("★")) TvTokens.Gold else c.textSecondary, weight = if (f.startsWith("★")) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
                     }
                 }
             }
-            val plot = info?.overview?.takeIf { it.isNotBlank() } ?: card?.let { resumeSubtitle(it) } ?: fallbackText
-            if (!plot.isNullOrBlank()) TvText(plot, size = 12.5f, color = Color(0xCCFFFFFF), maxLines = 2, lineHeight = 17f)
+            // without a TMDB synopsis the line under the facts is not the type again ("Series" is already in the facts): a card's own
+            // subtitle only when it says more than its type; with no card, the caller's fallback text
+            val plot = info?.overview?.takeIf { it.isNotBlank() }
+                ?: if (card == null) fallbackText else resumeSubtitle(card)?.takeIf { it != typeLabel(card.type) }
+            if (!plot.isNullOrBlank()) TvText(plot, size = 14f, color = c.textSecondary, maxLines = 2, lineHeight = 20f, modifier = Modifier.widthIn(max = 440.dp))
         }
     }
 }
@@ -297,19 +305,18 @@ internal fun TvHomeFeatured(slide: LoadResponse, index: Int, count: Int, focused
     val headers = slide.posterHeaders
     // the title's headers on its own host only (a backdrop from TMDB or another CDN does not get the site's headers)
     fun artHeaders(url: String?): Map<String, String>? = sameHostHeaders(url, poster, headers)
-    Box(modifier.fillMaxWidth().height(196.dp).testTag("tv-featured")) {
+    Box(modifier.fillMaxWidth().height(TvHomeHeaderHeight).testTag("tv-featured")) {
         if (backdrop == null && poster != null) {
             TvArtImage(
-                poster, Modifier.align(Alignment.TopEnd).padding(top = TvEdgeTop, end = TvGutter).height(168.dp).width(112.dp).clip(RoundedCornerShape(10.dp)).testTag("tv-featured-poster"),
+                poster, Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = TvGutter).height(150.dp).width(100.dp).clip(TvCardShape).testTag("tv-featured-poster"),
                 ContentScale.Crop, headers = artHeaders(poster),
             )
         }
         Column(
-            Modifier.align(Alignment.BottomStart).fillMaxWidth(if (backdrop == null && poster != null) 0.68f else 0.72f).padding(start = TvGutter, end = TvGutter, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            Modifier.align(Alignment.BottomStart).fillMaxWidth(if (backdrop == null && poster != null) 0.68f else 0.72f).padding(start = TvGutter, end = TvGutter, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            TvText("Featured", size = 10.5f, weight = FontWeight.Bold, color = c.accent, maxLines = 1, letterSpacing = 0.8f)
-            TvText(slide.name, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f, modifier = Modifier.testTag("tv-home-hero-title"))
+            TvText(slide.name, size = 36f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 44f, modifier = Modifier.testTag("tv-home-hero-title"))
             val facts = buildList {
                 slide.year?.let { add(it.toString()) }
                 typeLabel(slide.type)?.let { add(it) }
@@ -319,32 +326,34 @@ internal fun TvHomeFeatured(slide: LoadResponse, index: Int, count: Int, focused
             if (facts.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     for ((i, f) in facts.withIndex()) {
-                        if (i > 0) TvText("•", size = 12f, color = c.textTertiary, maxLines = 1)
-                        TvText(f, size = 12.5f, color = if (f.startsWith("★")) Color(0xFFFFC53D) else c.textSecondary, weight = if (f.startsWith("★")) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
+                        if (i > 0) TvText("•", size = 13f, color = c.textTertiary, maxLines = 1)
+                        TvText(f, size = 13f, color = if (f.startsWith("★")) TvTokens.Gold else c.textSecondary, weight = if (f.startsWith("★")) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
                     }
                 }
             }
-            slide.plot?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 12.5f, color = Color(0xCCFFFFFF), maxLines = 2, lineHeight = 17f) }
+            slide.plot?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 14f, color = c.textSecondary, maxLines = 2, lineHeight = 20f, modifier = Modifier.widthIn(max = 440.dp)) }
             if (count > 0 || focused) {
-                Row(Modifier.padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.padding(top = 5.dp).height(28.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (focused) {
-                        // the focus sign of the slide, inside the safe area: a framed "OK: open" button in the accent colour beside the dots
-                        val pill = RoundedCornerShape(13.dp)
+                        // the focus sign of the slide, inside the safe area: a ringed "OK: open" button in the accent colour beside the dots
+                        val pill = RoundedCornerShape(14.dp)
                         Box(
-                            Modifier.height(26.dp).clip(pill).background(c.accent).border(2.dp, Color.White, pill).padding(horizontal = 12.dp).testTag("tv-featured-open"),
+                            Modifier.height(28.dp).tvFocus(true, pill, TvScale.BUTTON, lift = true).clip(pill).background(c.accent).padding(horizontal = 14.dp).testTag("tv-featured-open"),
                             contentAlignment = Alignment.Center,
                         ) {
-                            TvText("OK: open", size = 11f, weight = FontWeight.SemiBold, color = Color.White, maxLines = 1, softWrap = false)
+                            TvText("OK: open", size = 12f, weight = FontWeight.Bold, color = c.onAccent, maxLines = 1, softWrap = false)
                         }
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(12.dp))
                     }
                     for (i in 0 until count) {
                         val current = i == index
                         Box(
-                            Modifier.size(if (current) 8.dp else 6.dp).clip(androidx.compose.foundation.shape.CircleShape)
-                                .background(if (current) c.accent else Color(0x66FFFFFF)).semantics { selected = current }.testTag("tv-featured-dot-$i"),
+                            Modifier.height(6.dp).width(if (current) 18.dp else 6.dp).clip(androidx.compose.foundation.shape.CircleShape)
+                                .background(if (current) c.accent else TvTokens.Text.copy(alpha = 0.45f)).semantics { selected = current }.testTag("tv-featured-dot-$i"),
                         )
                     }
+                    Spacer(Modifier.width(6.dp))
+                    TvText("Featured", size = 12f, color = c.textTertiary, maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -383,13 +392,14 @@ internal fun TvHomeRows(
             when (entry) {
                 is TvHomeEntry.Row -> {
                     val ids = remember(entry.cards) { entry.cards.indices.map { tvCardKey(it, entry.cards[it]) } }
-                    val width = if (entry.landscape) 168.dp else 98.dp
-                    Column(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                            TvText(entry.title, size = 16f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
-                            entry.seeAll?.let { TvText("See all ›", size = 11.5f, color = c.textSecondary, maxLines = 1, softWrap = false) }
+                    val width = if (entry.landscape) 196.dp else 112.dp
+                    // poster rows end 16 dp above the next row (wide rows keep 22 dp)
+                    Column(Modifier.fillMaxWidth().padding(bottom = if (entry.landscape) 22.dp else 16.dp)) {
+                        Row(Modifier.fillMaxWidth().padding(start = TvGutter, end = TvGutter, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                            TvText(entry.title, size = 18f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 24f, modifier = Modifier.weight(1f))
+                            entry.seeAll?.let { TvText("See all ›", size = 13f, color = c.textSecondary, maxLines = 1, softWrap = false) }
                         }
-                        TvRow(cursor, entry.key, ids, active, itemWidth = width, spacing = 12.dp) { index, _, focused ->
+                        TvRow(cursor, entry.key, ids, active, itemWidth = width, spacing = if (entry.landscape) 18.dp else 16.dp) { index, _, focused ->
                             val card = entry.cards[index]
                             TvCard(
                                 card, focused, width, entry.landscape,
@@ -410,12 +420,12 @@ internal fun TvHomeRows(
                         }
                         if (entry.action != null && entry.actionLabel != null) {
                             Box(
-                                Modifier.height(40.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.04f).clip(RoundedCornerShape(8.dp))
-                                    .background(if (focused) c.button else Color(0xFF2A2A2A))
+                                Modifier.height(40.dp).tvFocus(focused, RoundedCornerShape(20.dp), TvScale.BUTTON, lift = true).clip(RoundedCornerShape(20.dp))
+                                    .background(if (focused) c.button else TvTokens.Panel)
                                     .padding(horizontal = 18.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                TvText(entry.actionLabel, size = 14f, weight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                                TvText(entry.actionLabel, size = 14f, weight = FontWeight.SemiBold, color = if (focused) c.onButton else c.text, maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -458,7 +468,8 @@ internal fun rememberTvHomeEntries(): List<TvHomeEntry> {
         }
         val saved = bookmarks?.second.orEmpty()
         if (saved.isNotEmpty()) {
-            out += TvHomeEntry.Row("mylist", "My list", saved, landscape = false)
+            // "See all" opens the Library, where the same saved titles are listed (the source of this row, TvLibraryModel)
+            out += TvHomeEntry.Row("mylist", "My list", saved, landscape = false, seeAll = { Navigator.go(Route.Library) })
         }
         when (val res = page) {
             null, is Resource.Loading -> out += TvHomeEntry.Message(

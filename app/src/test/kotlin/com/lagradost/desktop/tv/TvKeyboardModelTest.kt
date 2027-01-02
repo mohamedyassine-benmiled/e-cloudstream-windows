@@ -104,6 +104,101 @@ class TvKeyboardModelTest {
     }
 
     @Test
+    fun horizontalMovesWrapOnEveryKeyboardRowOfEveryPage() {
+        val m = TvKeyboardModel()
+        fun checkPage(page: String) {
+            val lines = m.lines()
+            val c = TvCursor().apply { sync(lines) }
+            for (line in lines) {
+                assertTrue(line.wrap, "$page ${line.key}: a keyboard row wraps")
+                assertTrue(line.items.size >= 2, "$page ${line.key}: has a neighbour on each side")
+                val first = line.items.first()
+                val last = line.items.last()
+                c.focus(line.key, first)
+                assertEquals(first, c.item)
+                assertTrue(c.move(TvMove.Left), "$page ${line.key}: Left on the first key wraps")
+                assertEquals(last, c.item, "$page ${line.key}: Left on the first key lands on the last key of the same row")
+                assertEquals(line.key, c.row)
+                assertTrue(c.move(TvMove.Right), "$page ${line.key}: Right on the last key wraps")
+                assertEquals(first, c.item, "$page ${line.key}: Right on the last key lands on the first key of the same row")
+                // moving left from the rightmost key always steps to its neighbour before wrapping
+                c.focus(line.key, last)
+                assertTrue(c.move(TvMove.Left), "$page ${line.key}: Left on the last key moves")
+                assertEquals(line.items[line.items.size - 2], c.item, "$page ${line.key}: Left on the rightmost key lands on the key before it")
+                assertTrue(c.move(TvMove.Right))
+                assertEquals(last, c.item)
+                assertTrue(c.move(TvMove.Right))
+                assertEquals(first, c.item)
+                assertEquals(line.key, c.row, "$page ${line.key}: wrapping keeps the focus on its row")
+            }
+        }
+        checkPage("lower-case letters")
+        m.press(TvKeyboardKeys.SHIFT)
+        assertTrue(m.shift)
+        checkPage("upper-case letters")
+        m.press(TvKeyboardKeys.SYMBOLS)
+        assertTrue(m.symbols)
+        checkPage("symbols")
+    }
+
+    @Test
+    fun theShorterActionRowWrapsOverItsOwnSevenKeys() {
+        val m = TvKeyboardModel()
+        val lines = m.lines()
+        val actions = lines.last()
+        assertEquals("actions", actions.key)
+        assertEquals(TvKeyboardKeys.actions, actions.items)
+        assertEquals(7, actions.items.size, "the action row has fewer keys than the ten-key rows")
+        assertTrue(actions.wrap)
+        val c = TvCursor().apply { sync(lines) }
+        c.focus("k3", "z")
+        assertTrue(c.move(TvMove.Down))
+        assertEquals("actions", c.row)
+        assertEquals(TvKeyboardKeys.SHIFT, c.item)
+        assertTrue(c.move(TvMove.Left))
+        assertEquals(TvKeyboardKeys.DONE, c.item, "Left from Shift wraps to Done, the seventh key")
+        assertTrue(c.move(TvMove.Left))
+        assertEquals(TvKeyboardKeys.CANCEL, c.item, "Left from the rightmost key Done moves to Cancel")
+        assertTrue(c.move(TvMove.Right))
+        assertEquals(TvKeyboardKeys.DONE, c.item)
+        assertTrue(c.move(TvMove.Right))
+        assertEquals(TvKeyboardKeys.SHIFT, c.item, "Right from Done wraps to Shift")
+        // Space is wider on the screen, still one key between Symbols and Delete
+        c.focus("actions", TvKeyboardKeys.SPACE)
+        assertTrue(c.move(TvMove.Left))
+        assertEquals(TvKeyboardKeys.SYMBOLS, c.item)
+        assertTrue(c.move(TvMove.Right))
+        assertEquals(TvKeyboardKeys.SPACE, c.item)
+        assertTrue(c.move(TvMove.Right))
+        assertEquals(TvKeyboardKeys.BACKSPACE, c.item)
+        // Up leaves the action row where it was, also from its shorter end
+        c.focus("actions", TvKeyboardKeys.DONE)
+        assertTrue(c.move(TvMove.Up))
+        assertEquals("k3", c.row)
+        assertTrue(c.move(TvMove.Down))
+        assertEquals("actions", c.row)
+        assertEquals(TvKeyboardKeys.DONE, c.item)
+    }
+
+    @Test
+    fun wrappingIsOptInPerRowAndUsesItsActualLength() {
+        assertTrue(TvKeyboardModel().lines().all { it.wrap })
+        val short = TvLine("short", listOf("a", "b", "c"), wrap = true)
+        val c = TvCursor().apply { sync(listOf(short)) }
+        assertTrue(c.move(TvMove.Left)); assertEquals("c", c.item)
+        assertTrue(c.move(TvMove.Left)); assertEquals("b", c.item, "Left from the rightmost key moves to its neighbour, not back to the end")
+        assertTrue(c.move(TvMove.Right)); assertEquals("c", c.item)
+        assertTrue(c.move(TvMove.Right)); assertEquals("a", c.item)
+        // a row that does not ask for it keeps the edge for the page around it
+        val edge = TvCursor().apply { sync(listOf(TvLine("nav", listOf("a", "b", "c")))) }
+        assertFalse(edge.move(TvMove.Left), "the keyboard wrap is not a global cursor wrap")
+        assertEquals("a", edge.item)
+        assertTrue(edge.move(TvMove.Right)); assertTrue(edge.move(TvMove.Right))
+        assertFalse(edge.move(TvMove.Right), "a plain TV row still stops at its last key")
+        assertEquals("c", edge.item)
+    }
+
+    @Test
     fun theLabelsOfTheKeysSayWhatTheyDo() {
         val m = TvKeyboardModel()
         assertEquals("Shift", m.label(TvKeyboardKeys.SHIFT, "Search"))

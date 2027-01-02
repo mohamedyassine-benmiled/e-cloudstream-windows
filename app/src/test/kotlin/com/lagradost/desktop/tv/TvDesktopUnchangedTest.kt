@@ -77,8 +77,8 @@ class TvDesktopUnchangedTest {
         assertTrue(Themes.cinema !in Themes.all && Themes.cinema !in Themes.specials)
         assertEquals("classic", Themes.byId("cinema").id, "a saved id that is not offered falls back to the Default theme")
         assertEquals(Skin.Cinema, Themes.cinema.skin)
-        assertEquals(Color(0xFF101010), Themes.cinema.bg)
-        assertEquals(Color(0xFF00A4DC), Themes.cinema.accent)
+        assertEquals(Color(0xFF15181E), Themes.cinema.bg)
+        assertEquals(Color(0xFF62BCDE), Themes.cinema.accent)
     }
 
     @Test

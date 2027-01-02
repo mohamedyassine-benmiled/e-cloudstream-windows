@@ -80,18 +80,25 @@ object DropOpen {
         walk(window)
     }
 
+    /** False while the startup profile choice is open: a drop would act on the app behind it */
+    internal fun accepting(): Boolean = !com.lagradost.desktop.sync.StartupResolution.app.blocking
+
     private val listener = object : DropTargetAdapter() {
         override fun dragEnter(e: DropTargetDragEvent) {
+            if (!accepting()) return e.rejectDrag()
             val kind = runCatching { kindOf(e.transferable) }.getOrDefault(Kind.Unknown)
             hover = kind
             e.acceptDrag(DnDConstants.ACTION_COPY)
         }
 
-        override fun dragOver(e: DropTargetDragEvent) = e.acceptDrag(DnDConstants.ACTION_COPY)
+        override fun dragOver(e: DropTargetDragEvent) {
+            if (accepting()) e.acceptDrag(DnDConstants.ACTION_COPY) else e.rejectDrag()
+        }
         override fun dragExit(e: DropTargetEvent) { hover = null }
 
         override fun drop(e: DropTargetDropEvent) {
             hover = null
+            if (!accepting()) return e.rejectDrop()
             e.acceptDrop(DnDConstants.ACTION_COPY)
             val ok = runCatching { take(e.transferable) }.onFailure { android.util.Log.w("DropOpen", "drop: $it") }.getOrDefault(false)
             e.dropComplete(ok)

@@ -172,13 +172,95 @@ class TvInputTest {
         val got = ArrayList<String>()
         TvInput.add(TvInput.Layer(TvInput.PAGE, longOk = { true }) { got += "page:${it.key}"; true })
         TvInput.add(TvInput.Layer(TvInput.KEYBOARD, modal = true) { got += "keyboard:${it.key}"; true })
+        // two separate presses on the keyboard (each one released): each is a plain OK of the keyboard, never the page's Menu
         time += 1_000
         TvInput.handle(TvKey.Ok, null, false, down = true)
-        assertEquals(listOf("keyboard:Ok"), got, "over a keyboard a held OK still types one character when it is let go")
+        assertEquals(listOf("keyboard:Ok"), got, "over a keyboard OK types on the press")
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false), "the keyboard keeps the release of its OK")
         time += 400
         TvInput.handle(TvKey.Ok, null, false, down = true)
         TvInput.handle(TvKey.Ok, null, false, down = false)
-        assertEquals(listOf("keyboard:Ok", "keyboard:Ok"), got, "and never becomes the page's Menu")
+        assertEquals(listOf("keyboard:Ok", "keyboard:Ok"), got, "a second real press of the keyboard is Ok again and never becomes the page's Menu")
+    }
+
+    @Test
+    fun aDelayedFirstRepeatOnAKeyboardDoesNotTypeTwice() {
+        val got = ArrayList<String>()
+        TvInput.add(TvInput.Layer(TvInput.KEYBOARD, modal = true) { got += "keyboard:${it.key}"; true })
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
+        assertEquals(1, got.size, "the first down types once on the keyboard")
+        // a Windows auto-repeat starts after the system's repeat delay (250-660 ms), past REPEAT_GAP_MS, without any release in between
+        time += 500
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "the delayed first repeat is still taken as the same hold")
+        assertEquals(1, got.size, "the delayed first repeat must not type a second character")
+        repeat(6) {
+            time += 40
+            assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "a further repeat is the same hold")
+        }
+        assertEquals(1, got.size, "while OK is held the keyboard types only once")
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false), "the release ends the hold")
+        assertEquals(1, got.size)
+        time += 100
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        TvInput.handle(TvKey.Ok, null, false, down = false)
+        assertEquals(2, got.size, "a real new press after the release types again")
+    }
+
+    @Test
+    fun aHeldOkOnAControlWithoutAMenuActsOnceEvenWithADelayedRepeat() {
+        // a "skip" control / plain button: longOk is false, a held OK is a plain OK once on the press, never Menu
+        val got = ArrayList<String>()
+        TvInput.add(TvInput.Layer(TvInput.PAGE) { got += it.key.name; true })
+        time += 1_000
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        time += 600
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        repeat(5) { time += 40; TvInput.handle(TvKey.Ok, null, false, down = true) }
+        TvInput.handle(TvKey.Ok, null, false, down = false)
+        assertEquals(listOf("Ok"), got, "a held OK on a control without a menu is one plain OK, not a repeat and not Menu")
+        time += 100
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        TvInput.handle(TvKey.Ok, null, false, down = false)
+        assertEquals(listOf("Ok", "Ok"), got)
+    }
+
+    @Test
+    fun aReleaseLessSyntheticDeviceAfterInactivityCountsEachDownAsANewPress() {
+        // some synthetic remotes / key injectors only ever send downs. With no release, downs inside a hold are repeats, but after the
+        // inactivity timeout every next down starts a fresh press again (no lost release may swallow it forever).
+        val got = ArrayList<String>()
+        TvInput.add(TvInput.Layer(TvInput.PAGE) { got += it.key.name; true })
+        time += 1_000
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        assertEquals(listOf("Ok"), got)
+        time += TvPressReader.FIRST_REPEAT_IDLE_MS + 1
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        time += TvPressReader.FIRST_REPEAT_IDLE_MS + 1
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        assertEquals(listOf("Ok", "Ok", "Ok"), got, "each down after a quiet longer than a hold is a press of its own")
+    }
+
+    @Test
+    fun aHeldOkOnAPageWithAMenuDeliversMenuOnceWithDelayedRepeats() {
+        val got = ArrayList<String>()
+        TvInput.add(TvInput.Layer(TvInput.PAGE, longOk = { true }) { got += it.key.name; true })
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "a long-OK page waits for the hold")
+        assertEquals(emptyList(), got)
+        // the first Windows repeat arrives 500 ms later: the hold crosses LONG_MS and becomes Menu once
+        time += 500
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
+        assertEquals(listOf("Menu"), got, "the held OK opens the page's menu exactly once")
+        repeat(5) { time += 40; TvInput.handle(TvKey.Ok, null, false, down = true) }
+        assertEquals(listOf("Menu"), got, "further repeats do not send a second Menu")
+        assertFalse(TvInput.handle(TvKey.Ok, null, false, down = false), "the page does not keep the release of a plain OK")
+        assertEquals(listOf("Menu"), got, "the release of the held OK sends nothing more")
+        time += 100
+        // a short new press is a plain OK of the page
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        TvInput.handle(TvKey.Ok, null, false, down = false)
+        assertEquals(listOf("Menu", "Ok"), got, "the next short press is a plain OK")
     }
 
     @Test
@@ -201,6 +283,87 @@ class TvInputTest {
         assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
         TvInput.handle(TvKey.Ok, null, false, down = false)
         assertEquals(1, pageOk)
+    }
+
+    @Test
+    fun afterDoneClosesTheKeyboardALostReleaseDoesNotSwallowTheNextOk() {
+        val got = ArrayList<String>()
+        TvInput.add(TvInput.Layer(TvInput.PAGE, longOk = { true }) { got += "page:${it.key}"; true })
+        var remove: (() -> Unit)? = null
+        val keyboard = TvInput.Layer(TvInput.KEYBOARD, modal = true) { if (it.key == TvKey.Ok) { remove?.invoke(); true } else true }
+        remove = TvInput.add(keyboard)
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "Done closes the keyboard on the press")
+        assertEquals(emptyList(), got)
+        // the key-up got lost (focus stayed, no other key was pressed): the guard recovers once the hold has been quiet long enough
+        time += TvPressReader.FIRST_REPEAT_IDLE_MS + 1
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "the next OK after the inactivity timeout is a fresh press")
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false))
+        assertEquals(listOf("page:Ok"), got, "the fresh press is a plain OK of the page, not swallowed and not Menu")
+    }
+
+    @Test
+    fun afterDoneClosesTheKeyboardALostReleaseAfterRepeatsRecoversSooner() {
+        val got = ArrayList<String>()
+        TvInput.add(TvInput.Layer(TvInput.PAGE) { got += it.key.name; true })
+        var remove: (() -> Unit)? = null
+        val keyboard = TvInput.Layer(TvInput.KEYBOARD, modal = true) { if (it.key == TvKey.Ok) { remove?.invoke(); true } else true }
+        remove = TvInput.add(keyboard)
+        time += 1_000
+        TvInput.handle(TvKey.Ok, null, false, down = true)
+        repeat(4) { time += 40; assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "a repeat of the held Done is eaten") }
+        // release lost after the repeat stream: once the repeats have stopped for REPEAT_IDLE_MS the next OK is fresh
+        time += TvPressReader.REPEAT_IDLE_MS + 1
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "after the repeats stop, the next OK is not swallowed")
+        TvInput.handle(TvKey.Ok, null, false, down = false)
+        assertEquals(listOf("Ok"), got)
+    }
+
+    @Test
+    fun afterDoneX11RepeatPairsStayEatenAndARealNextPressPasses() {
+        val got = ArrayList<String>()
+        TvInput.add(TvInput.Layer(TvInput.PAGE) { got += it.key.name; true })
+        var remove: (() -> Unit)? = null
+        val keyboard = TvInput.Layer(TvInput.KEYBOARD, modal = true) { if (it.key == TvKey.Ok) { remove?.invoke(); true } else true }
+        remove = TvInput.add(keyboard)
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "Done closes the keyboard")
+        // X11 auto-repeat: release and press a few ms apart, still the same hold
+        time += 40
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false), "the first release is eaten")
+        repeat(3) {
+            time += 5
+            assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "an X11 repeat press after Done is eaten")
+            time += 30
+            assertTrue(TvInput.handle(TvKey.Ok, null, false, down = false), "its release is eaten")
+        }
+        assertEquals(emptyList(), got, "no click-through behind the closed keyboard")
+        // a real new press after the release debounce is a fresh OK of the page
+        time += 100
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true))
+        TvInput.handle(TvKey.Ok, null, false, down = false)
+        assertEquals(listOf("Ok"), got)
+    }
+
+    @Test
+    fun focusLossForgetsAHoldThatClosedAModalLayer() {
+        val got = ArrayList<String>()
+        TvInput.add(TvInput.Layer(TvInput.PAGE) { got += it.key.name; true })
+        var remove: (() -> Unit)? = null
+        val keyboard = TvInput.Layer(TvInput.KEYBOARD, modal = true) { if (it.key == TvKey.Ok) { remove?.invoke(); true } else true }
+        remove = TvInput.add(keyboard)
+        time += 1_000
+        assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "Done closes the keyboard")
+        // the window loses the focus while OK is still held down: its release will never arrive here
+        com.lagradost.desktop.DesktopLifecycle.windowFocus(false)
+        try {
+            time += 10
+            assertTrue(TvInput.handle(TvKey.Ok, null, false, down = true), "the first OK after regaining focus is not swallowed")
+            TvInput.handle(TvKey.Ok, null, false, down = false)
+            assertEquals(listOf("Ok"), got)
+        } finally {
+            com.lagradost.desktop.DesktopLifecycle.windowFocus(true)
+        }
     }
 
     @Test

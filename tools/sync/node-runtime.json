@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "version": "24.23.0",
+  "baseUrl": "https://nodejs.org/dist/v24.23.0/",
+  "checksumsUrl": "https://nodejs.org/dist/v24.23.0/SHASUMS256.txt",
+  "targets": {
+    "windows-x64": {
+      "archive": "node-v24.23.0-win-x64.zip",
+      "archiveType": "zip",
+      "archiveSha256": "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772",
+      "archiveSize": 37837704,
+      "binaryEntry": "node-v24.23.0-win-x64/node.exe",
+      "binarySha256": "1a86b01b32f129527aaf4226c334a8f75a0d318fd021c9f05112f3b8bac08c25",
+      "binarySize": 91011912,
+      "bundleBinary": "node.exe",
+      "licenseEntry": "node-v24.23.0-win-x64/LICENSE",
+      "licenseSha256": "64baf6633cdbe45fcb8c0cabcb9c278b325b1ff1f828b51481d4e4e2b4c8c7c6",
+      "licenseSize": 160555,
+      "bundleLicense": "LICENSE-node.txt"
+    },
+    "linux-x64": {
+      "archive": "node-v24.23.0-linux-x64.tar.xz",
+      "archiveType": "tar.xz",
+      "archiveSha256": "2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369",
+      "archiveSize": 32290768,
+      "binaryEntry": "node-v24.23.0-linux-x64/bin/node",
+      "binarySha256": "20cde0b1c49e2e26eb1807a4db216f18b015dd4c94e7a04fcab6b1bbaed35ec7",
+      "binarySize": 126911176,
+      "bundleBinary": "node",
+      "licenseEntry": "node-v24.23.0-linux-x64/LICENSE",
+      "licenseSha256": "0d3371e921ea91519c5fb046f169eb2fb3ac3a9cee53d06a7e87604425dc491b",
+      "licenseSize": 157609,
+      "bundleLicense": "LICENSE-node.txt"
+    }
+  }
+}

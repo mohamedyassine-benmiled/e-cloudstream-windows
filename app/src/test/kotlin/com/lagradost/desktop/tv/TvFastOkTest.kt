@@ -55,4 +55,49 @@ class TvFastOkTest {
         now += 80
         assertNotNull(x11.read(TvKey.Ok, down = true, longOk = false), "a real press after the hold is a new press")
     }
+
+    @Test
+    fun theFirstWindowsRepeatAfterTheRepeatDelayIsStillTheSameHold() {
+        var now = 0L
+        val reader = TvPressReader { now }
+        assertNotNull(reader.read(TvKey.Ok, down = true, longOk = false))
+        // Windows' first repeat arrives 250-660 ms after the down (past REPEAT_GAP_MS), with no release in between
+        now += 500
+        assertNull(reader.read(TvKey.Ok, down = true, longOk = false), "a delayed first repeat without a release is the same hold")
+        now += 40
+        assertNull(reader.read(TvKey.Ok, down = true, longOk = false))
+        now += 40
+        assertNull(reader.read(TvKey.Ok, down = false, longOk = false))
+        now += 100
+        assertNotNull(reader.read(TvKey.Ok, down = true, longOk = false), "after the release a new press counts")
+    }
+
+    @Test
+    fun aLostReleaseIsRecoveredByInactivity() {
+        var now = 0L
+        val beforeRepeat = TvPressReader { now }
+        assertNotNull(beforeRepeat.read(TvKey.Ok, down = true, longOk = false))
+        now += TvPressReader.FIRST_REPEAT_IDLE_MS + 1
+        assertNotNull(beforeRepeat.read(TvKey.Ok, down = true, longOk = false), "after a long quiet time the lost release is forgotten: a new press")
+
+        now = 0L
+        val afterRepeat = TvPressReader { now }
+        assertNotNull(afterRepeat.read(TvKey.Ok, down = true, longOk = false))
+        now += 40
+        assertNull(afterRepeat.read(TvKey.Ok, down = true, longOk = false))
+        now += TvPressReader.REPEAT_IDLE_MS + 1
+        assertNotNull(afterRepeat.read(TvKey.Ok, down = true, longOk = false), "after the repeat stream stops the next down is a new press")
+    }
+
+    @Test
+    fun clearOkHoldForgetsAHeldOkAtOnce() {
+        var now = 0L
+        val reader = TvPressReader { now }
+        assertNotNull(reader.read(TvKey.Ok, down = true, longOk = false))
+        now += 40
+        assertNull(reader.read(TvKey.Ok, down = true, longOk = false))
+        reader.clearOkHold()
+        now += 1
+        assertNotNull(reader.read(TvKey.Ok, down = true, longOk = false), "after a focus loss / another key the next OK is fresh, even a moment later")
+    }
 }

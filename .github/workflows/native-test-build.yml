@@ -3,7 +3,7 @@ name: e-cloudstream Windows and Linux build
 # Test build for the experimental native-resume fork: runs the resume unit
 # tests, produces a portable ZIP, MSI and Inno Setup installer on Windows and the
 # Linux packages on Ubuntu, and publishes both together as an unofficial, unsigned
-# Eimon prerelease (nothing is published when a test or either build fails).
+# E-Cloudstream prerelease (nothing is published when a test or either build fails).
 
 on:
   push:
@@ -35,6 +35,14 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      # The staged handoff test runs the launcher of tools/eimon-sync, which needs Node 24+. Pin it here so the test does not depend on
+      # whatever Node the runner image ships. EIMON_REQUIRE_INTEROP is deliberately not set: the private e-cloudstream-sync repository is
+      # never fetched in public CI, so the test's optional parts skip (reported as skipped) and only fail when the flag is set locally.
+      - name: Set up Node 24 for the staged E-Cloudstream Sync handoff test
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.23.0"
 
       - name: Run Windows compatibility, player, resume and updater tests
         run: ./gradlew :android:test :app:test :library:jvmTest --tests "com.lagradost.cloudstream3.resume.*" --no-daemon
@@ -69,6 +77,9 @@ jobs:
           if (-not $ver) { throw "Desktop version not found" }
           & $iscc "/DAppVersion=$ver" "tools\installer\cloudstream.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed" }
+
+      - name: Verify bundled E-Cloudstream Sync in Windows packages
+        run: pwsh -NoProfile -File tools/sync/verify-windows-packages.ps1
 
       - name: Upload portable ZIP
         uses: actions/upload-artifact@v4
@@ -123,6 +134,12 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:linuxPackages -PrequireRpm=true --no-daemon
 
+      - name: Install RPM extraction tools for release verification
+        run: sudo apt-get update && sudo apt-get install -y rpm2cpio cpio
+
+      - name: Verify bundled E-Cloudstream Sync in Linux packages
+        run: bash tools/sync/verify-linux-packages.sh
+
       - name: Upload Linux packages
         uses: actions/upload-artifact@v4
         with:
@@ -144,7 +161,7 @@ jobs:
           path: packages
           merge-multiple: true
 
-      - name: Publish Eimon GitHub prerelease
+      - name: Publish E-Cloudstream GitHub prerelease
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

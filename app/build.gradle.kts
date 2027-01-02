@@ -1,3 +1,4 @@
+import groovy.json.JsonSlurper
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.w3c.dom.Element
 import org.w3c.dom.Node
@@ -8,6 +9,8 @@ import java.io.DataOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URI
+import java.nio.file.Files
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -1624,20 +1627,238 @@ tasks.matching { it.name == "createDistributable" || it.name == "prepareAppResou
     inputs.dir(layout.projectDirectory.dir("native"))
 }
 
+// E-Cloudstream Sync launcher and pinned official Node.js runtime bundled with every package:
+//   Windows: <folder of CloudStream.exe>/eimon-sync/{node.exe,src/launcher.mjs,...}
+//   Linux:   <parent of bin>/eimon-sync/{node,src/launcher.mjs,...}
+// Sources come from the allowlisted vendor staging directory (tools/sync/README.md); the
+// Node runtime is downloaded from nodejs.org and verified against tools/sync/node-runtime.json.
+val ecsSyncPin = rootProject.layout.projectDirectory.file("tools/sync/node-runtime.json")
+val ecsSyncAllowlist = rootProject.layout.projectDirectory.file("tools/sync/allowlist.json")
+val ecsSyncSourceDir = rootProject.layout.projectDirectory.dir("tools/eimon-sync")
+val ecsSyncBundleDir = layout.buildDirectory.dir("eimon-sync/bundle")
+
+@Suppress("UNCHECKED_CAST")
+fun readSyncJson(file: File): Map<String, Any?> = JsonSlurper().parse(file) as Map<String, Any?>
+
+fun sha256Of(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buffer = ByteArray(1 shl 20)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+}
+
+val syncForbiddenPatterns = listOf(
+    Regex("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----") to "private key block",
+    Regex("\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\\b|\\bgithub_pat_[A-Za-z0-9_]{20,}\\b") to "GitHub token",
+    Regex("\\bsk-[A-Za-z0-9_-]{20,}\\b") to "OpenAI-style secret key",
+    Regex("\\bAKIA[0-9A-Z]{16}\\b") to "AWS access key id",
+    Regex("\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b") to "Slack token",
+    Regex("(?<![\\d.])(?:10\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|192\\.168\\.\\d{1,3}\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01])\\.\\d{1,3}\\.\\d{1,3})(?![\\d.])") to "private IPv4 address",
+)
+
+tasks.register("stageSyncBundle") {
+    group = "distribution"
+    description = "Stages the vendored E-Cloudstream Sync launcher and the pinned official Node.js runtime"
+    inputs.files(ecsSyncPin, ecsSyncAllowlist, ecsSyncSourceDir.asFileTree)
+    outputs.dir(ecsSyncBundleDir)
+    doLast {
+        fun fail(message: String): Nothing = throw GradleException("E-Cloudstream Sync bundle: $message")
+        val allow = readSyncJson(ecsSyncAllowlist.asFile)
+        val allowedFiles = (allow["files"] as List<*>).map { it as String }
+        val entrypoint = allow["entrypoint"] as String
+        val forbiddenLiterals = (allow["forbiddenLiterals"] as? List<*>)?.map { it as String } ?: emptyList()
+        val vendor = ecsSyncSourceDir.asFile
+        val manifestFile = File(vendor, "vendor-manifest.json")
+        if (!vendor.isDirectory || !File(vendor, entrypoint).isFile || !manifestFile.isFile) {
+            fail("the launcher sources are not vendored in tools/eimon-sync. Run \"node tools/sync/vendor-sync.mjs\" from the repository root (see tools/sync/README.md); they are kept out of the public fork until the final release procedure.")
+        }
+        if (vendor.walkTopDown().any { Files.isSymbolicLink(it.toPath()) }) {
+            fail("tools/eimon-sync must not contain symlinks")
+        }
+        val manifest = readSyncJson(manifestFile)
+        val manifestFiles = (manifest["files"] as? Map<*, *>)?.entries?.associate { (it.key as String) to it.value } ?: fail("vendor-manifest.json has no files map")
+        if (manifestFiles.keys != allowedFiles.toSet()) {
+            fail("tools/eimon-sync/vendor-manifest.json does not match tools/sync/allowlist.json")
+        }
+        val actual = vendor.walkTopDown().filter { it.isFile }.map { it.relativeTo(vendor).invariantSeparatorsPath }.toSet()
+        val expectedAll = allowedFiles.toSet() + "vendor-manifest.json"
+        if (actual != expectedAll) {
+            fail("tools/eimon-sync must contain exactly the allowlisted files plus vendor-manifest.json (unexpected ${(actual - expectedAll).sorted()}, missing ${(expectedAll - actual).sorted()})")
+        }
+        for (rel in allowedFiles) {
+            if (!Regex("^(?:package\\.json|src/[A-Za-z0-9._-]+\\.mjs)$").matches(rel)) fail("allowlist contains an unsafe path: $rel")
+            val file = File(vendor, rel.replace('/', File.separatorChar))
+            if (file.length() > 4L * 1024 * 1024) fail("$rel is unexpectedly large for a runtime source file")
+            val text = String(file.readBytes(), Charsets.UTF_8)
+            if (text.contains('\u0000')) fail("$rel contains NUL bytes")
+            for (literal in forbiddenLiterals) {
+                if (literal.isNotEmpty() && text.contains(literal)) fail("$rel contains a forbidden personal or server literal")
+            }
+            for ((pattern, kind) in syncForbiddenPatterns) {
+                if (pattern.containsMatchIn(text)) fail("$rel looks like it contains a secret ($kind)")
+            }
+            val entry = manifestFiles[rel] as? Map<*, *> ?: fail("vendor-manifest.json has no entry for $rel")
+            if (entry["sha256"] != sha256Of(file) || (entry["size"] as? Number)?.toLong() != file.length()) {
+                fail("$rel does not match vendor-manifest.json; rerun tools/sync/vendor-sync.mjs and review the change")
+            }
+        }
+
+        val pin = readSyncJson(ecsSyncPin.asFile)
+        val version = pin["version"] as String
+        val baseUrl = pin["baseUrl"] as String
+        val osName = System.getProperty("os.name").lowercase()
+        val platformKey = when {
+            osName.contains("win") -> "windows-x64"
+            osName.contains("linux") -> "linux-x64"
+            else -> fail("only Windows and Linux packaging is supported (host os: $osName)")
+        }
+        val targets = pin["targets"] as? Map<*, *> ?: fail("node-runtime.json has no targets")
+        val target = targets[platformKey] as? Map<*, *> ?: fail("node-runtime.json has no target $platformKey")
+        fun text(key: String): String = target[key] as? String ?: fail("node-runtime.json target $platformKey is missing $key")
+        fun number(key: String): Long = (target[key] as? Number)?.toLong() ?: fail("node-runtime.json target $platformKey is missing $key")
+        val archiveName = text("archive")
+        val archiveType = text("archiveType")
+        val archiveHash = text("archiveSha256")
+        val archiveSize = number("archiveSize")
+        val binaryEntry = text("binaryEntry")
+        val binaryHash = text("binarySha256")
+        val binarySize = number("binarySize")
+        val bundleBinary = text("bundleBinary")
+        val licenseEntry = text("licenseEntry")
+        val licenseHash = text("licenseSha256")
+        val licenseSize = number("licenseSize")
+        val bundleLicense = text("bundleLicense")
+        fun matches(file: File, hash: String, size: Long): Boolean = file.isFile && file.length() == size && sha256Of(file) == hash
+
+        val work = ecsSyncBundleDir.get().asFile.parentFile
+        val cacheRoot = (project.findProperty("syncNodeCache") as String?)?.takeIf { it.isNotBlank() }?.let { File(it) }
+            ?: File(work, "cache")
+        val cacheDir = cacheRoot.apply { mkdirs() }
+        val archive = File(cacheDir, archiveName)
+        if (!matches(archive, archiveHash, archiveSize)) {
+            archive.delete()
+            val part = File(cacheDir, "$archiveName.part")
+            var lastError: Exception? = null
+            var downloaded = false
+            for (attempt in 1..2) {
+                try {
+                    part.delete()
+                    val url = URI(baseUrl + archiveName).toURL()
+                    val connection = url.openConnection() as HttpURLConnection
+                    try {
+                        connection.instanceFollowRedirects = true
+                        connection.connectTimeout = 30_000
+                        connection.readTimeout = 180_000
+                        connection.setRequestProperty("User-Agent", "e-cloudstream-packaging/1")
+                        val code = connection.responseCode
+                        if (code !in 200..299) error("HTTP $code from $url")
+                        connection.inputStream.use { input -> part.outputStream().use { output -> input.copyTo(output) } }
+                    } finally {
+                        connection.disconnect()
+                    }
+                    if (!matches(part, archiveHash, archiveSize)) {
+                        error("SHA-256 or size mismatch for $archiveName (expected $archiveSize bytes, sha256 $archiveHash)")
+                    }
+                    if (!part.renameTo(archive)) {
+                        part.copyTo(archive, overwrite = true)
+                        part.delete()
+                    }
+                    downloaded = true
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    part.delete()
+                }
+            }
+            if (!downloaded) fail("could not download and verify the official Node.js runtime $archiveName from ${baseUrl}: ${lastError?.message}")
+        }
+
+        val bundle = ecsSyncBundleDir.get().asFile.also { it.deleteRecursively(); it.mkdirs() }
+        val extractDir = File(work, "extract").also { it.deleteRecursively(); it.mkdirs() }
+        try {
+            fun extractEntry(entry: String, dest: File) {
+                dest.parentFile.mkdirs()
+                when (archiveType) {
+                    "zip" -> ZipFile(archive).use { zip ->
+                        val ze = zip.getEntry(entry) ?: fail("$archiveName does not contain $entry")
+                        zip.getInputStream(ze).use { input -> dest.outputStream().use { output -> input.copyTo(output) } }
+                    }
+                    "tar.xz" -> {
+                        val source = File(extractDir, entry.replace('/', File.separatorChar))
+                        if (!source.isFile) {
+                            val proc = ProcessBuilder("tar", "-xf", archive.absolutePath, "-C", extractDir.absolutePath, entry).redirectErrorStream(true).start()
+                            val log = proc.inputStream.bufferedReader().readText()
+                            if (proc.waitFor() != 0) fail("could not extract $entry from $archiveName with tar: ${log.trim()}")
+                        }
+                        if (!source.isFile) fail("$archiveName did not yield $entry")
+                        source.copyTo(dest, overwrite = true)
+                    }
+                    else -> fail("unsupported Node.js archive type: $archiveType")
+                }
+            }
+            val binOut = File(bundle, bundleBinary)
+            val licOut = File(bundle, bundleLicense)
+            extractEntry(binaryEntry, binOut)
+            extractEntry(licenseEntry, licOut)
+            if (!matches(binOut, binaryHash, binarySize)) fail("extracted Node.js binary does not match the pinned SHA-256 and size")
+            if (!matches(licOut, licenseHash, licenseSize)) fail("extracted Node.js license does not match the pinned SHA-256 and size")
+            if (platformKey == "linux-x64" && !binOut.setExecutable(true, false)) fail("could not mark the Linux Node.js runtime executable")
+            val check = ProcessBuilder(binOut.absolutePath, "--version").redirectErrorStream(true).start()
+            val checkOut = check.inputStream.bufferedReader().readText().trim()
+            if (check.waitFor() != 0 || checkOut != "v$version") {
+                fail("bundled Node.js runtime did not report v$version (exit ${check.exitValue()}, output: $checkOut)")
+            }
+        } finally {
+            extractDir.deleteRecursively()
+        }
+
+        for (rel in allowedFiles) {
+            val dest = File(bundle, rel.replace('/', File.separatorChar))
+            dest.parentFile.mkdirs()
+            File(vendor, rel.replace('/', File.separatorChar)).copyTo(dest, overwrite = true)
+        }
+        manifestFile.copyTo(File(bundle, "vendor-manifest.json"), overwrite = true)
+        File(bundle, "RUNTIME-NOTICE.txt").writeText(
+            """
+            E-Cloudstream Sync launcher runtime bundled with e-cloudstream
+
+            Launcher sources
+              Vendored from the private e-cloudstream-sync repository using the allowlist in
+              tools/sync/allowlist.json. See vendor-manifest.json for the exact files and SHA-256 hashes.
+
+            Node.js runtime
+              Version: $version (official build, ${pin["checksumsUrl"]})
+              Archive: $archiveName
+              Archive SHA-256: $archiveHash
+              Binary: $bundleBinary (SHA-256 $binaryHash)
+              License: see $bundleLicense (Node.js and its bundled third-party components)
+            """.trimIndent() + "\n",
+        )
+        println("stageSyncBundle: staged E-Cloudstream Sync launcher with Node.js v$version ($platformKey) in ${bundle.absolutePath}")
+    }
+}
+
 // Portable build: ./gradlew :app:portableDist -> dist/CloudStream-Portable/CloudStream.exe
 // Nothing to install; because of portable.txt everything the app stores goes to the data folder next to the exe.
 tasks.register<Copy>("portableDist") {
     group = "distribution"
     description = "Portable app folder (no installer) in dist/CloudStream-Portable"
-    dependsOn("createDistributable")
+    dependsOn("createDistributable", "stageSyncBundle")
     val target = rootProject.layout.projectDirectory.dir("dist/CloudStream-Portable")
     from(layout.buildDirectory.dir("compose/binaries/main/app/CloudStream"))
+    from(ecsSyncBundleDir) { into("eimon-sync") }
     from("src/main/splash") { into("app") }
     from(rootProject.layout.projectDirectory.file("LICENSE"))
     into(target)
     doFirst {
         // an older copy must not leave stale jars behind; the data folder stays
-        delete(target.dir("app"), target.dir("runtime"))
+        delete(target.dir("app"), target.dir("runtime"), target.dir("eimon-sync"))
     }
     doLast {
         target.file("portable.txt").asFile.writeText(
@@ -1762,6 +1983,7 @@ fun fixLinuxImagePermissions(root: File) {
     File(root, "lib/runtime/bin").listFiles()?.forEach { if (it.isFile) it.setExecutable(true, false) }
     File(root, "lib/runtime/lib/jspawnhelper").takeIf { it.isFile }?.setExecutable(true, false)
     File(root, "install-desktop-entry.sh").takeIf { it.isFile }?.setExecutable(true, false)
+    File(root, "eimon-sync/node").takeIf { it.isFile }?.setExecutable(true, false)
 }
 
 // Staged Linux app image (on native Linux tmpdir for clean POSIX permissions even under WSL2):
@@ -1769,7 +1991,7 @@ fun fixLinuxImagePermissions(root: File) {
 tasks.register("linuxImage") {
     group = "distribution"
     description = "Staged Linux app image with compressed JRE runtime"
-    dependsOn("createDistributable")
+    dependsOn("createDistributable", "stageSyncBundle")
     onlyIf { !System.getProperty("os.name").lowercase().contains("win") }
     val distDir = layout.buildDirectory.dir("compose/binaries/main/app/CloudStream")
     val splashDir = layout.projectDirectory.dir("src/main/splash")
@@ -1785,6 +2007,7 @@ tasks.register("linuxImage") {
             if (f.isFile) f.copyTo(File(appDir, f.name), overwrite = true)
         }
         license.asFile.copyTo(File(root, "LICENSE"), overwrite = true)
+        ecsSyncBundleDir.get().asFile.copyRecursively(File(root, "eimon-sync"), overwrite = true)
         File(root, "README-LINUX.txt").writeText(readme.asFile.readText().replace("\r\n", "\n"))
         File(root, "install-desktop-entry.sh").writeText(desktopScript.asFile.readText().replace("\r\n", "\n"))
         patchLinuxLauncherOptions(root)
@@ -1840,6 +2063,8 @@ tasks.register("linuxDeb") {
             }
             val docDir = File(stage, "usr/share/doc/cloudstream").apply { mkdirs() }
             license.asFile.copyTo(File(docDir, "copyright"), overwrite = true)
+            File(ecsSyncBundleDir.get().asFile, "LICENSE-node.txt").copyTo(File(docDir, "LICENSE-node.txt"), overwrite = true)
+            File(ecsSyncBundleDir.get().asFile, "RUNTIME-NOTICE.txt").copyTo(File(docDir, "RUNTIME-NOTICE.txt"), overwrite = true)
 
             val installedKb = runLinuxCmd("du", "-sk", File(stage, "opt").absolutePath).trim().substringBefore('\t').toLongOrNull() ?: 250_000L
             val debVer = version.replace("-", "~")
@@ -1930,6 +2155,11 @@ tasks.register("linuxAppImage") {
                 set -e
                 JAVA_TOOL_OPTIONS="${dl}{JAVA_TOOL_OPTIONS:+${dl}JAVA_TOOL_OPTIONS }--add-opens=java.desktop/java.awt.event=ALL-UNNAMED"
                 export JAVA_TOOL_OPTIONS
+                # Linux AppImage runs from a temporary mount (or extract folder): the app disables profile handoff and never saves that path.
+                # the launcher's current and legacy marker names are both set, so either generation of launcher sees the AppImage
+                E_CLOUDSTREAM_SYNC_APPIMAGE=1
+                EIMON_SYNC_APPIMAGE=1
+                export E_CLOUDSTREAM_SYNC_APPIMAGE EIMON_SYNC_APPIMAGE
                 HERE="${dl}(dirname "${dl}(readlink -f "${dl}0")")"
                 exec "${dl}HERE/usr/opt/cloudstream/bin/CloudStream" "${dl}@"
                 """.trimIndent() + "\n",
@@ -1987,8 +2217,10 @@ tasks.register("linuxArch") {
             File(appsDir, "cloudstream-tv.desktop").writeText(linuxTvDesktopEntry("/opt/cloudstream/bin/CloudStream", "cloudstream"))
             val iconTarget = File(stage, "usr/share/icons/hicolor/256x256/apps/cloudstream.png").apply { parentFile.mkdirs() }
             icon.asFile.copyTo(iconTarget, overwrite = true)
-            val licTarget = File(stage, "usr/share/licenses/cloudstream/LICENSE").apply { parentFile.mkdirs() }
-            license.asFile.copyTo(licTarget, overwrite = true)
+            val licDir = File(stage, "usr/share/licenses/cloudstream").apply { mkdirs() }
+            license.asFile.copyTo(File(licDir, "LICENSE"), overwrite = true)
+            File(ecsSyncBundleDir.get().asFile, "LICENSE-node.txt").copyTo(File(licDir, "LICENSE-node.txt"), overwrite = true)
+            File(ecsSyncBundleDir.get().asFile, "RUNTIME-NOTICE.txt").copyTo(File(licDir, "RUNTIME-NOTICE.txt"), overwrite = true)
 
             val sizeBytes = runLinuxCmd("du", "-sb", File(stage, "opt").absolutePath).trim().substringBefore('\t').toLongOrNull() ?: 260_000_000L
             val archVer = version.replace("-", "_")
@@ -2104,6 +2336,8 @@ tasks.register("linuxRpm") {
                 install -m 0644 "${icon.asFile.absolutePath}" %{buildroot}/usr/share/icons/hicolor/256x256/apps/cloudstream.png
                 mkdir -p %{buildroot}/usr/share/licenses/cloudstream
                 install -m 0644 "${license.asFile.absolutePath}" %{buildroot}/usr/share/licenses/cloudstream/LICENSE
+                install -m 0644 "${File(ecsSyncBundleDir.get().asFile, "LICENSE-node.txt").absolutePath}" %{buildroot}/usr/share/licenses/cloudstream/LICENSE-node.txt
+                install -m 0644 "${File(ecsSyncBundleDir.get().asFile, "RUNTIME-NOTICE.txt").absolutePath}" %{buildroot}/usr/share/licenses/cloudstream/RUNTIME-NOTICE.txt
 
                 %post
                 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
@@ -2122,6 +2356,8 @@ tasks.register("linuxRpm") {
                 /usr/share/applications/cloudstream-tv.desktop
                 /usr/share/icons/hicolor/256x256/apps/cloudstream.png
                 %license /usr/share/licenses/cloudstream/LICENSE
+                %license /usr/share/licenses/cloudstream/LICENSE-node.txt
+                /usr/share/licenses/cloudstream/RUNTIME-NOTICE.txt
                 """.trimIndent() + "\n",
             )
             runLinuxCmd("rpmbuild", "--define", "_topdir ${topDir.absolutePath}", "-bb", spec.absolutePath)
@@ -2149,7 +2385,7 @@ tasks.register("linuxPackages") {
 tasks.register("installerImage") {
     group = "distribution"
     description = "Staged Windows installer app image in app/build/installer/CloudStream"
-    dependsOn("createDistributable")
+    dependsOn("createDistributable", "stageSyncBundle")
     val image = layout.buildDirectory.dir("compose/binaries/main/app/CloudStream")
     val staging = layout.buildDirectory.dir("installer")
     val splash = layout.projectDirectory.dir("src/main/splash")
@@ -2160,6 +2396,7 @@ tasks.register("installerImage") {
         image.get().asFile.copyRecursively(root, overwrite = true)
         splash.asFile.copyRecursively(File(root, "app"), overwrite = true)
         license.asFile.copyTo(File(root, "LICENSE"), overwrite = true)
+        ecsSyncBundleDir.get().asFile.copyRecursively(File(root, "eimon-sync"), overwrite = true)
         compressRuntime(root)
         trainStartupArchive(root)
         println("installerImage: ${root.absolutePath}")

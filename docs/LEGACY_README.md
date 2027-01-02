@@ -21,7 +21,7 @@ In **Settings → Appearance → Touchscreen swipes**, use **Auto** for Windows 
 
 If a touchscreen driver does not expose Windows' touch signature, choose **On**. This fallback also enables ordinary mouse drag-to-scroll. Choose **Off** to disable the compatibility handler. This is single-finger input support, not pinch zoom, and does not automatically open the Windows touch keyboard. Physical touchscreen behaviour still needs device confirmation.
 
-### Eimon downloads
+### E-Cloudstream downloads
 
 Download unsigned test builds from **[this fork's Releases](https://github.com/mohamedyassine-benmiled/eimon-cloudstream-windows/releases)**: setup EXE, MSI, portable ZIP and `SHA256SUMS.txt`. The Native test build workflow runs tests and publishes a GitHub prerelease on each push to `feature/native-extension-resume`, or when manually dispatched. These packages enable the experimental native account-resume bridge. Displayed versions, filenames and release tags contain `-eimon`; Windows installer metadata remains numeric as required by MSI.
 

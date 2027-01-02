@@ -1,4 +1,4 @@
-CloudStream for Linux (EXPERIMENTAL)
+e-cloudstream for Linux (EXPERIMENTAL)
 ====================================
 
 This is an experimental build of CloudStream for Linux (x86-64).
@@ -21,6 +21,7 @@ Packages available
       chmod +x CloudStream-*-linux-x64.AppImage
       ./CloudStream-*-linux-x64.AppImage
       (Make sure libmpv is installed on your system; see below.)
+Note: profile switching/closing through E-Cloudstream Sync is disabled in an AppImage because the app runs from a temporary mount; pairing and listing stay available.
 
   - Portable archive (.tar.gz):
       1. Unpack:            tar xzf CloudStream-*-linux-x64.tar.gz

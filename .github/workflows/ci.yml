@@ -88,6 +88,12 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # The staged handoff test runs the launcher of tools/eimon-sync, which needs Node 24+.
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.23.0"
+
       - name: Compile and run tests
         run: xvfb-run -a ./gradlew :library:jvmTest :android:test :app:test :app:assemble --no-daemon
 
@@ -120,6 +126,12 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      # The staged handoff test runs the launcher of tools/eimon-sync, which needs Node 24+.
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.23.0"
 
       - name: Compile and run tests (Windows native checks)
         run: .\gradlew.bat :library:jvmTest :android:test :app:test :app:assemble --no-daemon --continue

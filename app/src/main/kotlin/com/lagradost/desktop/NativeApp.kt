@@ -82,6 +82,8 @@ fun ApplicationScope.NativeWindow() {
         snapshotFlow { WindowGeometry.capture(state) }
             .collectLatest { snapshot ->
                 delay(400)
+                // not into the Default data folder before Default was chosen
+                com.lagradost.desktop.sync.StartupResolution.app.awaitNotBlocking()
                 withContext(Dispatchers.IO) {
                     WindowGeometry.persist(snapshot)
                 }
@@ -139,16 +141,20 @@ private fun StartupNavigation() {
 private fun ApplicationScope.NativeWindowContent(state: WindowState) {
     Window(
         onCloseRequest = {
-            WindowGeometry.update(state)
-            SingleInstanceIpc.stopServer()
-            for (step in listOf(ActivityStack::destroyAll, MainActivity::deleteFilesOnExit)) {
-                try {
-                    step()
-                } catch (t: Throwable) {
-                    android.util.Log.e("NativeApp", "shutdown step failed", t)
+            // A handoff writes `proceed` here, before any shutdown step; if that fails the window stays open.
+            if (com.lagradost.desktop.platform.AppShutdown.beforeShutdown()) {
+                val local = !com.lagradost.desktop.sync.StartupResolution.app.blocking
+                if (local) WindowGeometry.update(state)
+                SingleInstanceIpc.stopServer()
+                for (step in shutdownSteps(local)) {
+                    try {
+                        step()
+                    } catch (t: Throwable) {
+                        android.util.Log.e("NativeApp", "shutdown step failed", t)
+                    }
                 }
+                exitApplication()
             }
-            exitApplication()
         },
         state = state,
         title = com.lagradost.desktop.ui.shell.ShellState.windowTitle,
@@ -169,6 +175,12 @@ private fun ApplicationScope.NativeWindowContent(state: WindowState) {
             androidx.compose.runtime.withFrameNanos { }
             com.lagradost.desktop.platform.StartupProfile.mark("first frame rendered")
             com.lagradost.cloudstream3.plugins.PluginLoadGate.firstFrame.complete(Unit)
+        }
+        // the frame clock above ticks before anything reaches the graphics card: the automatic renderer choice asks Skiko
+        LaunchedEffect(window) {
+            androidx.compose.runtime.withFrameNanos { }
+            com.lagradost.desktop.platform.FramePresentation.awaitDrawnFrame({ com.lagradost.desktop.platform.FramePresentation.probe(window) })
+            com.lagradost.desktop.platform.Graphics.markFrameRendered()
         }
         // files and links dropped on the window (a video plays, subtitles are added, a CloudStream link opens): the drawing surface exists once the window shows
         LaunchedEffect(window) { delay(1500); com.lagradost.desktop.ui.DropOpen.install(window) }
@@ -227,10 +239,7 @@ private fun ApplicationScope.NativeWindowContent(state: WindowState) {
             // so Alt-Tab focus changes do not recompose NativeWindow's root FluentTheme scope.
             WindowHooksKeeper(window, state)
             // tracker changes that could not be sent last time (service down, offline) are tried again, a minute after the start
-            LaunchedEffect(Unit) {
-                delay(60_000)
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { com.lagradost.desktop.core.SyncRetry.resume() }
-            }
+            LaunchedEffect(Unit) { retryTrackersAfterStartup(com.lagradost.desktop.DesktopBootstrap.engineReady) }
             // Android widgets (extension screens, engine dialogs) follow the same colours.
             // Update volatile color fields immediately and populate Android Theme off the EDT so first frame never stalls on IndexedResourceTable.
             LaunchedEffect(c) {
@@ -242,12 +251,12 @@ private fun ApplicationScope.NativeWindowContent(state: WindowState) {
                 ThemeBridge.textColorPrimary = c.text.toArgb()
                 ThemeBridge.textColorSecondary = c.textSecondary.toArgb()
                 ThemeBridge.isDark = c.dark
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    runCatching {
-                        ThemeBridge.populate(com.lagradost.desktop.DesktopBootstrap.activity.theme)
-                        ThemeBridge.populate(com.lagradost.desktop.runtime.AndroidRuntime.context.theme)
-                    }
-                }
+                // the activity exists only once the engine started
+                populateThemesWhenReady(
+                    com.lagradost.desktop.DesktopBootstrap.engineReady,
+                    { ThemeBridge.populate(com.lagradost.desktop.DesktopBootstrap.activity.theme) },
+                    { ThemeBridge.populate(com.lagradost.desktop.runtime.AndroidRuntime.context.theme) },
+                )
             }
             val density = LocalDensity.current
             Box(
@@ -284,6 +293,8 @@ private fun ApplicationScope.NativeWindowContent(state: WindowState) {
                     ExternalTitleBar()
                     // clipped: the ambient artwork behind the pages is drawn larger than the window and spilled over the title bar (a colour fade in it)
                     Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
+                        // Normal startup: with synced profiles the chooser owns the window before the engine/Default UI is composed.
+                        com.lagradost.desktop.ui.StartupSyncHost(Modifier.fillMaxSize()) {
                         com.lagradost.desktop.ui.fluent.ScaledContent {
                             val pageFocus = remember { FocusRequester() }
                             val pageHasFocus = remember { booleanArrayOf(false) }
@@ -308,6 +319,7 @@ private fun ApplicationScope.NativeWindowContent(state: WindowState) {
                             // the native video player draws these in its controls window (this layer is behind the video then)
                             WindowModalOverlays()
                         }
+                        }
                     }
                 }
                 // a maximized or fullscreen window shows it over the app while the pointer is at the top edge
@@ -319,6 +331,32 @@ private fun ApplicationScope.NativeWindowContent(state: WindowState) {
                 PortableResizeEdges()
             }
         }
+    }
+}
+
+/** The steps of a normal close. [local] false: Default was never chosen, so its list of temporary files is left as it is */
+internal fun shutdownSteps(local: Boolean): List<() -> Unit> = listOfNotNull(
+    com.lagradost.desktop.platform.Graphics::markCleanExit,
+    ActivityStack::destroyAll,
+    if (local) MainActivity::deleteFilesOnExit else null,
+)
+
+/** Tracker changes kept from last time are sent a minute after Default started, never before a profile is chosen */
+internal suspend fun retryTrackersAfterStartup(
+    engineReady: kotlinx.coroutines.Deferred<Unit>,
+    wait: suspend (Long) -> Unit = { delay(it) },
+    resume: suspend () -> Unit = { withContext(Dispatchers.IO) { com.lagradost.desktop.core.SyncRetry.resume() } },
+) {
+    engineReady.await()
+    wait(60_000)
+    resume()
+}
+
+/** Each theme on its own: one that fails does not keep the other from getting the colours */
+internal suspend fun populateThemesWhenReady(engineReady: kotlinx.coroutines.Deferred<Unit>, vararg themes: () -> Unit) {
+    engineReady.await()
+    withContext(Dispatchers.IO) {
+        themes.forEach { populate -> runCatching(populate).onFailure { android.util.Log.w("NativeApp", "theme not updated: $it") } }
     }
 }
 
@@ -353,6 +391,23 @@ object NativeKeys {
     fun onPreviewKey(e: KeyEvent): Boolean {
         // a shortcut being recorded (Settings > Keyboard shortcuts) takes every key, also the ones the app uses
         com.lagradost.desktop.ui.screens.player.KeyRecorder.listener?.let { return it(e) }
+        // The normal-startup Sync profile chooser owns the keyboard: Compose focus moves between its rows
+        // (arrow keys use onKey below), Enter/Space/OK activate the focused row in the chooser itself, and
+        // window-wide shortcuts, player keys and TV layers stay out.
+        if (com.lagradost.desktop.ui.StartupSyncWindowState.chooserVisible) {
+            com.lagradost.desktop.ui.fluent.InputMode.lastInputAt = System.currentTimeMillis()
+            if (e.type == KeyEventType.KeyDown) {
+                when (e.key) {
+                    Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight,
+                    Key.Enter, Key.NumPadEnter, Key.DirectionCenter, Key.Spacebar ->
+                        com.lagradost.desktop.ui.fluent.InputMode.keyboard = true
+                    else -> Unit
+                }
+            }
+            return false
+        }
+        // still checking which profiles there are: nothing takes keys
+        if (com.lagradost.desktop.sync.StartupResolution.app.blocking) return true
         com.lagradost.desktop.ui.fluent.InputMode.lastInputAt = System.currentTimeMillis()
         // TV mode: the remote's keys go to the page, the menu, the keyboard or the player's TV controls; null means the desktop handling below takes this one
         com.lagradost.desktop.ui.tv.tvKey(e)?.let { return it }
@@ -468,6 +523,8 @@ object NativeKeys {
      */
     fun onKey(e: KeyEvent): Boolean {
         if (e.type != KeyEventType.KeyDown || e.isAltPressed || e.isCtrlPressed) return false
+        // the arrows move between the chooser's rows; before it shows there is nothing to move
+        if (com.lagradost.desktop.sync.StartupResolution.app.blocking && !com.lagradost.desktop.ui.StartupSyncWindowState.chooserVisible) return false
         if (Navigator.current.route is com.lagradost.desktop.core.Route.Player && Overlays.dialogs.isEmpty()) return false
         val direction = when (e.key) {
             Key.DirectionLeft -> androidx.compose.ui.focus.FocusDirection.Left
@@ -545,6 +602,9 @@ internal fun isTvDialogBack(tvMode: Boolean, key: Key, raw: Long, textInputFocus
 object NativeLinks {
     private val pendingLock = Any()
     private val pendingLinks = ArrayDeque<String>()
+    /** How many links wait for the local app to start (shown by the startup chooser) */
+    var held by mutableStateOf(0)
+        private set
     @Volatile
     private var readyForLinks = false
 
@@ -557,6 +617,7 @@ object NativeLinks {
                 true
             } else {
                 pendingLinks.addLast(link)
+                held = pendingLinks.size
                 false
             }
         }
@@ -570,6 +631,7 @@ object NativeLinks {
             if (pendingLinks.isEmpty()) emptyList()
             else pendingLinks.toList().also { pendingLinks.clear() }
         }
+        held = 0
         queued.forEach(::openNow)
     }
 
@@ -578,6 +640,7 @@ object NativeLinks {
             readyForLinks = false
             pendingLinks.clear()
         }
+        held = 0
     }
 
     internal var openHandlerForTest: ((String) -> Unit)? = null

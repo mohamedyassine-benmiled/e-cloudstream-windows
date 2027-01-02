@@ -71,7 +71,8 @@ object LowEnd {
  *
  *  - the user picks OpenGL or Software (Settings > General > Performance), and the choice is used from the next start;
  *  - Automatic notices a start that did not become healthy (the app was gone or killed within 20 s of the window opening, twice in a row) and moves one
- *    step down the list Direct3D, OpenGL, Software for good, until the user picks Automatic again.
+ *    step down the list Direct3D, OpenGL, Software for good, until the user picks Automatic again. A window closed on purpose counts as healthy only
+ *    after its first frame was rendered or the user used it; closing a blank window with the OS close button does not.
  *
  * The state is `files/graphics.txt` (`level=` the renderer reached, `pending=` starts since the last healthy one). `-Dskiko.renderApi=...` on the command line wins over all of it.
  */
@@ -82,6 +83,9 @@ object Graphics {
     // Direct3D exists only on Windows (skiko refuses it elsewhere and the window is never made): Linux starts with OpenGL
     private val windows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
     private val chain = if (windows) listOf("DIRECT3D", "OPENGL", "SOFTWARE_FAST") else listOf("OPENGL", "SOFTWARE_FAST")
+
+    /** Serialises [autoLevel] and state file writes: the start, health timer, input and clean exit can not reorder each other */
+    private val stateLock = Any()
 
     /** What the renderer is in this run, and why (for the diagnostics) */
     @Volatile
@@ -215,16 +219,20 @@ object Graphics {
         runCatching { prefs().edit().putString(PREF_KEY, c.name).apply() }
         // picking Automatic again is the way back to Direct3D after an automatic fall back
         if (c == RenderChoice.Auto) {
-            autoLevel = -1
-            writeState(State(0, 0))
+            synchronized(stateLock) {
+                clearAutoStartLocked()
+                writeState(State(0, 0))
+            }
         }
     }
 
     /** Resets automatic fallback state to Direct3D (`State(0, 0)`), persists [RenderChoice.Auto], and flags [restartRequired]. */
     fun retryDirect3D() {
-        autoLevel = -1
         setChoice(RenderChoice.Auto)
-        writeState(State(0, 0))
+        synchronized(stateLock) {
+            clearAutoStartLocked()
+            writeState(State(0, 0))
+        }
         restartRequired = true
     }
 
@@ -237,10 +245,12 @@ object Graphics {
 
     private fun stateFile() = File(File(AndroidRuntime.dataDir, "files").also { it.mkdirs() }, "graphics.txt")
 
-    internal fun readState(): State = parseState(runCatching { stateFile().takeIf { it.isFile }?.readText() }.getOrNull())
+    internal fun readState(): State = synchronized(stateLock) {
+        parseState(runCatching { stateFile().takeIf { it.isFile }?.readText() }.getOrNull())
+    }
 
     internal fun writeState(s: State) {
-        runCatching { stateFile().writeText("level=${s.level}\npending=${s.pending}\n") }
+        synchronized(stateLock) { runCatching { stateFile().writeText("level=${s.level}\npending=${s.pending}\n") } }
     }
 
     /**
@@ -270,6 +280,7 @@ object Graphics {
     fun applyAtStart(explicitProperty: Boolean, fromArgs: RenderChoice? = null) {
         installBrowserRuntimePolicy()
         safeGraphicsRequested = fromArgs == RenderChoice.Software
+        synchronized(stateLock) { clearAutoStartLocked() }
         runCatching {
             if (fromArgs != null) {
                 setChoice(fromArgs)
@@ -302,7 +313,12 @@ object Graphics {
                 return
             }
             val now = next(before)
-            com.lagradost.desktop.core.ioTask { runCatching { writeState(now) } }
+            synchronized(stateLock) {
+                clearAutoStartLocked()
+                autoLevel = now.level
+                // written before the window opens: a crash right after the start still counts as a failed one
+                writeState(now)
+            }
             updateApi(chain[now.level])
             System.setProperty("skiko.renderApi", api)
             fellBack = now.level > 0
@@ -314,24 +330,70 @@ object Graphics {
                     com.lagradost.desktop.ui.Toasts.show("The app did not start properly last time, so it now draws with $api. Change it in Settings > General > Performance.", true)
                 }
             }
-            autoLevel = now.level
             com.lagradost.desktop.core.ioTask {
                 kotlinx.coroutines.delay(HEALTHY_AFTER_MS)
-                markHealthy()
+                markHealthyAfterTimer()
             }
         }.onFailure { Log.w(TAG, "could not choose the renderer: ${it.message}") }
     }
 
-    /** The level this automatic start chose (-1: not an automatic start, or this start already counted as healthy) */
-    @Volatile
+    /** The level this automatic start chose (-1: not an automatic start, or this start already counted as healthy); guarded by [stateLock] */
     private var autoLevel = -1
 
-    /** The level stays, only the count of unhealthy starts goes back to zero */
-    private fun markHealthy() {
+    /** The current automatic start has shown a rendered frame; only then do the 20 s timer or a clean close count as healthy */
+    private var frameRendered = false
+
+    /** The 20 s timer of the current automatic start has run; a first frame that arrives later still counts as healthy */
+    private var healthTimerElapsed = false
+
+    /** Forgets the start being tracked (manual, explicit, secondary or chosen-Automatic resets); call under [stateLock] */
+    private fun clearAutoStartLocked() {
+        autoLevel = -1
+        frameRendered = false
+        healthTimerElapsed = false
+    }
+
+    /** The level stays, only the count of unhealthy starts goes back to zero; a clean close or timer also needs the rendered-frame evidence */
+    private fun markHealthyLocked(requireRendered: Boolean) {
         val level = autoLevel
         if (level < 0) return
-        autoLevel = -1
+        if (requireRendered && !frameRendered) return
+        clearAutoStartLocked()
         writeState(State(level, 0))
+    }
+
+    /**
+     * The window presented its first frame (NativeApp's withFrameNanos callback after two frames): this start is known to draw.
+     * Before 20 s the health timer or a clean close may now mark it healthy; if the timer already ran on a slow start, it counts healthy now.
+     */
+    fun markFrameRendered() {
+        synchronized(stateLock) {
+            if (autoLevel < 0) return
+            frameRendered = true
+            if (healthTimerElapsed) markHealthyLocked(requireRendered = true)
+        }
+    }
+
+    /**
+     * The 20 s health timer: marks the start healthy only if its first frame was rendered (or the user already interacted through [markUsed]).
+     * Time alone no longer clears a blank window's failed-start evidence.
+     */
+    internal fun markHealthyAfterTimer() {
+        synchronized(stateLock) {
+            if (autoLevel < 0) return
+            healthTimerElapsed = true
+            markHealthyLocked(requireRendered = true)
+        }
+    }
+
+    /**
+     * The window is being closed on purpose (the close button, the TV remote Quit question, the dev server /quit) before 20 s:
+     * this is a good start only if its first frame was rendered (or the user already interacted through [markUsed]). Closing a
+     * blank window, a crash, a renderer fault that restarts or kills the process, a command-line renderer, a manual choice and a
+     * secondary window do not mark an automatic start healthy.
+     */
+    fun markCleanExit() {
+        synchronized(stateLock) { markHealthyLocked(requireRendered = true) }
     }
 
     /**
@@ -340,9 +402,6 @@ object Graphics {
      * after a restore) moved it to a slower renderer for good, and the app stayed laggy. A blank window has nothing to press, so that case still steps down.
      */
     fun markUsed() {
-        val level = autoLevel
-        if (level < 0) return
-        autoLevel = -1
-        com.lagradost.desktop.core.ioTask { runCatching { writeState(State(level, 0)) } }
+        synchronized(stateLock) { markHealthyLocked(requireRendered = false) }
     }
 }

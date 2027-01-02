@@ -56,28 +56,30 @@ foreach ($old in @('CsSetPowerShell', 'CsKeepData', 'CsRestoreData')) {
     Run-Sql ('DELETE FROM `CustomAction` WHERE `Action` = ''' + $old + '''')
 }
 
-# This product keeps removing its program folders (app, runtime) when it is removed or replaced: with every component keyed on a registry value
-# that wipe is how jpackage's installer deletes the files. But no longer the install folder as a whole, which may hold the user's data.
-# The folder to wipe is a property: the install folder that AppSearch read from the registry (RM_RF...), then \app and \runtime added.
+# This product keeps removing its program folders (app, runtime, eimon-sync) when it is removed or replaced: with every component keyed on a
+# registry value that wipe is how jpackage's installer deletes the files. But no longer the install folder as a whole, which may hold the user's data.
+# The folder to wipe is a property: the install folder that AppSearch read from the registry (RM_RF...), then \app, \runtime and \eimon-sync added.
 $rmProperty = (Select-Rows 'SELECT `Property` FROM `AppSearch`' 1 | Where-Object { $_ -like 'RM_RF*' } | Select-Object -First 1)
 $component = (Select-Rows 'SELECT `Component` FROM `Component`' 1 | Where-Object { $_ -like 'crm_rf*' } | Select-Object -First 1)
 if (-not $rmProperty -or -not $component) { throw 'the install folder cleanup of jpackage was not found in the MSI' }
 $more = @(
     @('CsSetRmApp', 51, 'CS_RM_APP', "[$rmProperty]app"),
-    @('CsSetRmRuntime', 51, 'CS_RM_RUNTIME', "[$rmProperty]runtime")
+    @('CsSetRmRuntime', 51, 'CS_RM_RUNTIME', "[$rmProperty]runtime"),
+    @('CsSetRmEcsSync', 51, 'CS_RM_ECS_SYNC', "[$rmProperty]eimon-sync")
 )
 foreach ($a in $more) {
     Run-Sql ('DELETE FROM `CustomAction` WHERE `Action` = ''' + $a[0] + '''')
     Run-Sql 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (?, ?, ?, ?)' (New-Record $a)
 }
-# only when the install folder is known, so that "app" can never mean a folder relative to somewhere else; both run before the wipe (799)
-foreach ($s in @(@('CsSetRmApp', $rmProperty, 790), @('CsSetRmRuntime', $rmProperty, 791))) {
+# only when the install folder is known, so that "app" can never mean a folder relative to somewhere else; all run before the wipe (799)
+foreach ($s in @(@('CsSetRmApp', $rmProperty, 790), @('CsSetRmRuntime', $rmProperty, 791), @('CsSetRmEcsSync', $rmProperty, 792))) {
     Run-Sql ('DELETE FROM `InstallExecuteSequence` WHERE `Action` = ''' + $s[0] + '''')
     Run-Sql 'INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (?, ?, ?)' (New-Record $s)
 }
 Run-Sql 'DELETE FROM `WixRemoveFolderEx`'
 Run-Sql 'INSERT INTO `WixRemoveFolderEx` (`WixRemoveFolderEx`, `Component_`, `Property`, `InstallMode`) VALUES (?, ?, ?, ?)' (New-Record @('wrfCsApp', $component, 'CS_RM_APP', 2))
 Run-Sql 'INSERT INTO `WixRemoveFolderEx` (`WixRemoveFolderEx`, `Component_`, `Property`, `InstallMode`) VALUES (?, ?, ?, ?)' (New-Record @('wrfCsRuntime', $component, 'CS_RM_RUNTIME', 2))
+Run-Sql 'INSERT INTO `WixRemoveFolderEx` (`WixRemoveFolderEx`, `Component_`, `Property`, `InstallMode`) VALUES (?, ?, ?, ?)' (New-Record @('wrfCsEcsSync', $component, 'CS_RM_ECS_SYNC', 2))
 
 Call $db 'Commit' 'InvokeMethod' $null | Out-Null
 
@@ -92,7 +94,7 @@ if ($productName.Count -ne 1 -or $productName[0] -ne 'e-cloudstream' -or
 }
 $productName | ForEach-Object { "patched: product name $_" }
 $wipes | ForEach-Object { "patched: folder wipe row $_" }
-$onlyPrograms = ($wipes.Count -eq 2) -and (($wipes | Where-Object { $_ -match 'CS_RM_APP|CS_RM_RUNTIME' }).Count -eq 2)
+$onlyPrograms = ($wipes.Count -eq 3) -and (($wipes | Where-Object { $_ -match 'CS_RM_APP|CS_RM_RUNTIME|CS_RM_ECS_SYNC' }).Count -eq 3)
 # nothing in the installer may start a script interpreter or a shell
 $scripts = @($actions | Where-Object { $_ -match 'powershell|cmd\.exe|wscript|cscript|\.vbs|\.ps1' -or ($_ -split ' \| ')[2] -match 'POWERSHELL' })
 $targets = @(Select-Rows 'SELECT `Target` FROM `CustomAction`' 1 | Where-Object { $_ -match 'powershell|cmd\.exe|wscript|cscript|-ExecutionPolicy' })

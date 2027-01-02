@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -212,6 +213,9 @@ class TvKeyboardHostsUiTest(private val host: Host) {
 
     private fun hasText(text: String): Boolean = runCatching { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
     private fun hasTag(tag: String): Boolean = runCatching { compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
+    private fun selectedKey(id: String) {
+        compose.onNodeWithTag("tv-key-$id").assertIsSelected()
+    }
     private fun keyboardText(): String = compose.onAllNodesWithTag("tv-keyboard-text").fetchSemanticsNodes().firstOrNull()
         ?.config?.getOrNull(SemanticsProperties.Text)?.joinToString("") { it.text }.orEmpty()
     private fun isTextFieldFocused(): Boolean {
@@ -353,14 +357,24 @@ class TvKeyboardHostsUiTest(private val host: Host) {
         assertEquals("", keyboardText())
         assertEquals(before, behind(), "opening the TV keyboard must not move anything behind it")
 
-        // the arrows move on the keyboard only
-        for (key in listOf(Key.DirectionLeft, Key.DirectionRight, Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft)) {
+        // the arrows move on the keyboard only; the cursor starts on 'q' (row k1, first key) and wraps around the row's ends:
+        // Left from 'q' wraps to 'p' (the last key), Left from 'p' moves on to 'o', Right returns to 'p', Right from 'p' wraps to 'q',
+        // Up/Down keep the column (to the digit row '1' and back)
+        for ((key, expected) in listOf(
+            Key.DirectionLeft to "p",
+            Key.DirectionLeft to "o",
+            Key.DirectionRight to "p",
+            Key.DirectionRight to "q",
+            Key.DirectionUp to "1",
+            Key.DirectionDown to "q",
+        )) {
             press(key)
+            selectedKey(expected)
             assertTrue(TvOverlays.current is TvOverlay.Keyboard, "arrow $key must leave the keyboard open")
             assertEquals(before, behind(), "arrow $key must not move the page behind the keyboard (host $host)")
             assertEquals("", keyboardText(), "an arrow types nothing on the keyboard")
         }
-        // OK types on the keyboard (the cursor starts on 'q')
+        // OK types on the keyboard (the cursor is back on 'q')
         press(Key.Enter)
         assertEquals("q", keyboardText(), "OK on a key of the TV keyboard types its letter")
         assertEquals(before, behind(), "typing on the keyboard must not move anything behind it")

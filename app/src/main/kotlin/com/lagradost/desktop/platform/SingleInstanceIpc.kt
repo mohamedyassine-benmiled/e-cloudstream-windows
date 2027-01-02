@@ -22,6 +22,12 @@ object SingleInstanceIpc {
     private const val TAG = "SingleInstanceIpc"
     private const val DEFAULT_PORT = 52525
     private const val IPC_MAGIC = "CS_IPC_ARGS2"
+    private const val IPC_STATE = "CS_IPC_STATE"
+    private const val STATE_PENDING = "PENDING"
+    private const val STATE_READY = "READY"
+
+    /** What this process answers when asked whether its startup profile choice is still open */
+    internal var startupPending: () -> Boolean = { com.lagradost.desktop.sync.StartupResolution.app.blocking }
 
     private val port: Int
         get() = System.getProperty("cloudstream.ipcport")?.toIntOrNull() ?: DEFAULT_PORT
@@ -62,23 +68,25 @@ object SingleInstanceIpc {
     private val serverLock = Any()
     private val callbackLock = Any()
 
-    @Volatile
-    private var serverSocket: ServerSocket? = null
+    /** A bound IPC server and the secret of its run */
+    private class BoundServer(val socket: ServerSocket, val token: String)
 
-    @Volatile
-    private var boundPort: Int? = null
-
-    @Volatile
-    private var activeToken: String? = null
+    /**
+     * The IPC servers this process holds, by port: normally one (the first window's 52525, or a second window's own slot). A second window
+     * in the same process (tests) may hold its slot next to the first one; a port is never bound twice.
+     */
+    private val servers = LinkedHashMap<Int, BoundServer>()
 
     private var argsCallback: ((List<String>) -> Unit)? = null
     private val pendingArgs = ArrayDeque<List<String>>()
     private var draining = false
 
+    internal enum class StartupStatus { PENDING, READY, UNKNOWN }
+
     private enum class SendResult { Delivered, NotRunning, Retryable }
 
     /** True when this process currently holds a bound IPC server socket. */
-    fun isBound(): Boolean = serverSocket?.let { !it.isClosed } == true
+    fun isBound(): Boolean = synchronized(serverLock) { servers.values.any { !it.socket.isClosed } }
 
     /** Does anything answer on [port]? (a connection that sends nothing) */
     fun isRunning(port: Int = this.port): Boolean = try {
@@ -98,11 +106,11 @@ object SingleInstanceIpc {
         null
     }
 
-    private fun trySendOnce(args: Array<String>, targetPort: Int): SendResult {
+    private fun trySendOnce(args: Array<String>, targetPort: Int, leftMs: Long): SendResult {
         return try {
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), targetPort), 1000)
-                socket.soTimeout = 3000
+                socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), targetPort), leftMs.coerceAtMost(1000).toInt())
+                socket.soTimeout = leftMs.coerceAtMost(3000).toInt()
                 val token = runCatching { tokenFile(targetPort).readText().trim() }.getOrDefault("")
                 if (token.isEmpty()) return SendResult.Retryable
                 val writer = PrintWriter(socket.getOutputStream(), true)
@@ -124,9 +132,81 @@ object SingleInstanceIpc {
         }
     }
 
+    /** Query startup readiness without treating an absent/old/missing-token server as ready. */
+    internal fun startupStatus(targetPort: Int = this.port, maxAttempts: Int = 20, retryDelayMs: Long = 50): StartupStatus {
+        // something on the port that never answers must not hold this start for every retry
+        val deadline = System.nanoTime() + 3_000_000_000L
+        for (attempt in 1..maxAttempts.coerceAtLeast(1)) {
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), targetPort), 400)
+                    socket.soTimeout = 2000
+                    val token = runCatching { tokenFile(targetPort).readText().trim() }.getOrDefault("")
+                    if (token.isNotEmpty()) {
+                        PrintWriter(socket.getOutputStream(), true).println("$IPC_STATE $token")
+                        when (BufferedReader(InputStreamReader(socket.getInputStream())).readLine()) {
+                            STATE_PENDING -> return StartupStatus.PENDING
+                            STATE_READY -> return StartupStatus.READY
+                        }
+                    }
+                }
+            } catch (_: java.net.ConnectException) {
+                return StartupStatus.UNKNOWN
+            } catch (_: Throwable) {
+                // the port is bound but the token or the server is not ready yet
+            }
+            if (System.nanoTime() >= deadline) break
+            if (attempt < maxAttempts) Thread.sleep(retryDelayMs)
+        }
+        return StartupStatus.UNKNOWN
+    }
+
+    internal fun isStartupPending(targetPort: Int = this.port, maxAttempts: Int = 20, retryDelayMs: Long = 50): Boolean =
+        startupStatus(targetPort, maxAttempts, retryDelayMs) == StartupStatus.PENDING
+
+    /** What answers on a port, as judged by this data folder's token */
+    internal enum class Occupant {
+        /** nothing listens */
+        FREE,
+
+        /** a window of this data folder (its token is accepted) */
+        OURS,
+
+        /** something answers but refuses the token: another program, another data folder, or a copy that does not know it */
+        REFUSED,
+
+        /** something accepts the connection but never answers: it cannot be shown to be another program */
+        UNANSWERED,
+    }
+
+    /**
+     * Classifies what listens on [targetPort]. Only a listener that explicitly refuses the token is known to be someone else; silence is
+     * reported as [Occupant.UNANSWERED] so that a caller that is about to wipe the data folder can stay conservative.
+     */
+    internal fun occupantOf(targetPort: Int, timeoutMs: Int = 1000): Occupant {
+        val token = runCatching { tokenFile(targetPort).readText().trim() }.getOrDefault("")
+        return try {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), targetPort), 400)
+                socket.soTimeout = timeoutMs
+                PrintWriter(socket.getOutputStream(), true).println("$IPC_STATE $token")
+                when (BufferedReader(InputStreamReader(socket.getInputStream())).readLine()) {
+                    STATE_PENDING, STATE_READY -> if (token.isNotEmpty()) Occupant.OURS else Occupant.REFUSED
+                    "ERR" -> Occupant.REFUSED
+                    else -> Occupant.UNANSWERED
+                }
+            }
+        } catch (_: java.net.ConnectException) {
+            Occupant.FREE
+        } catch (_: Throwable) {
+            Occupant.UNANSWERED
+        }
+    }
+
     /**
      * Tries to send arguments to an already-running primary instance.
-     * Retries briefly when [targetPort] is bound during early startup while the token file initializes.
+     * Retries briefly when [targetPort] is bound during early startup while the token file initializes. All attempts share one deadline
+     * ([timeoutMs]), so a listener that never answers cannot hold a start for minutes.
      * Returns true if successfully delivered, false if no running instance answered.
      */
     fun sendArgsToExistingInstance(
@@ -134,16 +214,20 @@ object SingleInstanceIpc {
         targetPort: Int = this.port,
         maxAttempts: Int = 20,
         retryDelayMs: Long = 50,
+        timeoutMs: Long = FORWARD_TIMEOUT_MS,
     ): Boolean {
         val attempts = maxAttempts.coerceAtLeast(1)
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         for (attempt in 1..attempts) {
-            when (trySendOnce(args, targetPort)) {
+            val leftMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (leftMs <= 0) return false
+            when (trySendOnce(args, targetPort, leftMs)) {
                 SendResult.Delivered -> return true
                 SendResult.NotRunning -> return false
                 SendResult.Retryable -> {
                     if (attempt < attempts && retryDelayMs > 0) {
                         try {
-                            Thread.sleep(retryDelayMs)
+                            Thread.sleep(retryDelayMs.coerceAtMost(leftMs))
                         } catch (_: InterruptedException) {
                             Thread.currentThread().interrupt()
                             return false
@@ -154,6 +238,9 @@ object SingleInstanceIpc {
         }
         return false
     }
+
+    /** The whole forwarding of a start (all attempts) gives up after this long */
+    const val FORWARD_TIMEOUT_MS = 3_000L
 
     private fun enqueueArgs(args: List<String>): Boolean = synchronized(callbackLock) {
         pendingArgs.addLast(args)
@@ -205,15 +292,11 @@ object SingleInstanceIpc {
      * and the token file was removed (e.g., after [ResetApp.applyPending] wipes the data folder).
      */
     fun ensureTokenFile() {
-        val (p, tok) = synchronized(serverLock) {
-            val s = serverSocket
-            if (s == null || s.isClosed) return
-            val bp = boundPort ?: return
-            val at = activeToken ?: return
-            bp to at
+        val open = synchronized(serverLock) {
+            servers.entries.filter { !it.value.socket.isClosed }.map { it.key to it.value.token }
         }
-        if (!tokenFile(p).isFile) {
-            writeToken(p, tok)
+        for ((p, tok) in open) {
+            if (!tokenFile(p).isFile) writeToken(p, tok)
         }
     }
 
@@ -225,15 +308,13 @@ object SingleInstanceIpc {
      */
     fun startServer(port: Int = this.port, onArgsReceived: ((List<String>) -> Unit)? = null): Boolean {
         val (server, token) = synchronized(serverLock) {
-            if (serverSocket?.let { !it.isClosed } == true) {
-                Log.w(TAG, "IPC server is already bound on port $boundPort; refusing duplicate bind on port $port")
+            if (servers[port]?.socket?.isClosed == false) {
+                Log.w(TAG, "IPC server is already bound on port $port; refusing duplicate bind")
                 return false
             }
             val bound = tryBind(port) ?: return false
             val tok = newToken(port)
-            serverSocket = bound
-            boundPort = port
-            activeToken = tok
+            servers[port] = BoundServer(bound, tok)
             bound to tok
         }
 
@@ -253,7 +334,9 @@ object SingleInstanceIpc {
                                 val writer = PrintWriter(sock.getOutputStream(), true)
 
                                 val magic = readLineBounded(reader, 128)
-                                if (magic != null && sameToken(magic, "$IPC_MAGIC $token")) {
+                                if (magic != null && sameToken(magic, "$IPC_STATE $token")) {
+                                    writer.println(if (startupPending()) STATE_PENDING else STATE_READY)
+                                } else if (magic != null && sameToken(magic, "$IPC_MAGIC $token")) {
                                     val args = mutableListOf<String>()
                                     var line: String? = readLineBounded(reader, 8192)
                                     // a message is a handful of short lines: anything longer is not from the app
@@ -288,15 +371,15 @@ object SingleInstanceIpc {
 
     fun stopServer() {
         val toClose = synchronized(serverLock) {
-            val s = serverSocket
-            serverSocket = null
-            boundPort = null
-            activeToken = null
-            s
+            val all = servers.values.map { it.socket }
+            servers.clear()
+            all
         }
-        try {
-            toClose?.close()
-        } catch (_: Throwable) {
+        for (s in toClose) {
+            try {
+                s.close()
+            } catch (_: Throwable) {
+            }
         }
         synchronized(callbackLock) {
             argsCallback = null

@@ -31,7 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -354,12 +354,12 @@ internal fun TvExtensions() {
             val sel = tab.id == selected
             Box(
                 Modifier.height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.06f).clip(RoundedCornerShape(15.dp))
-                    .background(if (focused) c.accent else if (sel) Color(0xFF3A3A3A) else Color(0xFF202020))
+                    .background(if (focused) c.accent else if (sel) TvTokens.Field else TvTokens.Bg)
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { pickTab(tab.id) }
                     .padding(horizontal = 14.dp).testTag("tv-ext-tab"),
                 contentAlignment = Alignment.Center,
             ) {
-                TvText(tab.label, size = 12.5f, maxLines = 1, softWrap = false, weight = if (focused || sel) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || sel) Color.White else Color(0xCCFFFFFF))
+                TvText(tab.label, size = 12.5f, maxLines = 1, softWrap = false, weight = if (focused || sel) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || sel) TvTokens.Text else TvTokens.Text2)
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -372,12 +372,12 @@ internal fun TvExtensions() {
                 }
                 Box(
                     Modifier.height(34.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.05f).clip(RoundedCornerShape(8.dp))
-                        .background(if (focused) c.accent else Color(0xFF242424))
+                        .background(if (focused) c.accent else TvTokens.Panel)
                         .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus("actions", id); runAction(id) }
                         .padding(horizontal = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    TvText(label, size = 13f, weight = if (focused) FontWeight.Bold else FontWeight.Medium, maxLines = 1, softWrap = false, color = Color.White)
+                    TvText(label, size = 13f, weight = if (focused) FontWeight.Bold else FontWeight.Medium, maxLines = 1, softWrap = false, color = TvTokens.Text)
                 }
             }
         }
@@ -416,21 +416,21 @@ internal fun TvExtensions() {
                     ).joinToString(" · ")
                     Column(
                         Modifier.fillMaxWidth().padding(vertical = 3.dp).heightIn(min = 56.dp).tvFocus(focused, RoundedCornerShape(9.dp), 1.02f).clip(RoundedCornerShape(9.dp))
-                            .background(if (focused) Color(0xFF2E2E2E) else Color(0xFF181818))
+                            .background(if (focused) TvTokens.FocusFill else TvTokens.BgLift)
                             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus("cards:$index", id); primary(card) }
                             .testTag("tv-ext-card-${card.displayName}")
                             .padding(horizontal = 14.dp, vertical = 7.dp),
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Box(Modifier.width(38.dp).height(38.dp).clip(RoundedCornerShape(8.dp)).background(if (primary == TvExtPrimary.Settings) c.accent.copy(alpha = 0.3f) else Color(0xFF2A2A2A)), contentAlignment = Alignment.Center) {
-                                TvText(stripExtensionDisplayName(card.displayName).take(2).uppercase(), size = 14f, heading = true, weight = FontWeight.Bold, color = if (focused) Color.White else c.textSecondary, maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                            Box(Modifier.width(38.dp).height(38.dp).clip(RoundedCornerShape(8.dp)).background(if (primary == TvExtPrimary.Settings) c.accent.copy(alpha = 0.3f) else TvTokens.Panel), contentAlignment = Alignment.Center) {
+                                TvText(stripExtensionDisplayName(card.displayName).take(2).uppercase(), size = 14f, heading = true, weight = FontWeight.Bold, color = if (focused) TvTokens.Text else c.textSecondary, maxLines = 1, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                             }
                             Column(Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TvText(card.displayName, size = 15f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, color = if (focused) Color.White else Color(0xE6FFFFFF))
+                                    TvText(card.displayName, size = 15f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, color = if (focused) TvTokens.Text else TvTokens.Text)
                                     if (card.item.isDownloaded) {
                                         Box(Modifier.clip(RoundedCornerShape(6.dp)).background(c.accent.copy(alpha = 0.22f)).padding(horizontal = 6.dp, vertical = 1.dp)) {
-                                            TvText("Installed", size = 10f, weight = FontWeight.SemiBold, color = if (focused) Color.White else c.accent, maxLines = 1)
+                                            TvText("Installed", size = 10f, weight = FontWeight.SemiBold, color = if (focused) TvTokens.Text else c.accent, maxLines = 1)
                                         }
                                     }
                                 }
@@ -443,7 +443,7 @@ internal fun TvExtensions() {
                                 primary == TvExtPrimary.Settings -> "OK: Settings"
                                 else -> "OK: Uninstall"
                             }
-                            TvText(hint, size = 12f, weight = FontWeight.SemiBold, color = if (focused) c.accent else Color(0xCCFFFFFF), maxLines = 1, softWrap = false)
+                            TvText(hint, size = 12f, weight = FontWeight.SemiBold, color = if (focused) c.accent else TvTokens.Text2, maxLines = 1, softWrap = false)
                         }
                     }
                 }

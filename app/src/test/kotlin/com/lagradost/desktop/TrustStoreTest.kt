@@ -21,9 +21,10 @@ class TrustStoreTest {
             assertTrue(roots > 100, "only $roots roots")
 
             file.setLastModified(System.currentTimeMillis() - 2L * 24 * 60 * 60 * 1000)
-            val started = System.currentTimeMillis()
+            val started = System.nanoTime()
             TrustStore.install(dir) // a day old: used as it is, the new one comes in the background
-            assertTrue(System.currentTimeMillis() - started < 200, "waited for the build")
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            assertTrue(elapsedMs < 200, "waited for the build (took $elapsedMs ms)")
             val until = System.currentTimeMillis() + 20_000
             while (!next.isFile && System.currentTimeMillis() < until) Thread.sleep(50)
             assertTrue(next.isFile, "no background copy")

@@ -32,6 +32,24 @@ desktop.ini
 # Requests and screenshots collected from users (private notes, not part of the repository)
 docs/feature-requests/
 
+# Vendored E-Cloudstream Sync launcher runtime: only the allowlisted runtime files and their
+# manifest are tracked (see tools/sync/allowlist.json and tools/sync/README.md).
+# Runtime binaries, downloads, data, secrets and the private sync checkout stay ignored.
+tools/eimon-sync/*
+!tools/eimon-sync/package.json
+!tools/eimon-sync/vendor-manifest.json
+!tools/eimon-sync/src/
+tools/eimon-sync/src/*
+!tools/eimon-sync/src/client.mjs
+!tools/eimon-sync/src/connect.mjs
+!tools/eimon-sync/src/crypto.mjs
+!tools/eimon-sync/src/launcher.mjs
+!tools/eimon-sync/src/merge.mjs
+!tools/eimon-sync/src/pairing.mjs
+!tools/eimon-sync/src/prefs.mjs
+!tools/eimon-sync/src/profile.mjs
+!tools/eimon-sync/src/types.mjs
+
 # Working notes and one-off development tools (kept on the developer's PC, not part of the repository)
 docs/PLAN.md
 docs/IMPROVEMENT_PLAN.md

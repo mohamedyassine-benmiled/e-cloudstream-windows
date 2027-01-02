@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -264,35 +265,43 @@ internal fun tvFacts(d: ResultData): List<String> = listOfNotNull(
 )
 
 
+/**
+ * The title, facts and synopsis above the buttons. 140 dp (was 163) so that with the Sub/Dub, season and range rows the episode titles still
+ * fit the 960x540 screen: the header's text is 30 (top) + 44 (title) + 3 + 18 (facts) + 3 + 2 x 19 (synopsis, two lines) = 136 dp.
+ */
+private val TvDetailsHeaderHeight = 140.dp
+
 /** The big picture of the title page: full backdrop fading into the page, logo or title, facts, synopsis */
 @Composable
 internal fun TvDetailsHero(model: TvDetailsModel, modifier: Modifier = Modifier) {
     val c = Fluent.colors
     val hasBackdrop = !model.backdrop.isNullOrBlank()
     val poster = model.poster?.takeIf { it.isNotBlank() }
-    Box(modifier.fillMaxWidth().height(196.dp)) {
+    Box(modifier.fillMaxWidth().height(TvDetailsHeaderHeight)) {
         // only a portrait poster: shown whole at the right of the header (the soft enlarged copy fills the page behind it, see TvDetailsBackdrop)
         if (!hasBackdrop && poster != null) {
             TvArtImage(
-                poster, Modifier.align(Alignment.TopEnd).padding(top = TvEdgeTop, end = TvGutter).height(168.dp).width(112.dp).clip(RoundedCornerShape(10.dp)).testTag("tv-details-poster"),
+                // 5 dp + 135 dp = the header's 140 dp: the poster keeps its 2:3 shape inside the header (90 x 135)
+                poster, Modifier.align(Alignment.TopEnd).padding(top = 5.dp, end = TvGutter).height(135.dp).width(90.dp).clip(TvCardShape).testTag("tv-details-poster"),
                 ContentScale.Crop, headers = sameHostHeaders(poster, model.artSource, model.posterHeaders),
             )
         }
-        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth(if (!hasBackdrop && poster != null) 0.68f else 0.72f).padding(start = TvGutter, end = TvGutter, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        // anchored at the top, well clear of the navigation: the title does not move with the length of the synopsis
+        Column(Modifier.align(Alignment.TopStart).fillMaxWidth(if (!hasBackdrop && poster != null) 0.68f else 0.72f).padding(start = TvGutter, end = TvGutter, top = 30.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             if (!model.logo.isNullOrBlank() && LocalTvArtwork.current == null) {
                 RemoteImage(model.logo, sameHostHeaders(model.logo, model.artSource, model.posterHeaders), model.title, Modifier.height(44.dp).width(240.dp), ContentScale.Fit, alignment = Alignment.CenterStart)
             } else {
-                TvText(model.title, size = 30f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 36f)
+                TvText(model.title, size = 36f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 44f)
             }
             if (model.facts.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     for ((i, f) in model.facts.withIndex()) {
-                        if (i > 0) TvText("•", size = 12f, color = c.textTertiary, maxLines = 1)
-                        TvText(f, size = 12.5f, color = if (f.startsWith("★")) Color(0xFFFFC53D) else c.textSecondary, weight = if (f.startsWith("★")) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
+                        if (i > 0) TvText("•", size = 13f, color = c.textTertiary, maxLines = 1)
+                        TvText(f, size = 13f, color = if (f.startsWith("★")) TvTokens.Gold else c.textSecondary, weight = if (f.startsWith("★")) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false)
                     }
                 }
             }
-            model.plot?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 12.5f, color = Color(0xD9FFFFFF), maxLines = 3, lineHeight = 16.5f) }
+            model.plot?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 14f, color = c.textSecondary, maxLines = 2, lineHeight = 19f, modifier = Modifier.widthIn(max = 490.dp)) }
         }
     }
 }
@@ -389,90 +398,56 @@ private fun DetailRowView(
     when (row) {
         is DetailRow.Actions -> Row(
             Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 5.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically,
         ) {
             for (action in row.actions) {
                 val focused by remember(cursor, rowKey, action.id) { derivedStateOf { active && cursor.isAt(rowKey, action.id) } }
+                val shape = RoundedCornerShape(20.dp)
                 Row(
-                    Modifier.height(42.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.05f).clip(RoundedCornerShape(8.dp))
-                        .background(if (action.primary) (if (focused) c.button else c.button.copy(alpha = 0.86f)) else if (focused) Color(0xFF3A3A3A) else Color(0xFF242424))
+                    Modifier.height(40.dp).tvFocus(focused, shape, TvScale.BUTTON, lift = action.primary).clip(shape)
+                        .background(if (action.primary) c.button else if (focused) TvTokens.FocusFill else TvTokens.Tonal)
                         .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, action.id); onAction(action) }
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = 18.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    TvText(action.icon, size = 13f, color = if (action.primary) c.onButton else if (action.active) c.accent else Color.White, maxLines = 1, softWrap = false)
+                    TvText(action.icon, size = 14f, color = if (action.primary) c.onButton else if (action.active) c.accent else c.text, maxLines = 1, softWrap = false)
                     TvText(
                         action.label, size = 14f, maxLines = 1, softWrap = false,
-                        weight = if (focused || action.primary) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (action.primary) c.onButton else Color.White,
+                        weight = if (action.primary) FontWeight.Bold else FontWeight.SemiBold,
+                        color = if (action.primary) c.onButton else c.text,
                     )
                 }
             }
         }
 
         // a title with both dubs and subs: OK changes the edition, like the selector of the desktop title page
-        is DetailRow.Dubs -> TvChipRow(cursor, rowKey, row.line.items, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 7.dp) { i, id, focused ->
+        is DetailRow.Dubs -> TvChipRow(cursor, rowKey, row.line.items, active, spacing = 6.dp) { i, id, focused ->
             val dub = row.dubs.getOrNull(i) ?: return@TvChipRow
-            val selected = i == row.selected
-            Box(
-                Modifier.height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.07f).clip(RoundedCornerShape(15.dp))
-                    .background(if (focused) c.accent else if (selected) Color(0xFF3A3A3A) else Color(0xFF202020))
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onDub(id, i) }
-                    .padding(horizontal = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                TvText(dub.label, size = 12.5f, maxLines = 1, softWrap = false, weight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || selected) Color.White else Color(0xCCFFFFFF))
-            }
+            TvChip(dub.label, focused, selected = i == row.selected, minWidth = 68.dp) { cursor.focus(rowKey, id); onDub(id, i) }
         }
 
         // the chips of seasons and episode ranges scroll sideways when the title has many, and the focused chip is kept fully in view
-        is DetailRow.Seasons -> TvChipRow(cursor, rowKey, row.line.items, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 7.dp) { i, id, focused ->
+        is DetailRow.Seasons -> TvChipRow(cursor, rowKey, row.line.items, active, modifier = Modifier.padding(vertical = 2.dp), spacing = 6.dp) { i, id, focused ->
             val season = row.seasons.getOrNull(i) ?: return@TvChipRow
-            val selected = i == row.selected
-            Box(
-                Modifier.height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.07f).clip(RoundedCornerShape(15.dp))
-                    .background(if (focused) c.accent else if (selected) Color(0xFF3A3A3A) else Color(0xFF202020))
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onSeason(id, season.second) }
-                    .padding(horizontal = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                TvText(season.first, size = 12.5f, maxLines = 1, softWrap = false, weight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || selected) Color.White else Color(0xCCFFFFFF))
-            }
+            TvChip(season.first, focused, selected = i == row.selected, minWidth = 44.dp, height = 40.dp) { cursor.focus(rowKey, id); onSeason(id, season.second) }
         }
 
-        is DetailRow.Ranges -> TvChipRow(cursor, rowKey, row.line.items, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 7.dp) { _, id, focused ->
+        is DetailRow.Ranges -> TvChipRow(cursor, rowKey, row.line.items, active, modifier = Modifier.padding(vertical = 2.dp), spacing = 4.dp) { _, id, focused ->
             if (id == "jump") {
                 val label = row.jump ?: return@TvChipRow
-                Box(
-                    Modifier.height(28.dp).tvFocus(focused, RoundedCornerShape(14.dp), 1.07f).clip(RoundedCornerShape(14.dp))
-                        .background(if (focused) c.accent else Color(0xFF16384A))
-                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onJump() }
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TvText(label, size = 12f, maxLines = 1, softWrap = false, weight = if (focused) FontWeight.Bold else FontWeight.SemiBold, color = Color.White)
-                }
+                TvChip(label, focused, selected = false, size = 13f, jump = true, height = 40.dp) { cursor.focus(rowKey, id); onJump() }
             } else {
                 val i = id.removePrefix("r").toIntOrNull() ?: return@TvChipRow
                 val range = row.ranges.getOrNull(i) ?: return@TvChipRow
-                val selected = i == row.selected
-                Box(
-                    Modifier.height(28.dp).tvFocus(focused, RoundedCornerShape(14.dp), 1.07f).clip(RoundedCornerShape(14.dp))
-                        .background(if (focused) c.accent else if (selected) Color(0xFF3A3A3A) else Color(0xFF202020))
-                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onRange(id, i) }
-                        .padding(horizontal = 11.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TvText(range, size = 12f, maxLines = 1, softWrap = false, weight = if (focused || selected) FontWeight.SemiBold else FontWeight.Normal, color = if (focused || selected) Color.White else Color(0xB3FFFFFF))
-                }
+                TvChip(range, focused, selected = i == row.selected, size = 13f, height = 40.dp) { cursor.focus(rowKey, id); onRange(id, i) }
             }
         }
-
         is DetailRow.Episodes -> Column(Modifier.fillMaxWidth()) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 1.dp), verticalAlignment = Alignment.CenterVertically) {
-                TvText("Episodes", size = 15f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
-                model.episodesNote?.let { TvText(it, size = 11.5f, color = c.textSecondary, maxLines = 1, softWrap = false) }
+            Row(Modifier.fillMaxWidth().padding(horizontal = TvGutter), verticalAlignment = Alignment.CenterVertically) {
+                TvText("Episodes", size = 18f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 24f, modifier = Modifier.weight(1f))
+                model.episodesNote?.let { TvText(it, size = 13f, color = c.textSecondary, maxLines = 1, softWrap = false) }
             }
+            Spacer(Modifier.height(5.dp))
             val rowWidth = 196.dp
             if (row.episodes.isEmpty()) {
                 val itemId = row.line.items.firstOrNull().orEmpty()
@@ -482,18 +457,18 @@ private fun DetailRowView(
                     // carries the focus ring, so the row is where the episodes will be and the focus does not move when they arrive
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 3.dp).testTag("tv-episodes-placeholder"),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
                         for (i in 0 until 5) {
                             Column(Modifier.width(rowWidth)) {
                                 Box(
-                                    Modifier.fillMaxWidth().aspectRatio(16f / 9f).then(if (i == 0) Modifier.tvFocus(focused, TvCardShape, 1.05f) else Modifier)
-                                        .clip(TvCardShape).background(Color(0xFF1D1D1D)),
+                                    Modifier.fillMaxWidth().aspectRatio(16f / 9f).then(if (i == 0) Modifier.tvFocus(focused, TvCardShape, TvScale.CARD) else Modifier)
+                                        .clip(TvCardShape).background(TvTokens.Panel),
                                 )
+                                Spacer(Modifier.height(11.dp))
+                                Box(Modifier.width(46.dp).height(11.dp).clip(RoundedCornerShape(3.dp)).background(TvTokens.Field))
                                 Spacer(Modifier.height(5.dp))
-                                Box(Modifier.width(46.dp).height(11.dp).clip(RoundedCornerShape(3.dp)).background(Color(0xFF232323)))
-                                Spacer(Modifier.height(5.dp))
-                                Box(Modifier.width(132.dp).height(10.dp).clip(RoundedCornerShape(3.dp)).background(Color(0xFF1D1D1D)))
+                                Box(Modifier.width(132.dp).height(10.dp).clip(RoundedCornerShape(3.dp)).background(TvTokens.Panel))
                             }
                         }
                     }
@@ -503,20 +478,20 @@ private fun DetailRowView(
                         Modifier.padding(horizontal = TvGutter, vertical = 3.dp),
                     ) {
                         Row(
-                            Modifier.tvFocus(focused, TvCardShape, 1.02f).clip(TvCardShape).background(Color(0xFF1B1B1B)).testTag("tv-episodes-note").padding(horizontal = 14.dp, vertical = 10.dp),
+                            Modifier.tvFocus(focused, TvCardShape, TvScale.ROW).clip(TvCardShape).background(if (focused) TvTokens.FocusFill else TvTokens.Panel).testTag("tv-episodes-note").padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             TvText("!", size = 13f, weight = FontWeight.Bold, color = c.accent, maxLines = 1)
-                            TvText(model.episodesNote.orEmpty(), size = 12.5f, color = if (focused) Color.White else c.textSecondary, maxLines = 2)
+                            TvText(model.episodesNote.orEmpty(), size = 13f, color = if (focused) c.text else c.textSecondary, maxLines = 2)
                         }
                     }
                 }
             } else {
-            TvRow(cursor, rowKey, row.line.items, active, itemWidth = rowWidth, spacing = 12.dp) { index, id, focused ->
+            TvRow(cursor, rowKey, row.line.items, active, itemWidth = rowWidth, spacing = 16.dp) { index, id, focused ->
                 val ep = row.episodes.getOrNull(index) ?: return@TvRow
                 Box(Modifier.padding(vertical = 3.dp).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(rowKey, id); onEpisode(ep) }) {
                     Column(Modifier.width(rowWidth)) {
-                        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).tvFocus(focused, TvCardShape, 1.05f).clip(TvCardShape).background(if (focused) Color(0xFF2E2E2E) else Color(0xFF1B1B1B))) {
+                        Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).tvFocus(focused, TvCardShape, TvScale.CARD, lift = true).clip(TvCardShape).background(TvTokens.Panel)) {
                             when {
                                 ep.covered -> {
                                     // an episode ahead of the viewer while spoilers are hidden: the desktop look, a tiny stretched smear of the still
@@ -539,28 +514,30 @@ private fun DetailRowView(
                                 else -> {
                                     // the still with the show's headers when it is on the show's host (a site needing its Referer showed empty cards before)
                                     TvArtwork(ep.still, ep.stillHeaders, ep.title.ifBlank { model.title + " " + ep.code }, Modifier.fillMaxSize())
-                                    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
+                                    // the shade under the progress bar only (as TvCard): a still without progress is left clear
+                                    if (ep.progress > 0.01f && !ep.watched) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(34.dp).background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))))
                                 }
                             }
                             if (ep.watched) {
-                                Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(20.dp).clip(CircleShape).background(Fluent.colors.accent), contentAlignment = Alignment.Center) {
-                                    TvText("✓", size = 11f, color = ColorsWhite, weight = FontWeight.Bold, maxLines = 1)
+                                Box(Modifier.align(Alignment.TopEnd).padding(8.dp).size(20.dp).clip(CircleShape).background(Fluent.colors.accent), contentAlignment = Alignment.Center) {
+                                    TvText("✓", size = 11f, color = c.onAccent, weight = FontWeight.Bold, maxLines = 1)
                                 }
                             }
                             if (ep.progress > 0.01f && !ep.watched) {
-                                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(4.dp).background(Color(0x4DFFFFFF))) {
-                                    Box(Modifier.fillMaxWidth(ep.progress.coerceIn(0f, 1f)).height(4.dp).background(Fluent.colors.accent))
+                                val bar = RoundedCornerShape(2.dp)
+                                Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = 10.dp, vertical = 8.dp).fillMaxWidth().height(3.dp).clip(bar).background(Color(0x57FFFFFF))) {
+                                    Box(Modifier.fillMaxWidth(ep.progress.coerceIn(0f, 1f)).height(3.dp).clip(bar).background(Fluent.colors.accent))
                                 }
                             }
                             if (ep.current) Box(Modifier.align(Alignment.TopStart).padding(6.dp).clip(RoundedCornerShape(4.dp)).background(Color(0xCC000000)).padding(horizontal = 5.dp, vertical = 2.dp)) {
                                 TvText("Playing", size = 9.5f, color = Color.White, weight = FontWeight.SemiBold, maxLines = 1)
                             }
                         }
-                        Spacer(Modifier.height(5.dp))
+                        Spacer(Modifier.height(11.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            TvText(ep.code, size = 12f, heading = true, weight = FontWeight.Bold, color = if (ep.watched) c.accent else if (focused) Color.White else Color(0xCCFFFFFF), maxLines = 1, softWrap = false)
-                            Spacer(Modifier.width(6.dp))
-                            TvText(ep.title, size = 12f, maxLines = 1, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) Color.White else Color(0xB3FFFFFF))
+                            TvText(ep.code, size = 13f, heading = true, weight = FontWeight.Bold, color = c.accent, maxLines = 1, softWrap = false, lineHeight = 18f)
+                            Spacer(Modifier.width(8.dp))
+                            TvText(ep.title, size = 13f, maxLines = 1, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) c.text else c.textSecondary, lineHeight = 18f)
                         }
                     }
                 }
@@ -569,16 +546,16 @@ private fun DetailRowView(
         }
 
         is DetailRow.Cast -> Column(Modifier.fillMaxWidth().padding(bottom = 2.dp)) {
-            TvText("Cast", size = 15f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(horizontal = TvGutter, vertical = 1.dp))
+            TvText("Cast", size = 18f, heading = true, weight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(horizontal = TvGutter, vertical = 1.dp))
             TvRow(cursor, rowKey, row.line.items, active, itemWidth = 132.dp, spacing = 12.dp) { _, id, focused ->
                 val person = row.cast.firstOrNull { it.key == id } ?: return@TvRow
                 Row(Modifier.padding(vertical = 4.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(Modifier.size(46.dp).tvFocus(focused, CircleShape, 1.08f).clip(CircleShape).background(Color(0xFF2A2A2A)), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(46.dp).tvFocus(focused, CircleShape, TvScale.AVATAR, lift = true).clip(CircleShape).background(TvTokens.Field), contentAlignment = Alignment.Center) {
                         if (!person.image.isNullOrBlank()) TvArtImage(person.image, Modifier.fillMaxSize(), ContentScale.Crop, headers = sameHostHeaders(person.image, model.artSource, model.posterHeaders))
-                        else TvText(person.name.split(" ").mapNotNull { it.firstOrNull()?.uppercase() }.take(2).joinToString(""), size = 14f, weight = FontWeight.SemiBold, color = Color(0xCCFFFFFF), maxLines = 1)
+                        else TvText(person.name.split(" ").mapNotNull { it.firstOrNull()?.uppercase() }.take(2).joinToString(""), size = 14f, weight = FontWeight.SemiBold, color = c.textSecondary, maxLines = 1)
                     }
                     Column {
-                        TvText(person.name, size = 11.5f, maxLines = 2, lineHeight = 14f, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) Color.White else Color(0xE6FFFFFF))
+                        TvText(person.name, size = 11.5f, maxLines = 2, lineHeight = 14f, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) c.text else c.textSecondary)
                         person.role?.let { TvText(it, size = 10f, color = c.textTertiary, maxLines = 1, lineHeight = 12f) }
                     }
                 }
@@ -586,7 +563,7 @@ private fun DetailRowView(
         }
 
         is DetailRow.Similar -> Column(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 6.dp)) {
-            TvText("More like this", size = 15f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(horizontal = TvGutter, vertical = 1.dp))
+            TvText("More like this", size = 18f, heading = true, weight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(horizontal = TvGutter, vertical = 1.dp))
             TvRow(cursor, rowKey, row.line.items, active, itemWidth = 96.dp, spacing = 12.dp) { index, id, focused ->
                 val card = row.cards.getOrNull(index) ?: return@TvRow
                 TvCard(card, focused, 96.dp, landscape = false, onClick = { cursor.focus(rowKey, id); onSimilar(card) })
@@ -642,8 +619,6 @@ internal fun TvDetailsContent(
         }
     }
 }
-
-private val ColorsWhite = Color.White
 
 /**
  * The keys of the title page: cursor moves, OK and Menu on its rows. It is the layer of the page itself, and off-screen tests compose it

@@ -84,6 +84,7 @@ private enum class Page(val id: String, val title: String, val glyph: String, va
 
     Sources("sources", "Extensions and sources", Icons.Extensions, 0xFF8E4EC6, "Extension languages and order, extension updates, Stremio add-ons and torrents", Section.Content),
     Accounts("account", "Accounts and sync", Icons.Person, 0xFFF76B15, "Sign in to your services, keep your lists up to date, lock the app", Section.Content),
+    Sync("sync", "Sync profiles", Icons.Sync, 0xFF2F9E8F, "Pair this device with E-Cloudstream Sync and open synced profiles", Section.Content),
 
     Advanced("advanced", "Advanced", Icons.Code, 0xFF8B95A7, "Network and security, keyboard shortcuts, backup and reset", Section.System),
     Security("security", "Network and security", Icons.Lock, 0xFF2F9E8F, "DNS and blocked sites, Cloudflare checks and the sandbox that keeps extensions in check", Section.System, folded = true),
@@ -146,7 +147,7 @@ private fun groupsOf(page: Page, bundle: SettingsUpstreamBundle? = null): List<S
     Page.Accounts -> accountGroups()
     Page.About -> aboutGroups()
     // pages of their own (not lists of rows)
-    Page.Subtitles, Page.Stremio, Page.Overview -> emptyList()
+    Page.Subtitles, Page.Stremio, Page.Sync, Page.Overview -> emptyList()
 }
 
 @Composable
@@ -291,6 +292,7 @@ private fun PageContent(page: Page) {
             // a service that says it is down (or no longer accepts the sign-in) is said at the top of the page where it is signed in
             Page.Accounts -> { OutageNotices(); GroupList(groupsOf(page)) }
             Page.Stremio -> StremioPage()
+            Page.Sync -> SyncProfilesPage()
             Page.Subtitles -> SubtitleStyleEditor()
             else -> GroupList(groupsOf(page))
         }

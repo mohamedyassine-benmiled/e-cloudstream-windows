@@ -20,7 +20,7 @@ Automatic/manual app updates use **this fork's release repository**, never cs3d'
 
 ### Linux
 
-Linux is experimental and has no packages here; it can be run from source (`./gradlew :app:runDev`). The bundled player library is for Windows, so the system's **libmpv** must be installed. **Extensions are not sandboxed on Linux:** the isolated extension process uses Windows AppContainer, so there extensions run inside the app with your user's rights. Install only extensions you trust.
+Linux is experimental; packages are built by the [build workflow](.github/workflows/native-test-build.yml): `.deb`, `.rpm`, `.pkg.tar.xz`, AppImage and `.tar.gz` (see `tools/linux/README-LINUX.txt`). It can also be run from source (`./gradlew :app:runDev`). The bundled player library is for Windows, so the system's **libmpv** must be installed. **Extensions are not sandboxed on Linux:** the isolated extension process uses Windows AppContainer, so there extensions run inside the app with your user's rights. Install only extensions you trust. In an AppImage, E-Cloudstream Sync profile switching/closing is disabled (pairing and listing stay available) because the app runs from a temporary mount.
 
 ## Fork features
 
@@ -30,6 +30,9 @@ Linux is experimental and has no packages here; it can be run from source (`./gr
 - Native **Watching – New Episodes**: launches the latest eligible episode in the saved audio edition at **00:00** after revalidation.
 - Cloud-aware spoiler handling and Windows touchscreen swipe/player controls.
 - Touch double-tap seeking on the video: left half rewinds 10 seconds, right half skips 10 seconds. Mouse double-click keeps fullscreen behaviour.
+- E-Cloudstream Sync startup profile picker: choose a synced profile or Default at normal startup; direct TV shortcuts, pairing flow and pairing progress reporting. AppImage keeps pairing/listing but disables profile switching.
+- **Sync server security:** the [E-Cloudstream Sync server](https://github.com/mohamedyassine-benmiled/e-cloudstream-sync) is for home networks only. Do not forward its port on your router or otherwise expose it to the internet; it has not had an independent security review. Use a VPN such as WireGuard or Tailscale to sync from outside your home.
+- Live TV: installed extension channels, with refresh when extension providers change.
 
 Account features are available to extensions that advertise the required host capabilities, such as remote-list reading, exact resume, cloud title progress, and latest-episode discovery. Other extensions continue to work normally without these optional features. Website login, episode matching and optional uploads remain extension responsibilities. Opening details/rows does not advance website progress. An extension that supports progress reporting is told the position about every 20 seconds and on pause, end and exit; whether it uploads that is the extension's own setting. There is no durable offline queue.
 

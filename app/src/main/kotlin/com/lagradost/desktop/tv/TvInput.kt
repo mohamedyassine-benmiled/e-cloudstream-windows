@@ -46,28 +46,57 @@ object TvInput {
      * Eats the rest of a held OK after a modal layer (the keyboard's Done, a menu) acted on its press and went away: the auto-repeat downs
      * and the release must not reach the page or the text box that took the focus back (which would open the keyboard again at once).
      * True: this OK event is the held one and has been eaten. Used by the key routing of a page without layers (the setup wizard).
+     * The guard recovers when the reader's OK hold expires from inactivity, or at once on [focusLost].
      */
     fun swallowHeldOk(key: TvKey?, down: Boolean): Boolean {
         if (swallowOwner == null) return false
         if (key != TvKey.Ok) {
-            if (down) swallowOwner = null
+            if (down) {
+                swallowOwner = null
+                swallowedOkReleasedAt = null
+                reader.clearOkHold()
+            }
             return false
         }
         val now = clock()
         if (!down) {
-            // X11 can insert a release before each repeat press. Keep the guard until the next
-            // down tells us whether this really ended the hold.
+            // the release of the hold that closed the modal layer is eaten; keep the guard for X11, which inserts a release before each
+            // repeat press, until the next down tells us whether the hold really ended
             swallowedOkReleasedAt = now
             reader.read(TvKey.Ok, down = false, longOk = false)
             return true
         }
         val releasedAt = swallowedOkReleasedAt
         swallowedOkReleasedAt = null
-        if (releasedAt != null && now - releasedAt > TvPressReader.X11_REPEAT_MS) {
+        if (releasedAt != null) {
+            if (now - releasedAt > TvPressReader.X11_REPEAT_MS) {
+                // a real release was seen and time passed: this is a fresh press
+                swallowOwner = null
+                return false
+            }
+            // X11 auto-repeat: release then press a moment later, still the same hold
+            reader.read(TvKey.Ok, down = true, longOk = false)
+            return true
+        }
+        // no release was seen since the modal layer acted. Without a release the down is a Windows auto-repeat of that hold, whatever the
+        // gap (the first repeat can come 250-660 ms later); only when the reader's explicit hold has gone quiet for too long (release lost,
+        // no focus loss event arrived) is this a fresh press.
+        if (!reader.holdingOk()) {
             swallowOwner = null
             return false
         }
+        reader.read(TvKey.Ok, down = true, longOk = false)
         return true
+    }
+
+    /**
+     * The window lost the keyboard focus (or was minimised): keys still held will never send their release to us, so the reader and the
+     * hold guard of a modal layer forget them. The first OK after coming back is a fresh press.
+     */
+    fun focusLost() {
+        reader = TvPressReader(clock)
+        swallowOwner = null
+        swallowedOkReleasedAt = null
     }
 
     /**

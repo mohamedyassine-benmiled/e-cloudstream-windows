@@ -353,9 +353,10 @@ class TvPlayerUiTest {
     fun aPendingSeekIsCarriedOutByOkAndDroppedWhenTheEpisodeOrSourceChanges() {
         val host = FakeHost()
         start(host)
-        // controls hidden: Right starts a seek preview (+5 s from 60 s) that is not carried out yet
+        // controls hidden: Right starts a seek preview (+10 s from 60 s) that is not carried out yet
         press(Key.DirectionRight)
-        assertEquals(65_000L, ui.previewTarget)
+        assertEquals(70_000L, ui.previewTarget)
+        assertEquals(10_000L, ui.previewDelta)
         compose.onNodeWithTag("tv-player-seek-target").assertExists()
         assertTrue(host.log.isEmpty(), "a seek preview must not seek yet")
 
@@ -370,19 +371,21 @@ class TvPlayerUiTest {
 
         // Right again, then OK carries the preview out at once
         press(Key.DirectionRight)
-        assertEquals(65_000L, ui.previewTarget)
+        assertEquals(70_000L, ui.previewTarget)
         press(Key.Enter)
         assertNull(ui.previewTarget)
-        assertEquals(listOf("seek:65000"), host.log.filter { it.startsWith("seek:") }, "OK must carry out the preview")
+        assertEquals(listOf("seek:70000"), host.log.filter { it.startsWith("seek:") }, "OK must carry out the preview")
         advance(2_000)
         frames(2)
         assertEquals(1, host.log.count { it.startsWith("seek:") }, "a carried out preview must not seek a second time when its timer would have run out")
 
-        // a preview nobody confirms is carried out by itself after the rest time
+        // a preview nobody confirms is carried out by itself after the rest time; the committed target anchors it even if the host position lags
         press(Key.DirectionRight)
+        assertEquals(80_000L, ui.previewTarget, "the next preview starts from the authoritative pending target, not a stale host position")
         advance(1_300)
         frames(2)
         assertEquals(2, host.log.count { it.startsWith("seek:") }, "a preview is carried out when the key rests long enough")
+        assertEquals("seek:80000", host.log.filter { it.startsWith("seek:") }.last())
     }
 
     @Test

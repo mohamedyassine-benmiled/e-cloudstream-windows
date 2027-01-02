@@ -80,12 +80,14 @@ object DesktopLifecycle {
     /** The main window was minimized (iconified) or restored (called on the UI thread). */
     fun windowMinimized(minimized: Boolean) {
         windowMinimized = minimized
+        if (minimized) com.lagradost.desktop.tv.TvInput.focusLost()
         com.lagradost.desktop.platform.DesktopMemoryTrim.onWindowMinimized(minimized)
     }
 
     /** The main window gained or lost the keyboard focus (called on the UI thread) */
     fun windowFocus(gained: Boolean) {
         windowFocused = gained
+        if (!gained) com.lagradost.desktop.tv.TvInput.focusLost()
         val a: Activity = activity ?: return
         if (gained && com.lagradost.desktop.ui.Startup.revealed.isCompleted) com.lagradost.desktop.platform.PrefsBackup.maybeBackup("window focus")
         val app = AndroidRuntime.applicationContext as? Application ?: return

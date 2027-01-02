@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
+import com.lagradost.desktop.platform.MultiInstance
 import com.lagradost.desktop.ui.fluent.tabletVerticalScroll as verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -23,6 +24,7 @@ import com.lagradost.cloudstream3.utils.AppUtils.parseJson
 import com.lagradost.desktop.AppInfo
 import com.lagradost.desktop.DesktopPlatform
 import com.lagradost.desktop.runtime.AndroidRuntime
+import com.lagradost.desktop.sync.SyncEnvNames
 import com.lagradost.desktop.ui.DesktopUiHost
 import com.lagradost.desktop.ui.Startup
 import com.lagradost.desktop.ui.Toasts
@@ -49,8 +51,12 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 
 /**
  * The updater: looks for a newer version in the GitHub releases of this app's repository, downloads the installer that fits the way this copy
@@ -60,7 +66,8 @@ import java.util.concurrent.TimeUnit
  *
  *  - installed with the setup program (`-setup.exe`, Inno Setup): that setup, run silently with its progress window;
  *  - installed from the MSI: that MSI, run with its progress window;
- *  - a portable folder (data next to the exe): the portable zip, unpacked over the folder with `data` left alone;
+ *  - a portable folder (data next to the exe): the portable zip, validated first, unpacked over `app`, `runtime` and the bundled
+ *    `eimon-sync` folder with rollback and `data` left alone (see `portable-update.ps1`);
  *  - anything else (a development run, a release without the matching file): the release page.
  *
  * The check runs a few seconds after the app is on screen, then again every few hours while it stays open (never during a video), can be
@@ -984,6 +991,317 @@ object UpdateCheck {
     // Installing
     // ---------------------------------------------------------------------------------------------
 
+    // ---------------------------------------------------------------------------------------------
+    // Portable folder updates (Windows; Linux packages have no in-app updater)
+    // ---------------------------------------------------------------------------------------------
+
+    internal const val PORTABLE_UPDATER_SCRIPT = "portable-update.ps1"
+    internal const val PORTABLE_LAUNCHER_WAIT_SECONDS = 300
+
+    private val portableUpdaterScriptText by lazy {
+        UpdateCheck::class.java.getResourceAsStream("/$PORTABLE_UPDATER_SCRIPT")
+            ?.use { String(it.readBytes(), Charsets.UTF_8) }
+            ?: error("$PORTABLE_UPDATER_SCRIPT resource is missing")
+    }
+
+    internal fun portableUpdaterScript(): String = portableUpdaterScriptText
+
+    /** True for symlinks, junctions and other Windows reparse points, without following links. */
+    internal fun isReparsePoint(file: File): Boolean {
+        val path = file.toPath()
+        if (Files.isSymbolicLink(path)) return true
+        return try {
+            val attrs = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            attrs.isSymbolicLink || attrs.isOther
+        } catch (e: IOException) {
+            false
+        }
+    }
+
+    /** Returns a link, junction or other reparse point anywhere below [root], without following links; null when clean. */
+    internal fun findPortableReparse(root: File): File? {
+        val start = root.toPath()
+        if (!Files.exists(start, LinkOption.NOFOLLOW_LINKS)) return null
+        if (isReparsePoint(root)) return root
+        val stack = ArrayDeque<Path>()
+        stack.addLast(start)
+        while (stack.isNotEmpty()) {
+            val dir = stack.removeLast()
+            if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) continue
+            Files.newDirectoryStream(dir).use { entries ->
+                for (entry in entries) {
+                    val child = entry.toFile()
+                    if (isReparsePoint(child)) return child
+                    if (Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) stack.addLast(entry)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun portableEntryExists(file: File): Boolean = Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
+
+    private fun pathNorm(file: File, isWindows: Boolean): String {
+        val canonical = runCatching { file.canonicalFile }.getOrElse { file.absoluteFile.normalize() }
+        val path = canonical.path.replace('\\', '/').trimEnd('/')
+        return if (isWindows) path.lowercase() else path
+    }
+
+    private fun pathsOverlap(a: File, b: File, isWindows: Boolean): Boolean {
+        val pa = pathNorm(a, isWindows)
+        val pb = pathNorm(b, isWindows)
+        return pa == pb || pa.startsWith("$pb/") || pb.startsWith("$pa/")
+    }
+
+    private fun portablePathsOverlap(a: File, b: File): Boolean =
+        pathsOverlap(a, b, System.getProperty("os.name").lowercase().contains("win"))
+
+    /** Checks the existing portable folder before an update: required folders, no link/junction anywhere we replace or overwrite. */
+    internal fun validatePortableTarget(targetDir: File): String? {
+        if (!portableEntryExists(targetDir) || !targetDir.isDirectory) return "the portable folder is missing"
+        if (isReparsePoint(targetDir)) return "the portable folder is a link or junction"
+        val exe = File(targetDir, "CloudStream.exe")
+        if (!portableEntryExists(exe) || !exe.isFile || isReparsePoint(exe)) return "the portable launcher CloudStream.exe is missing"
+        for (name in listOf("app", "runtime")) {
+            val dir = File(targetDir, name)
+            if (!portableEntryExists(dir) || !dir.isDirectory) return "the portable $name folder is missing"
+            if (isReparsePoint(dir)) return "the portable $name is a link or junction"
+            val bad = try { findPortableReparse(dir) } catch (e: IOException) { return "the portable $name could not be inspected" }
+            if (bad != null) return "the portable $name contains a link or junction"
+        }
+        val sync = File(targetDir, "eimon-sync")
+        if (portableEntryExists(sync)) { // old bundles have no bundled launcher yet; that is fine
+            if (isReparsePoint(sync)) return "the portable eimon-sync is a link or junction"
+            if (!sync.isDirectory) return "the portable eimon-sync is not a folder"
+            val bad = try { findPortableReparse(sync) } catch (e: IOException) { return "the portable eimon-sync could not be inspected" }
+            if (bad != null) return "the portable eimon-sync contains a link or junction"
+        }
+        return null
+    }
+
+    /**
+     * Fail-safe validation of a downloaded portable zip before the app closes. The new bundle must be a single-root
+     * CloudStream payload with app/, runtime/bin/javaw.exe and a complete eimon-sync bundle. Unsafe paths, duplicate
+     * entries and any bundled data/ folder are refused. An old target without eimon-sync is compatible.
+     */
+    internal fun validatePortableUpdatePayload(zipFile: File, targetDir: File? = null): String? {
+        if (!zipFile.isFile) return "the downloaded update is missing"
+        if (isReparsePoint(zipFile)) return "the downloaded update is a link or junction"
+        val rawEntries = try {
+            ZipFile(zipFile).use { zip -> zip.entries().asSequence().map { it.name }.toList() }
+        } catch (e: IOException) {
+            return "the downloaded update is not a valid zip archive"
+        }
+        if (rawEntries.isEmpty()) return "the downloaded update is empty"
+        val reserved = setOf("CON", "PRN", "AUX", "NUL") + (1..9).flatMap { listOf("COM$it", "LPT$it") }
+        val normalized = ArrayList<Pair<String, Boolean>>() // original path without trailing slash, is directory entry
+        val seenLower = HashSet<String>()
+        for (raw in rawEntries) {
+            if (raw.isEmpty() || raw.contains('\\') || raw.contains('\u0000')) return "the update archive contains an unsafe path"
+            val isDir = raw.endsWith("/")
+            val name = raw.trimEnd('/')
+            if (name.isEmpty() || name.startsWith("/") || Regex("^[A-Za-z]:").containsMatchIn(name)) return "the update archive contains an absolute path"
+            for (part in name.split('/')) {
+                if (part.isEmpty() || part == "." || part == "..") return "the update archive contains an unsafe path"
+                if (part.any { it.code < 0x20 || it in "<>:\"|?*" } || part.endsWith(" ") || part.endsWith(".")) return "the update archive contains an unsafe path"
+                if (part.substringBefore('.').uppercase() in reserved) return "the update archive contains an unsafe path"
+            }
+            if (!seenLower.add(name.lowercase())) return "the update archive contains duplicate entries"
+            normalized.add(name to isDir)
+        }
+        val filesLower = normalized.filter { !it.second }.map { it.first.lowercase() }.toSet()
+        val exeCandidates = normalized.filter { !it.second && it.first.lowercase().let { n -> n == "cloudstream.exe" || (n.endsWith("/cloudstream.exe") && n.count { c -> c == '/' } == 1) } }
+        if (exeCandidates.isEmpty()) return "the update archive has no CloudStream.exe"
+        if (exeCandidates.size != 1) return "the update archive has more than one CloudStream.exe"
+        val exeOriginal = exeCandidates[0].first
+        val rootActual = if (exeOriginal.contains('/')) exeOriginal.substringBefore('/') + "/" else ""
+        val rootLower = rootActual.lowercase()
+        val lowerNames = normalized.map { it.first.lowercase() }
+        if (rootLower.isNotEmpty() && lowerNames.any { it != rootLower.trimEnd('/') && !it.startsWith(rootLower) }) {
+            return "the update archive has files outside its top-level folder"
+        }
+        fun relLower(lowerName: String): String? = when {
+            rootLower.isEmpty() -> lowerName
+            lowerName == rootLower.trimEnd('/') -> null
+            else -> lowerName.removePrefix(rootLower)
+        }
+        val relFiles = filesLower.mapNotNull { relLower(it) }.toSet()
+        val relAll = lowerNames.mapNotNull { relLower(it) }
+        if (relFiles.none { it.startsWith("app/") }) return "the update archive has no app files"
+        if ("runtime/bin/javaw.exe" !in relFiles) return "the update archive has no runtime/bin/javaw.exe"
+        for (required in listOf("eimon-sync/node.exe", "eimon-sync/src/launcher.mjs", "eimon-sync/license-node.txt")) {
+            if (required !in relFiles) return "the update archive is missing $required"
+        }
+        if (relAll.any { it == "data" || it.startsWith("data/") }) return "the update archive must not contain the user data folder"
+        val topNames = HashSet<String>()
+        for ((original, _) in normalized) {
+            val relOriginal = when {
+                rootActual.isEmpty() -> original
+                original.equals(rootActual.trimEnd('/'), ignoreCase = true) -> continue
+                else -> original.substring(rootActual.length)
+            }
+            val first = relOriginal.substringBefore('/')
+            if (first.isNotEmpty()) topNames.add(first)
+        }
+        if (targetDir != null) {
+            validatePortableTarget(targetDir)?.let { return it }
+            val updateDir = zipFile.parentFile ?: zipFile
+            if (portablePathsOverlap(updateDir, targetDir)) return "the update folder and portable folder overlap"
+            for (top in topNames) {
+                val dest = File(targetDir, top)
+                if (portableEntryExists(dest)) {
+                    if (isReparsePoint(dest)) return "the portable $top is a link or junction"
+                    if (dest.isDirectory) {
+                        val bad = try { findPortableReparse(dest) } catch (e: IOException) { return "the portable $top could not be inspected" }
+                        if (bad != null) return "the portable $top contains a link or junction"
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    /** Command block run by cloudstream-update.cmd for a portable copy; PowerShell does validation, launcher wait, swap and rollback. */
+    internal fun buildPortableUpdateCommandBlock(updateDir: File, targetDir: File, zipFile: File, logFile: File): String {
+        fun cmdPath(f: String) = f.replace("%", "%%")
+        val ps1 = File(updateDir, PORTABLE_UPDATER_SCRIPT)
+        return buildString {
+            append("powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"${cmdPath(ps1.absolutePath)}\" -Target \"${cmdPath(targetDir.absolutePath)}\" -Zip \"${cmdPath(zipFile.absolutePath)}\" -Log \"${cmdPath(logFile.absolutePath)}\" -LauncherWaitSeconds $PORTABLE_LAUNCHER_WAIT_SECONDS\r\n")
+            append("set \"CS_EXIT=%ERRORLEVEL%\"\r\n")
+            append("echo %DATE% %TIME% portable update finished, exit code %CS_EXIT% >> \"%CS_LOG%\"\r\n")
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Pre-shutdown update refusals: supervised/profile launches and E-Cloudstream Sync folder overlap
+    // ---------------------------------------------------------------------------------------------
+
+    internal const val UPDATE_PROFILE_REFUSAL =
+        "Close e-cloudstream first, then update from a normal (default) launch or use Download in browser. " +
+            "Updates are not installed while an E-Cloudstream Sync profile or its supervisor is running."
+    internal const val UPDATE_SECOND_WINDOW_REFUSAL =
+        "Updates are not installed from an additional e-cloudstream window. Close every window, " +
+            "start e-cloudstream again and update from there."
+    internal const val UPDATE_SYNC_HOME_REFUSAL =
+        "The E-Cloudstream Sync folder overlaps the program files this update replaces. Move E_CLOUDSTREAM_SYNC_HOME, " +
+            "or close e-cloudstream and update from a normal (default) launch or use Download in browser."
+
+    private fun mapValueCaseInsensitive(map: Map<String, String>, name: String): String? =
+        map.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun canonicalOrAbsolute(path: String): File =
+        runCatching { File(path).canonicalFile }.getOrElse { File(path).absoluteFile.normalize() }
+
+    /** Effective E-Cloudstream Sync launcher home, matching the launcher's E_CLOUDSTREAM_SYNC_HOME / platform defaults. */
+    internal fun launcherSyncHome(
+        env: Map<String, String>,
+        userHome: String? = System.getProperty("user.home"),
+        osName: String = System.getProperty("os.name"),
+    ): File? {
+        SyncEnvNames.setting({ mapValueCaseInsensitive(env, it) }, "HOME")?.let { return canonicalOrAbsolute(it) }
+        val win = osName.lowercase().contains("win")
+        val base = if (win) {
+            mapValueCaseInsensitive(env, "LOCALAPPDATA") ?: userHome?.takeIf { it.isNotBlank() }?.let { File(it, "AppData/Local").path }
+        } else {
+            mapValueCaseInsensitive(env, "XDG_DATA_HOME")
+                ?: mapValueCaseInsensitive(env, "HOME")?.let { File(it, ".local/share").path }
+                ?: userHome?.takeIf { it.isNotBlank() }?.let { File(it, ".local/share").path }
+        }
+        return base?.let { canonicalOrAbsolute(File(it, if (win) "EimonSync" else "eimon-sync").path) }
+    }
+
+    /**
+     * Returns actionable guidance when this process runs a synced profile or under the E-Cloudstream Sync supervisor:
+     * the supervisor markers (E_CLOUDSTREAM_SYNC_ACTIVE_PROFILE_ID / E_CLOUDSTREAM_SYNC_SUPERVISOR_PID, or the legacy
+     * EIMON_SYNC_ pair), open-id arguments, or custom profile JVM/data options (older launcher profiles use -Dcloudstream.data).
+     */
+    internal fun profileUpdateRefusal(
+        env: Map<String, String>,
+        arguments: List<String>,
+        properties: Map<String, String>,
+    ): String? {
+        val supervised = SyncEnvNames.supervisorMarkersPresent { mapValueCaseInsensitive(env, it) != null }
+        val openId = arguments.any { raw ->
+            val token = raw.trim()
+            token.equals("--open-id", ignoreCase = true) || token.equals("-open-id", ignoreCase = true) ||
+                token.equals("open-id", ignoreCase = true) ||
+                token.startsWith("--open-id=", ignoreCase = true) || token.startsWith("-open-id=", ignoreCase = true) ||
+                token.startsWith("open-id=", ignoreCase = true)
+        }
+        val cloudOptions = listOf("cloudstream.data", "cloudstream.ipcport", "cloudstream.downloads")
+            .any { mapValueCaseInsensitive(properties, it) != null }
+        val javaOptions = (mapValueCaseInsensitive(env, "JAVA_TOOL_OPTIONS") ?: "") + " " +
+            (mapValueCaseInsensitive(env, "_JAVA_OPTIONS") ?: "")
+        val envOptions = Regex("(?:^|\\s|[\"'])-Dcloudstream\\.(?:data|ipcport|downloads)(?:=|\\s|[\"']|$)", RegexOption.IGNORE_CASE)
+            .containsMatchIn(javaOptions)
+        return if (supervised || openId || cloudOptions || envOptions) UPDATE_PROFILE_REFUSAL else null
+    }
+
+    /**
+     * Refuses an update before shutdown when E_CLOUDSTREAM_SYNC_HOME (or the platform default launcher home) overlaps the
+     * trees replaced by the update or the install paths removed by the setup/MSI/patch cleanup:
+     * portable: app, runtime, eimon-sync; installed: the install folder plus app, runtime, eimon-sync and legacy data.
+     */
+    internal fun syncHomeOverlapRefusal(
+        kind: InstallKind,
+        installRoot: File?,
+        env: Map<String, String>,
+        userHome: String? = System.getProperty("user.home"),
+        osName: String = System.getProperty("os.name"),
+    ): String? {
+        if (installRoot == null) return null
+        val syncHome = launcherSyncHome(env, userHome, osName) ?: return null
+        val win = osName.lowercase().contains("win")
+        val root = canonicalOrAbsolute(installRoot.path)
+        val protected = when (kind) {
+            InstallKind.Portable -> listOf(File(root, "app"), File(root, "runtime"), File(root, "eimon-sync"))
+            InstallKind.Setup, InstallKind.Msi -> listOf(
+                root, File(root, "app"), File(root, "runtime"), File(root, "eimon-sync"), File(root, "data"),
+            )
+            InstallKind.Other -> return null
+        }
+        val hit = protected.firstOrNull { pathsOverlap(syncHome, it, win) }
+        if (hit != null) {
+            Log.w(TAG, "in-app update refused: E_CLOUDSTREAM_SYNC_HOME overlaps protected update path ${hit.path}")
+            return UPDATE_SYNC_HOME_REFUSAL
+        }
+        return null
+    }
+
+    internal fun updateRefusalReason(
+        kind: InstallKind,
+        installRoot: File?,
+        env: Map<String, String>,
+        arguments: List<String>,
+        properties: Map<String, String>,
+        userHome: String? = System.getProperty("user.home"),
+        osName: String = System.getProperty("os.name"),
+        windowNumber: Int = 1,
+    ): String? {
+        // a second window sets cloudstream.ipcport for itself (MultiInstance): that is no synced profile
+        val own = if (windowNumber > 1) {
+            properties.filterNot { (name, value) -> name == "cloudstream.ipcport" && value == MultiInstance.portOf(windowNumber).toString() }
+        } else {
+            properties
+        }
+        return profileUpdateRefusal(env, arguments, own)
+            ?: syncHomeOverlapRefusal(kind, installRoot, env, userHome, osName)
+            ?: UPDATE_SECOND_WINDOW_REFUSAL.takeIf { windowNumber > 1 }
+    }
+
+    private fun currentProcessArguments(): List<String> {
+        val fromHandle = runCatching {
+            ProcessHandle.current().info().arguments().orElse(null)?.toList()
+        }.getOrNull().orEmpty()
+        if (fromHandle.isNotEmpty()) return fromHandle
+        return runCatching {
+            System.getProperty("sun.java.command").orEmpty().trim().split(Regex("\\s+")).drop(1)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun currentSystemProperties(): Map<String, String> =
+        System.getProperties().stringPropertyNames().associateWith { System.getProperty(it).orEmpty() }
+
     internal fun buildPatchCommandBlock(
         javaw: File,
         patcherDir: File,
@@ -1004,6 +1322,35 @@ object UpdateCheck {
             append("del /f /q \"${cmdPath(pendingMarker.absolutePath)}\" 2>NUL\r\n")
             append("del /f /q \"${cmdPath(patchZip.absolutePath)}\" 2>NUL\r\n")
             append("goto restart\r\n")
+        }
+    }
+
+    /**
+     * Setup, MSI and patch updates replace the bundled E-Cloudstream Sync too, so the update script first waits for running
+     * supervised profiles, with the check the portable helper does itself. Empty when there is nothing to wait for.
+     */
+    internal fun launcherWaitBlock(
+        kind: InstallKind,
+        isPatch: Boolean,
+        updateDir: File,
+        targetDir: File?,
+        logFile: File,
+        waitSeconds: Int = PORTABLE_LAUNCHER_WAIT_SECONDS,
+    ): String {
+        if (!isPatch && kind != InstallKind.Setup && kind != InstallKind.Msi) return ""
+        if (targetDir == null || !File(targetDir, "eimon-sync/node.exe").isFile) return ""
+        fun cmdPath(f: String) = f.replace("%", "%%")
+        val ps1 = File(updateDir, PORTABLE_UPDATER_SCRIPT)
+        ps1.writeText(portableUpdaterScript())
+        return buildString {
+            append("powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"${cmdPath(ps1.absolutePath)}\" -Target \"${cmdPath(targetDir.absolutePath)}\" -Log \"${cmdPath(logFile.absolutePath)}\" -WaitOnly -LauncherWaitSeconds $waitSeconds\r\n")
+            append("set \"CS_EXIT=%ERRORLEVEL%\"\r\n")
+            append("if \"%CS_EXIT%\"==\"0\" goto launcher_done\r\n")
+            append("echo %DATE% %TIME% update not installed, an E-Cloudstream Sync profile may still be running (exit code %CS_EXIT%) >> \"%CS_LOG%\"\r\n")
+            // not a failed patch: nothing was tried
+            if (isPatch) append("del /f /q \"${cmdPath(File(updateDir, PENDING_PATCH_MARKER).absolutePath)}\" 2>NUL\r\n")
+            append("goto restart\r\n")
+            append(":launcher_done\r\n")
         }
     }
 
@@ -1032,6 +1379,22 @@ object UpdateCheck {
             DesktopPlatform.openExternalBrowser(release.pageUrl)
             return
         }
+        // Fail safe before closing or writing any update script: an update restarted from here would inherit the
+        // launcher's profile JVM options and run without the E-Cloudstream Sync supervisor; installer cleanups must also
+        // never overlap the launcher's data folder.
+        val refusal = updateRefusalReason(
+            kind = kind,
+            installRoot = launcherDir ?: launcher?.parentFile,
+            env = System.getenv(),
+            arguments = currentProcessArguments(),
+            properties = currentSystemProperties(),
+            windowNumber = MultiInstance.number,
+        )
+        if (refusal != null) {
+            Log.w(TAG, "in-app update refused: $refusal")
+            Toasts.show(refusal, true)
+            return
+        }
         if (!file.isFile) {
             if (isPatch) {
                 fallbackFromPatchLaunch(release, file, kind)
@@ -1055,6 +1418,7 @@ object UpdateCheck {
         script.append("if errorlevel 1 goto go\r\nset /a CS_N+=1\r\nif %CS_N% GEQ 60 goto go\r\nping -n 2 127.0.0.1 >NUL\r\ngoto wait\r\n:go\r\n")
         // a moment for the files of the old process to be released
         script.append("ping -n 2 127.0.0.1 >NUL\r\n")
+        script.append(launcherWaitBlock(kind, isPatch, dir, launcher?.parentFile, log))
         var pendingMarker: File? = null
         if (isPatch) {
             val target = launcher?.parentFile ?: run { fallbackFromPatchLaunch(release, file, kind); return }
@@ -1079,26 +1443,31 @@ object UpdateCheck {
                 script.append("echo %DATE% %TIME% installer finished, exit code %ERRORLEVEL% >> \"%CS_LOG%\"\r\n")
             }
             InstallKind.Portable -> {
+                if (!DesktopPlatform.isWindows) { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
                 val target = launcher?.parentFile ?: run { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
-                // the program's own folders are replaced, nothing else; the data folder is never touched
-                if (!File(target, "app").isDirectory || !File(target, "runtime").isDirectory) { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
-                val tar = File(System.getenv("SystemRoot") ?: "C:\\Windows", "System32\\tar.exe")
-                if (!tar.isFile) { DesktopPlatform.openExternalBrowser(release.pageUrl); return }
-                val extract = File(dir, "extract")
-                script.append("rmdir /s /q \"${cmdPath(extract.absolutePath)}\" 2>NUL\r\nmkdir \"${cmdPath(extract.absolutePath)}\"\r\n")
-                script.append("\"${tar.absolutePath}\" -xf \"${cmdPath(file.absolutePath)}\" -C \"${cmdPath(extract.absolutePath)}\"\r\n")
-                script.append("set \"CS_SRC=\"\r\n")
-                script.append("if exist \"${cmdPath(extract.absolutePath)}\\CloudStream.exe\" set \"CS_SRC=${cmdPath(extract.absolutePath)}\"\r\n")
-                script.append("if not defined CS_SRC for /d %%D in (\"${cmdPath(extract.absolutePath)}\\*\") do if exist \"%%D\\CloudStream.exe\" set \"CS_SRC=%%D\"\r\n")
-                script.append("if not defined CS_SRC (echo no CloudStream.exe in the zip >> \"%CS_LOG%\" & goto restart)\r\n")
-                script.append("rmdir /s /q \"${cmdPath(File(target, "app").absolutePath)}\"\r\nrmdir /s /q \"${cmdPath(File(target, "runtime").absolutePath)}\"\r\n")
-                script.append("robocopy \"%CS_SRC%\" \"${cmdPath(target.absolutePath)}\" /E /XD data /R:3 /W:1 /NFL /NDL /NJH /NJS >> \"%CS_LOG%\"\r\n")
-                script.append("rmdir /s /q \"${cmdPath(extract.absolutePath)}\" 2>NUL\r\n")
-                script.append("echo %DATE% %TIME% installer finished, exit code %ERRORLEVEL% >> \"%CS_LOG%\"\r\n")
+                val problem = validatePortableUpdatePayload(file, target)
+                if (problem != null) {
+                    Log.w(TAG, "portable update rejected: $problem")
+                    status = Status.Available(release)
+                    DesktopPlatform.openExternalBrowser(release.pageUrl)
+                    return
+                }
+                val windows = File(System.getenv("SystemRoot") ?: "C:\\Windows", "System32")
+                if (!File(windows, "tar.exe").isFile || !File(windows, "robocopy.exe").isFile ||
+                    !File(windows, "WindowsPowerShell/v1.0/powershell.exe").isFile) {
+                    Log.w(TAG, "portable update tools are missing")
+                    status = Status.Available(release)
+                    DesktopPlatform.openExternalBrowser(release.pageUrl)
+                    return
+                }
+                File(dir, PORTABLE_UPDATER_SCRIPT).writeText(portableUpdaterScript())
+                script.append(buildPortableUpdateCommandBlock(dir, target, file, log))
             }
             InstallKind.Other -> return
         }
-        script.append(":restart\r\nstart \"\" \"${cmdPath(launcherPath)}\"\r\n")
+        // The updater only restarts the local (Default) app from a normal startup; mark this explicit
+        // targeted restart so the restarted app does not ask for a profile again right after updating.
+        script.append(":restart\r\nset \"CLOUDSTREAM_RESTART_TARGET=default\"\r\nstart \"\" \"${cmdPath(launcherPath)}\"\r\n")
         val scriptFile = File(dir, "cloudstream-update.cmd")
         scriptFile.writeText(script.toString())
 

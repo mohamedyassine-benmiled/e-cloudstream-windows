@@ -91,19 +91,18 @@ internal fun TvSettingsContent(
                     }
                     Row(
                         Modifier.fillMaxWidth().height(52.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.015f).clip(RoundedCornerShape(8.dp))
-                            .background(if (focused) Color(0xFF2E2E2E) else if (index % 2 == 0) Color(0xFF181818) else Color(0xFF151515))
-                            .then(if (focused) Modifier.border(2.dp, Color.White, RoundedCornerShape(8.dp)) else Modifier)
+                            .background(if (focused) TvTokens.FocusFill else if (index % 2 == 0) TvTokens.BgLift else TvTokens.Bg)
                             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus("set:$index", id); onPick(item) }
                             .padding(horizontal = 16.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        if (item.swatch != null) Box(Modifier.width(16.dp).height(16.dp).clip(RoundedCornerShape(8.dp)).background(item.swatch).border(1.dp, Color(0x66FFFFFF), RoundedCornerShape(8.dp)))
+                        if (item.swatch != null) Box(Modifier.width(16.dp).height(16.dp).clip(RoundedCornerShape(8.dp)).background(item.swatch).border(1.dp, TvTokens.Text3, RoundedCornerShape(8.dp)))
                         Column(Modifier.weight(1f)) {
-                            TvText(item.title, size = 15f, weight = if (focused) FontWeight.SemiBold else FontWeight.Medium, color = if (focused) Color.White else Color(0xE6FFFFFF), maxLines = 1)
+                            TvText(item.title, size = 15f, weight = if (focused) FontWeight.SemiBold else FontWeight.Medium, color = if (focused) TvTokens.Text else TvTokens.Text, maxLines = 1)
                             item.subtitle?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 11.5f, color = c.textTertiary, maxLines = 1) }
                         }
-                        TvText(item.value, size = 13.5f, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) c.accent else Color(0xCCFFFFFF), maxLines = 1, softWrap = false)
-                        TvText(if (focused) "›" else " ", size = 16f, color = if (focused) Color.White else Color.Transparent, maxLines = 1, softWrap = false)
+                        TvText(item.value, size = 13.5f, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) c.accent else TvTokens.Text2, maxLines = 1, softWrap = false)
+                        TvText(if (focused) "›" else " ", size = 16f, color = if (focused) TvTokens.Text else Color.Transparent, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -127,8 +126,8 @@ internal val TvAccents: List<Pair<String, Color?>> = listOf(
 internal fun TvSettings(initialPage: String? = null) {
     val ctx = DesktopBootstrap.activity
     val cursor = com.lagradost.desktop.core.rememberEntryState("tv.cursor") { TvCursor() }
-    // a sub page of Settings (null: the list); IPTV and playlists hosts the playlist cards of the desktop settings page
-    var sub by com.lagradost.desktop.core.rememberEntryState("tvsettings:sub") { mutableStateOf(initialPage?.takeIf { it == "iptv" }) }
+    // a sub page of Settings (null: the list); IPTV and Sync profiles host the cards of the desktop settings page
+    var sub by com.lagradost.desktop.core.rememberEntryState("tvsettings:sub") { mutableStateOf(initialPage?.takeIf { it == "iptv" || it == "sync" }) }
     var tick by remember { mutableStateOf(0) }
     val prefs = remember { PreferenceManager.getDefaultSharedPreferences(ctx) }
     val autoplayKey = ctx.getString(com.lagradost.cloudstream3.R.string.autoplay_next_key)
@@ -137,7 +136,7 @@ internal fun TvSettings(initialPage: String? = null) {
     val accentName = TvAccents.firstOrNull { it.second == accent }?.first ?: TvAccents.first().first
     val items = listOf(
         TvSettingItem("tv", "TV mode", "On, Off, or Automatic inside a TV desktop (Plasma Bigscreen)", TvMode.choice.label + if (TvMode.decidedAtStart) " · this start" else "", header = "General"),
-        TvSettingItem("accent", "Accent colour", "The one colour of buttons, bars and the chosen item", accentName, swatch = accent ?: Color(0xFF00A4DC)),
+        TvSettingItem("accent", "Accent colour", "The one colour of buttons, bars and the chosen item", accentName, swatch = accent ?: TvTokens.Accent),
         TvSettingItem("performance", "Performance", "Light is used in TV mode unless another mode is chosen", Appearance.performance.label),
         TvSettingItem("autoplay", "Autoplay next episode", "Starts the next episode when one ends", if (autoplay) "On" else "Off", header = "Playback"),
         TvSettingItem("spoilers", "Hide spoilers in episode lists", "Stills of episodes ahead are covered and their descriptions hidden", if (Appearance.hideSpoilers) "On" else "Off"),
@@ -145,6 +144,7 @@ internal fun TvSettings(initialPage: String? = null) {
         TvSettingItem("smooth", "Smooth motion", "Stops 24 and 25 fps video from juddering", if (Appearance.smoothMotion) "On" else "Off"),
         TvSettingItem("source", "Home source", "The extension whose rows fill Home", navSourceLabel(), header = "Sources and profiles"),
         TvSettingItem("iptv", "IPTV and playlists", "Manage M3U playlists, Xtream logins and live extension providers", "Open"),
+        TvSettingItem("sync", "Sync profiles", "Pair this device with E-Cloudstream Sync and open synced profiles", "Open"),
         TvSettingItem("extensions", "Extensions and repositories", "Add repositories, install extensions, extension settings", "Open"),
         TvSettingItem("profiles", "Profiles", "Who is watching: choose, add or edit", navProfileLabel()),
         TvSettingItem("about", "About CloudStream", "Version", AppInfo.version, header = "About"),
@@ -170,6 +170,7 @@ internal fun TvSettings(initialPage: String? = null) {
             "smooth" -> { Appearance.smoothMotion = !Appearance.smoothMotion; Appearance.save(); tick++ }
             "source" -> openSourcePicker()
             "iptv" -> sub = "iptv"
+            "sync" -> sub = "sync"
             "extensions" -> Navigator.go(Route.Extensions)
             "profiles" -> runCatching { showAccountPicker() }
             "about" -> TvOverlays.menu("About", null, listOf(
@@ -208,6 +209,13 @@ internal fun TvSettings(initialPage: String? = null) {
                 sub = null
                 val at = items.indexOfFirst { it.id == "iptv" }
                 if (at >= 0) cursor.focus("set:$at", "iptv")
+            })
+        } else if (sub == "sync") {
+            // same hosted-card pattern as IPTV: real Compose focus for the remote and the TV keyboard for text boxes
+            TvSyncSettings(onBack = {
+                sub = null
+                val at = items.indexOfFirst { it.id == "sync" }
+                if (at >= 0) cursor.focus("set:$at", "sync")
             })
         } else {
             TvSettingsContent(items, cursor, LocalTvPageActive.current, onPick = { cursor.focus(cursor.row ?: "set:0", it.id); pick(it) })

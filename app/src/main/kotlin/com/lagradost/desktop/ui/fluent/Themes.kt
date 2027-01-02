@@ -3,6 +3,7 @@ package com.lagradost.desktop.ui.fluent
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import com.lagradost.desktop.ui.tv.TvTokens
 
 /**
  * A colour theme: flat surface palette (bg, layer, flyout, card/border tint) and solid accent colour.
@@ -149,10 +150,10 @@ object Themes {
         ),
     )
 
-    /** The colours of TV mode: a neutral near-black page and one blue. Not in the lists above, so it is not offered on the desktop */
+    /** The colours of TV mode: a slate page and one soft blue. Not in the lists above, so it is not offered on the desktop */
     val cinema = ThemePreset(
-        "cinema", "Cinema", Color(0xFF00A4DC),
-        Color(0xFF101010), Color(0xFF161616), Color(0xFF202020), Color(0xFFEDEDED),
+        "cinema", "Cinema", TvTokens.Accent,
+        TvTokens.Bg, TvTokens.BgLift, TvTokens.Panel, TvTokens.Text,
         subtitle = "TV mode", skin = Skin.Cinema,
     )
 
@@ -168,6 +169,8 @@ object Themes {
  */
 internal fun FluentColors.themed(p: ThemePreset, tintStrength: SurfaceTint = SurfaceTint.Balanced): FluentColors {
     if (p.id == "classic") return this
+    // TV mode has fixed colours: the surface tint setting is for the desktop themes
+    if (p.id == "cinema") return cinemaColors(p)
     val m = tintStrength.multiplier
     if (!dark) {
         val hue = p.accent ?: return this
@@ -193,6 +196,26 @@ internal fun FluentColors.themed(p: ThemePreset, tintStrength: SurfaceTint = Sur
         text = Color.White, textSecondary = Color(0xCCFFFFFF), textTertiary = Color(0x8FFFFFFF), textDisabled = Color(0x5DFFFFFF),
         success = success, caution = caution, critical = critical, scrim = scrim,
         accent2 = accent2, button = button, button2 = button2, onButton = onButton,
+    )
+}
+
+/** The TV palette; the accent is the theme's own unless one was picked in TV Settings, and text on it is dark ink */
+private fun FluentColors.cinemaColors(p: ThemePreset): FluentColors {
+    val own = accent == TvTokens.Accent
+    val onAcc = if (own) TvTokens.AccentInk else onAccent
+    return FluentColors(
+        dark = true, accent = accent, accentHover = accentHover, accentPressed = accentPressed, onAccent = onAcc,
+        accentText = if (own) accent else accentText,
+        bg = p.bg, bgPane = p.bg, layer = p.layer,
+        card = TvTokens.Tonal, cardHover = TvTokens.Selected, cardPressed = TvTokens.KeyRest,
+        control = TvTokens.Tonal, controlHover = TvTokens.Selected, controlPressed = TvTokens.KeyRest, controlDisabled = TvTokens.KeyRest,
+        subtleHover = TvTokens.Tonal, subtlePressed = TvTokens.KeyRest,
+        flyout = p.flyout,
+        stroke = TvTokens.Text.copy(alpha = 0.14f), strokeStrong = TvTokens.Text.copy(alpha = 0.28f), divider = TvTokens.Text.copy(alpha = 0.11f),
+        text = TvTokens.Text, textSecondary = TvTokens.Text2, textTertiary = TvTokens.Text3, textDisabled = TvTokens.Text3.copy(alpha = 0.55f),
+        success = success, caution = TvTokens.Warn, critical = TvTokens.Error, scrim = TvTokens.Scrim,
+        accent2 = accent2, button = button, button2 = button2,
+        onButton = if (button == TvTokens.Accent) TvTokens.AccentInk else onButton,
     )
 }
 

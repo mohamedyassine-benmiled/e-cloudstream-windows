@@ -30,7 +30,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 // (onFocusChanged is used by the header chip and the panel's focus guard)
-import androidx.compose.ui.graphics.Color
+
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -122,8 +122,8 @@ internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = true) {
             // the way back, a real focusable control: Up from the first playlist control lands here, OK or Back returns to TV Settings
             Row(
                 Modifier.heightIn(min = 34.dp)
-                    .border(if (headerFocused) 2.dp else 1.dp, if (headerFocused) Color.White else Color(0xFF3A3A3A), RoundedCornerShape(8.dp))
-                    .background(if (headerFocused) Color(0xFF2E2E2E) else Color(0xFF1A1A1A), RoundedCornerShape(8.dp))
+                    .then(if (headerFocused) Modifier.tvRing(RoundedCornerShape(8.dp)) else Modifier.border(1.dp, TvTokens.Field, RoundedCornerShape(8.dp)))
+                    .background(if (headerFocused) TvTokens.FocusFill else TvTokens.BgLift, RoundedCornerShape(8.dp))
                     .focusRequester(headerFocus)
                     .tvFocusNode(group = "header")
                     .onFocusChanged { headerFocused = it.isFocused }
@@ -132,7 +132,7 @@ internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = true) {
                     .testTag("tv-iptv-back"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TvText("‹  Back to Settings", size = 13.5f, weight = if (headerFocused) FontWeight.Bold else FontWeight.Medium, color = Color.White, maxLines = 1, softWrap = false)
+                TvText("‹  Back to Settings", size = 13.5f, weight = if (headerFocused) FontWeight.Bold else FontWeight.Medium, color = TvTokens.Text, maxLines = 1, softWrap = false)
             }
             Column(Modifier.weight(1f)) {
                 TvText("IPTV and playlists", size = 24f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 28f)
@@ -142,7 +142,7 @@ internal fun TvIptvSettings(onBack: () -> Unit, startOnXtream: Boolean = true) {
         // the hosted playlist cards, larger for the sofa; real Compose focus and scrolling do the rest
         Box(
             Modifier.weight(1f).fillMaxWidth().padding(horizontal = TvGutter, vertical = 4.dp)
-                .background(Color(0xFF151515), RoundedCornerShape(12.dp)).border(1.dp, Color(0xFF2B2B2B), RoundedCornerShape(12.dp))
+                .background(TvTokens.Panel, RoundedCornerShape(12.dp))
                 .onFocusChanged { panelFocused = it.hasFocus },
         ) {
             CompositionLocalProvider(LocalDensity provides Density(base.density * 1.3f, base.fontScale)) {

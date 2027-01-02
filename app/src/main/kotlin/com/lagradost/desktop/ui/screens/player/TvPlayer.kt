@@ -5,7 +5,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,7 +20,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -35,12 +33,10 @@ import com.lagradost.desktop.core.Navigator
 import com.lagradost.desktop.core.Route
 import com.lagradost.desktop.tv.TvPlayerBar
 import com.lagradost.desktop.tv.TvPlayerButton
-import com.lagradost.desktop.ui.fluent.Fluent
-import com.lagradost.desktop.ui.fluent.Icon
 import com.lagradost.desktop.ui.fluent.Icons
 import com.lagradost.desktop.ui.shell.ShellState
 import com.lagradost.desktop.ui.tv.TvText
-import com.lagradost.desktop.ui.tv.tvFocus
+import com.lagradost.desktop.ui.tv.TvTokens
 import kotlinx.coroutines.delay
 
 /**
@@ -143,6 +139,8 @@ private fun TvPlayerContent(s: PlayerSession) {
     val host = remember(s) { SessionTvPlayerHost(s) }
     val scope = rememberCoroutineScope()
     val ui = remember(host, scope) { TvPlayerUi(host, scope) }
+    // the player page is going away: drop seek previews/holds and timers (also when the native overlay window is moved)
+    DisposableEffect(ui) { onDispose { ui.dispose() } }
     Box(Modifier.fillMaxSize().background(Color.Black).testTag("tv-player")) {
         if (native) NativeVideoHost(Modifier.fillMaxSize()) else VideoSurface(s, Modifier.fillMaxSize())
         if (native) {
@@ -183,79 +181,105 @@ internal fun TvPlayerPreview(
     previewTarget: Long? = null,
     previewDelta: Long = 0L,
 ) {
-    val c = Fluent.colors
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         // a made-up frame of the video (the artwork hook) so the shades and buttons are seen over a picture
         val frame = com.lagradost.desktop.ui.tv.LocalTvArtwork.current?.invoke("player:frame")
         if (frame != null) androidx.compose.foundation.Image(frame, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
         if (controlsVisible) {
-            Box(Modifier.fillMaxWidth().height(110.dp).background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))))
-            Box(Modifier.align(Alignment.CenterStart).fillMaxWidth().height(190.dp).background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE6000000)))))
-            Column(Modifier.align(Alignment.TopStart).padding(start = 48.dp, end = 48.dp, top = 20.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                TvText(title, size = 22f, heading = true, weight = FontWeight.Bold, maxLines = 1)
-                if (subtitle.isNotBlank()) TvText(subtitle, size = 13f, color = Color(0xD9FFFFFF), maxLines = 1)
-            }
-            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(Modifier.fillMaxWidth().height(tvPlayerTopScrimHeight).background(tvPlayerTopScrim))
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(tvPlayerBottomScrimHeight).background(tvPlayerBottomScrim))
+            TvPlayerTitle(title, subtitle, Modifier.align(Alignment.TopStart))
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(bottom = 27.dp), verticalArrangement = Arrangement.spacedBy(21.dp)) {
                 if (menuTitle != null) {
                     Box(Modifier.fillMaxWidth().padding(horizontal = 48.dp), contentAlignment = Alignment.Center) {
-                        Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Color(0xF2202020)).border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(12.dp)).padding(vertical = 8.dp)) {
-                            TvText(menuTitle, size = 15f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp))
+                        Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(TvTokens.Panel).border(1.dp, TvTokens.Text.copy(alpha = 0.14f), RoundedCornerShape(14.dp)).padding(vertical = 8.dp)) {
+                            TvText(menuTitle, size = 18f, heading = true, weight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(horizontal = 22.dp, vertical = 4.dp))
                             menuItems.forEachIndexed { index, (label, hint) ->
-                                val focused = index == focusMenu
-                                val checked = index == selectedMenu
-                                Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 1.dp).height(42.dp).clip(RoundedCornerShape(8.dp))
-                                        .background(if (focused) c.accent else Color.Transparent)
-                                        .then(if (focused) Modifier.border(2.dp, Color.White, RoundedCornerShape(8.dp)) else Modifier)
-                                        .padding(horizontal = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    TvText(if (checked) "✓" else " ", size = 13f, weight = FontWeight.Bold, color = Color.White, maxLines = 1, modifier = Modifier.width(16.dp))
-                                    Column(Modifier.weight(1f)) {
-                                        TvText(label, size = 14f, weight = if (focused || checked) FontWeight.SemiBold else FontWeight.Normal, color = Color(0xE6FFFFFF), maxLines = 1)
-                                        if (hint != null) TvText(hint, size = 11f, color = if (focused) Color(0xE6FFFFFF) else c.textTertiary, maxLines = 1)
-                                    }
-                                }
+                                TvPlayerMenuRow(label, hint, checked = index == selectedMenu, focused = index == focusMenu, enabled = true)
                             }
                         }
                     }
                 }
-                val buttons = TvPlayerBar.buttons(hasNext = hasNext, hasSkip = hasSkip, live = live)
-                Row(Modifier.fillMaxWidth().padding(horizontal = 40.dp), horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically) {
-                    for (b in buttons) {
-                        val focused = focusBar == b.id
-                        val important = b == TvPlayerButton.PlayPause || b == TvPlayerButton.Skip
-                        Column(
-                            Modifier.height(58.dp).tvFocus(focused, RoundedCornerShape(9.dp), 1.07f).clip(RoundedCornerShape(9.dp))
-                                .background(if (focused) c.accent else if (important) Color(0xE6222222) else Color(0xB31A1A1A))
-                                .then(if (focused) Modifier.border(2.dp, Color.White, RoundedCornerShape(9.dp)) else Modifier)
-                                .padding(horizontal = 11.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
-                        ) {
-                            Icon(barButtonIcon(b, playing), size = 20.dp, tint = Color.White)
-                            TvText(barButtonLabel(b), size = 10.5f, weight = if (focused || important) FontWeight.SemiBold else FontWeight.Medium, color = Color.White, maxLines = 1, softWrap = false, lineHeight = 13f)
-                        }
-                    }
+                TvPlayerBarRow(TvPlayerBar.buttons(hasNext = hasNext, hasSkip = hasSkip, live = live)) { b ->
+                    TvPlayerBarButton(barButtonLabel(b), barButtonIcon(b, playing), focused = focusBar == b.id)
                 }
-                val pos = previewTarget ?: positionMs
-                val fraction = if (durationMs > 0) (pos.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-                Row(Modifier.fillMaxWidth().padding(horizontal = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvText(fmt(pos), size = 13f, weight = FontWeight.Medium, color = if (previewTarget != null) c.accent else Color.White, maxLines = 1, softWrap = false)
-                    Box(Modifier.weight(1f).height(6.dp).clip(RoundedCornerShape(3.dp)).background(Color(0x4DFFFFFF))) {
-                        Box(Modifier.fillMaxWidth(fraction).height(6.dp).background(if (previewTarget != null) c.accent else Color.White))
-                    }
-                    TvText(if (live && durationMs <= 0) "Live" else fmt(durationMs), size = 13f, color = Color(0xCCFFFFFF), maxLines = 1, softWrap = false)
-                }
+                TvPlayerProgressBar(positionMs, previewTarget, durationMs, live)
             }
         }
         if (previewTarget != null) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(Modifier.clip(RoundedCornerShape(12.dp)).background(Color(0xCC000000)).padding(horizontal = 24.dp, vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TvText(fmt(previewTarget), size = 30f, heading = true, weight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                    val sign = if (previewDelta >= 0) "+" else "−"
-                    TvText("$sign${fmt(kotlin.math.abs(previewDelta))}", size = 14f, weight = FontWeight.SemiBold, color = c.accent, maxLines = 1, softWrap = false)
-                }
-            }
+            TvSeekReadout(previewTarget, previewDelta, Modifier.align(Alignment.Center).padding(bottom = 72.dp))
         }
+    }
+}
+
+/**
+ * Observes physical key events for the TV player while its page is mounted: AWT delivers the key-up (and OK auto-repeats) that the shared TV
+ * key layer does not forward. It never consumes an event (returns false) and only maps Left, Right and OK; all other keys and D-pad/menu
+ * navigation stay with the normal TV key path. Installed and removed by [TvPlayerOverlayUi].
+ */
+internal class TvPlayerRawKeyObserver(private val ui: TvPlayerUi) {
+    private val pressed = HashSet<Int>()
+    private val dispatcher = java.awt.KeyEventDispatcher { e -> observe(e); false }
+
+    /**
+     * Feeds one physical AWT key event to the player. Modifier chords (Ctrl/Alt/Meta/AltGr) and keys while focus is lost, the PIN lock,
+     * the shortcut recorder, a TV overlay or an app dialog is up are never allowed to start/continue or commit a seek; releases are still
+     * delivered (with allowed=false) so physical hold state is cleared and an active hold is cancelled, never committed behind the modal.
+     */
+    internal fun observe(e: java.awt.event.KeyEvent): Boolean {
+        if (!com.lagradost.desktop.tv.TvMode.active) return false
+        if (e.id != java.awt.event.KeyEvent.KEY_PRESSED && e.id != java.awt.event.KeyEvent.KEY_RELEASED) return false
+        val key = awtSeekKey(e.keyCode) ?: return false
+        val down = e.id == java.awt.event.KeyEvent.KEY_PRESSED
+        val allowed = !hasSeekModifiers(e) && rawInputAllowed()
+        // Chord/blocked events must not leave a pressed streak behind: any later plain press is a fresh physical press
+        if (!allowed) pressed.clear()
+        val repeat = if (down) {
+            val wasDown = pressed.contains(e.keyCode)
+            pressed.add(e.keyCode)
+            wasDown
+        } else {
+            pressed.remove(e.keyCode)
+            false
+        }
+        runCatching { ui.rawKey(key, down = down, repeat = repeat, allowed = allowed) }
+        return false
+    }
+
+    fun install() {
+        runCatching { java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(dispatcher) }
+        pressed.clear()
+    }
+
+    fun remove() {
+        runCatching { java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(dispatcher) }
+        pressed.clear()
+    }
+
+    companion object {
+        /** The AWT keys that can start/hold a seek: Left, Right and OK (Enter/Numpad Enter) */
+        fun awtSeekKey(keyCode: Int): com.lagradost.desktop.tv.TvKey? = when (keyCode) {
+            java.awt.event.KeyEvent.VK_LEFT -> com.lagradost.desktop.tv.TvKey.Left
+            java.awt.event.KeyEvent.VK_RIGHT -> com.lagradost.desktop.tv.TvKey.Right
+            java.awt.event.KeyEvent.VK_ENTER -> com.lagradost.desktop.tv.TvKey.Ok
+            else -> null
+        }
+
+        /** Ctrl, Alt, Meta or AltGr held: normal TV keys ignore these chords, so the raw seek observer must ignore them too */
+        internal fun hasSeekModifiers(e: java.awt.event.KeyEvent): Boolean =
+            e.isControlDown || e.isAltDown || e.isMetaDown ||
+                (e.modifiersEx and (
+                    java.awt.event.InputEvent.CTRL_DOWN_MASK or java.awt.event.InputEvent.ALT_DOWN_MASK or
+                        java.awt.event.InputEvent.META_DOWN_MASK or java.awt.event.InputEvent.ALT_GRAPH_DOWN_MASK
+                    )) != 0
+
+        /** The same environment guards the normal TV key path applies before a key reaches the player */
+        internal fun rawInputAllowed(): Boolean =
+            com.lagradost.desktop.DesktopLifecycle.windowActive &&
+                !com.lagradost.desktop.ui.shell.PinLock.covered &&
+                KeyRecorder.listener == null &&
+                !com.lagradost.desktop.ui.tv.TvOverlays.isOpen &&
+                !hasPlayerModalDialog() &&
+                !com.lagradost.desktop.tv.TvInput.coversFrom(com.lagradost.desktop.tv.TvInput.PLAYER + 1)
     }
 }

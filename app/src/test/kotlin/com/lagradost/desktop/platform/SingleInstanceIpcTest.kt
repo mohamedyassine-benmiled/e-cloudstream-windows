@@ -40,6 +40,7 @@ class SingleInstanceIpcTest {
     @AfterTest
     fun tearDown() {
         SingleInstanceIpc.stopServer()
+        SingleInstanceIpc.startupPending = { com.lagradost.desktop.sync.StartupResolution.app.blocking }
         MultiInstance.resetForTest()
         if (previousData != null) System.setProperty("cloudstream.data", previousData) else System.clearProperty("cloudstream.data")
         if (previousIpcPort != null) System.setProperty("cloudstream.ipcport", previousIpcPort) else System.clearProperty("cloudstream.ipcport")
@@ -52,6 +53,18 @@ class SingleInstanceIpcTest {
         for (l in lines) out.write(l + "\n")
         out.flush()
         runCatching { s.getInputStream().bufferedReader().readLine() }.getOrNull()
+    }
+
+    @Test
+    fun startupStatusDistinguishesPendingReadyAndUnknownIncludingMissingToken() {
+        assertEquals(SingleInstanceIpc.StartupStatus.UNKNOWN, SingleInstanceIpc.startupStatus(port, 1, 0), "unoccupied port")
+        assertTrue(SingleInstanceIpc.startServer())
+        SingleInstanceIpc.startupPending = { true }
+        assertEquals(SingleInstanceIpc.StartupStatus.PENDING, SingleInstanceIpc.startupStatus(port, 1, 0))
+        SingleInstanceIpc.startupPending = { false }
+        assertEquals(SingleInstanceIpc.StartupStatus.READY, SingleInstanceIpc.startupStatus(port, 1, 0))
+        assertTrue(File(data, "ipc-$port.token").delete())
+        assertEquals(SingleInstanceIpc.StartupStatus.UNKNOWN, SingleInstanceIpc.startupStatus(port, 1, 0), "occupied port without token")
     }
 
     @Test
@@ -179,7 +192,18 @@ class SingleInstanceIpcTest {
     }
 
     @Test
+    fun unknownOccupiedPrimaryNeverAuthorizesASecondaryWindow() {
+        ServerSocket(52525, 50, InetAddress.getByName("127.0.0.1")).use {
+            assertFalse(MultiInstance.becomeSecondWindow(emptyArray()), "an older or tokenless primary cannot prove startup is ready")
+            assertEquals(1, MultiInstance.number)
+            assertFalse(SingleInstanceIpc.isBound())
+        }
+    }
+
+    @Test
     fun becomeSecondWindowSkipsOccupiedPortAndBindsNextSlotAtomically() {
+        assertTrue(SingleInstanceIpc.startServer(52525))
+        SingleInstanceIpc.startupPending = { false }
         ServerSocket(MultiInstance.portOf(2), 50, InetAddress.getByName("127.0.0.1")).use {
             assertTrue(MultiInstance.becomeSecondWindow(emptyArray()))
             assertEquals(3, MultiInstance.number)
@@ -279,5 +303,92 @@ class SingleInstanceIpcTest {
         assertEquals(StartupInstanceAction.START_PRIMARY, action)
         assertTrue(becomeSecondWindowCalled, "becomeSecondWindow should be checked when an instance is running")
         assertTrue(sendArgsCalled, "sendArgs should be attempted when becomeSecondWindow returns false")
+    }
+
+    /** A listener that answers every connection with ERR: it does not know this data folder's token */
+    private fun refusingListener(listenPort: Int): ServerSocket {
+        val server = ServerSocket(listenPort, 50, InetAddress.getByName("127.0.0.1"))
+        thread(name = "refusing-listener-$listenPort", isDaemon = true) {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use { sock ->
+                        sock.soTimeout = 2000
+                        runCatching { sock.getInputStream().bufferedReader().readLine() }
+                        sock.getOutputStream().write("ERR\n".toByteArray())
+                        sock.getOutputStream().flush()
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return server
+    }
+
+    @Test
+    fun foreignListenerThatRefusesOurTokenDoesNotStopAStartBesideIt() {
+        // this data folder had a primary before (a stale token), and now another program holds its first port
+        File(data, "ipc-52525.token").writeText("0123456789abcdef")
+        refusingListener(52525).use {
+            assertEquals(SingleInstanceIpc.StartupStatus.UNKNOWN, MultiInstance.firstWindowStatus())
+            assertFalse(MultiInstance.becomeSecondWindow(emptyArray()), "a refusing owner is never joined as a window of this folder")
+            assertFalse(SingleInstanceIpc.sendArgsToExistingInstance(arrayOf("cloudstreamapp://x"), 52525, timeoutMs = 2000), "refused, not forwarded")
+            assertTrue(MultiInstance.startBesideOtherOwner(arrayOf("cloudstreamapp://x"), SingleInstanceIpc.StartupStatus.UNKNOWN))
+            assertEquals(2, MultiInstance.number)
+            assertEquals(MultiInstance.portOf(2).toString(), System.getProperty("cloudstream.ipcport"))
+            assertTrue(SingleInstanceIpc.isBound(), "the window of its own holds its slot")
+        }
+    }
+
+    @Test
+    fun silentListenerDoesNotHoldForwardingPastItsDeadline() {
+        val silent = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")) // accepts the connection, never answers
+        silent.use {
+            File(data, "ipc-${it.localPort}.token").writeText("0123456789abcdef")
+            val startedNs = System.nanoTime()
+            assertFalse(SingleInstanceIpc.sendArgsToExistingInstance(arrayOf("cloudstreamapp://x"), it.localPort, timeoutMs = 1000))
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            assertTrue(elapsedMs < 2500, "forwarding must give up at its deadline (1000 ms), took ${elapsedMs}ms")
+        }
+    }
+
+    @Test
+    fun silentOwnerOfTheFirstPortIsAbandonedAndTheStartGoesBeside() {
+        File(data, "ipc-52525.token").writeText("0123456789abcdef")
+        ServerSocket(52525, 50, InetAddress.getByName("127.0.0.1")).use { // never answers
+            val startedNs = System.nanoTime()
+            assertEquals(SingleInstanceIpc.StartupStatus.UNKNOWN, MultiInstance.firstWindowStatus())
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            assertTrue(elapsedMs < 6000, "the status probe has a deadline, took ${elapsedMs}ms")
+            assertTrue(MultiInstance.startBesideOtherOwner(emptyArray(), SingleInstanceIpc.StartupStatus.UNKNOWN))
+            assertEquals(2, MultiInstance.number)
+        }
+    }
+
+    @Test
+    fun pendingPrimaryOfTheSameFolderNeverLetsASecondWindowOpenBeside() {
+        assertTrue(SingleInstanceIpc.startServer(52525))
+        SingleInstanceIpc.startupPending = { true }
+        val first = MultiInstance.firstWindowStatus()
+        assertEquals(SingleInstanceIpc.StartupStatus.PENDING, first)
+        assertFalse(MultiInstance.becomeSecondWindow(emptyArray()), "the profile choice of the primary is open: no Default beside it")
+        assertFalse(MultiInstance.startBesideOtherOwner(emptyArray(), first), "a pending primary is never bypassed")
+        assertEquals(1, MultiInstance.number)
+    }
+
+    @Test
+    fun aRefusingForeignListenerOnTheFirstPortDoesNotKeepResetUnavailable() {
+        File(data, "ipc-52525.token").writeText("0123456789abcdef")
+        refusingListener(52525).use {
+            assertTrue(MultiInstance.startBesideOtherOwner(emptyArray(), SingleInstanceIpc.StartupStatus.UNKNOWN)) // this window is number 2
+            assertFalse(MultiInstance.otherWindowsRunning(), "another program that refuses this folder's token is not a window of it")
+        }
+    }
+
+    @Test
+    fun aWindowOfThisFolderOnTheFirstPortKeepsResetUnavailable() {
+        assertTrue(SingleInstanceIpc.startServer(52525))
+        SingleInstanceIpc.startupPending = { false }
+        assertTrue(MultiInstance.becomeSecondWindow(emptyArray(), SingleInstanceIpc.StartupStatus.READY)) // this window is number 2
+        assertTrue(MultiInstance.otherWindowsRunning(), "the first window of this folder must keep a reset unavailable")
     }
 }

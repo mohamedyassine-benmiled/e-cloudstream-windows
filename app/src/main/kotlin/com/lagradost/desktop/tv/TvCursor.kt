@@ -11,8 +11,16 @@ enum class TvMove { Up, Down, Left, Right }
 /**
  * One row of a TV page as the cursor sees it: its key, and the keys of what can be focused in it, in order.
  * Rows with the same [group] are the lines of one grid: moving between them keeps the column, any other move goes to where the row was left.
+ * With [wrap] the row wraps around its own ends when moving left or right (the TV keyboard does this; other pages keep the edge for the page around them).
  */
-class TvLine(val key: String, val items: List<String>, val group: String? = null, val first: String? = null, val placeholder: Boolean = false)
+class TvLine(
+    val key: String,
+    val items: List<String>,
+    val group: String? = null,
+    val first: String? = null,
+    val placeholder: Boolean = false,
+    val wrap: Boolean = false,
+)
 
 /**
  * Where the focus is on a TV page: a row, and an item in it. Not the toolkit's focus but plain state, because that can always say what has the focus: it is
@@ -109,8 +117,15 @@ class TvCursor {
     }
 
     private fun step(line: TvLine, by: Int): Boolean {
+        val count = line.items.size
+        if (count == 0) return false
         val i = indexOf(line.key) + by
-        if (i !in line.items.indices) return false
+        if (i !in line.items.indices) {
+            if (!line.wrap) return false
+            // around the row's own ends, whatever its length (the keyboard's actions row has fewer keys than its letter rows)
+            choose(line, Math.floorMod(i, count))
+            return true
+        }
         choose(line, i)
         return true
     }

@@ -132,7 +132,8 @@ object DataKeep {
         hooked = true
         Runtime.getRuntime().addShutdownHook(Thread({
             runCatching { SharedPreferencesImpl.flushAll() }
-            mirror()
+            // an exit before Default was chosen (a synced profile, Quit) leaves Default's copy alone
+            if (!com.lagradost.desktop.sync.StartupResolution.app.blocking) mirror()
         }, "data-keep"))
     }
 }

@@ -1,7 +1,6 @@
 package com.lagradost.desktop.ui.tv
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -9,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,7 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,27 +73,26 @@ internal fun TvSearchContent(
     modifier: Modifier = Modifier,
 ) {
     val c = Fluent.colors
-    val columns = tvColumns(112.dp)
+    val columns = tvColumns(132.dp)
     val ids = remember(results) { tvSearchIds(results) }
     val lines = remember(ids, query) { listOf(TvLine("field", listOf("query"))) + gridLines("results", ids, columns) }
     SideEffect { cursor.sync(lines) }
     Column(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxWidth().padding(horizontal = TvGutter, vertical = 4.dp)) {
-            TvText("Search", size = 26f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 32f)
-            Box(Modifier.fillMaxWidth(0.62f).height(44.dp).padding(top = 6.dp), contentAlignment = Alignment.CenterStart) {}
+            TvText("Search", size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f)
+            Spacer(Modifier.height(14.dp))
             // the box: OK opens the on-screen keyboard, the same box shows what was typed with a real keyboard
             val fieldFocused by remember(cursor, active) { derivedStateOf { active && cursor.isAt("field", "query") } }
             Row(
-                Modifier.fillMaxWidth(0.7f).height(42.dp).tvFocus(fieldFocused, RoundedCornerShape(8.dp), 1.02f).clip(RoundedCornerShape(8.dp))
-                    .background(if (fieldFocused) Color(0xFF2A2A2A) else Color(0xFF1E1E1E))
-                    .then(if (fieldFocused) Modifier.border(2.dp, c.accent, RoundedCornerShape(8.dp)) else Modifier)
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
+                Modifier.width(610.dp).height(42.dp).tvFocus(fieldFocused, RoundedCornerShape(12.dp), TvScale.ROW).clip(RoundedCornerShape(12.dp))
+                    .background(if (fieldFocused) TvTokens.Field else TvTokens.Panel)
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                TvText("⌕", size = 18f, color = if (fieldFocused) Color.White else c.textSecondary, maxLines = 1)
-                if (query.isEmpty()) TvText("Titles, genres, people…", size = 16f, color = c.textTertiary, maxLines = 1, modifier = Modifier.weight(1f))
-                else TvText(query, size = 17f, weight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (fieldFocused) TvText("OK to type", size = 11f, color = c.textTertiary, maxLines = 1, softWrap = false)
+                TvText("⌕", size = 20f, color = if (fieldFocused) c.text else c.textSecondary, maxLines = 1)
+                if (query.isEmpty()) TvText("Titles, genres, people…", size = 17f, color = c.textTertiary, maxLines = 1, modifier = Modifier.weight(1f))
+                else TvText(query, size = 17f, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (fieldFocused) TvText("OK to type", size = 12f, color = c.textTertiary, maxLines = 1, softWrap = false)
             }
             TvText(
                 when {
@@ -103,7 +101,7 @@ internal fun TvSearchContent(
                     submitted.isNotBlank() -> "Search failed"
                     else -> "Searches every extension you have installed."
                 },
-                size = 12f, color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(top = 6.dp),
+                size = 13f, color = c.textSecondary, maxLines = 1, modifier = Modifier.padding(top = 12.dp),
             )
         }
         when {
@@ -111,7 +109,7 @@ internal fun TvSearchContent(
             failed != null && results.isEmpty() -> TvNotice("Search failed", failed)
             submitted.isNotBlank() && results.isEmpty() && !loading -> TvNotice("No results for “$submitted”", "Check the spelling, or try a shorter name.")
             results.isEmpty() -> TvNotice("Find something to watch", "Press OK on the search box and type with the remote's on-screen keyboard.")
-            else -> TvGrid(cursor, "results", ids, columns, active, contentPadding = PaddingValues(start = TvGutter, end = TvGutter, top = 4.dp, bottom = 20.dp)) { index, _, focused ->
+            else -> TvGrid(cursor, "results", ids, columns, active, contentPadding = PaddingValues(start = TvGutter, end = TvGutter, top = 12.dp, bottom = 20.dp)) { index, _, focused ->
                 results.getOrNull(index)?.let { TvPosterGridCard(it, focused) }
             }
         }

@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -46,16 +47,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lagradost.desktop.tv.TvCursor
@@ -76,8 +84,8 @@ import com.lagradost.desktop.ui.fluent.Motion
 /** Margins of TV mode: the edge an old TV may cut off, and the rows of the page */
 val TvGutter: Dp = TvMetrics.EDGE_X.dp
 val TvEdgeTop: Dp = TvMetrics.EDGE_Y.dp
-val TvCardShape = RoundedCornerShape(8.dp)
-val TvFocusColor = Color.White
+val TvCardShape = RoundedCornerShape(10.dp)
+val TvFocusColor = TvTokens.Ring
 
 /** Text of TV mode: the app's fonts, a size in the 960 x 540 units of the layout */
 @Composable
@@ -108,17 +116,59 @@ internal fun TvText(
     )
 }
 
-/** What a focused card looks like: a white ring and a little larger; the scale is read only where it is drawn */
+/**
+ * What a focused element looks like: a light ring outside it with a gap, a little larger and above its neighbours; the scale is read only
+ * where it is drawn. [lift] adds a soft shadow under opaque elements (never in low-end mode): the ring alone marks the focus.
+ */
 @Composable
-internal fun Modifier.tvFocus(focused: Boolean, shape: Shape = TvCardShape, scale: Float = 1.06f): Modifier {
+internal fun Modifier.tvFocus(
+    focused: Boolean,
+    shape: Shape = TvCardShape,
+    scale: Float = TvScale.CARD,
+    gap: Dp = TvRingGap,
+    lift: Boolean = false,
+): Modifier {
     val grow by animateFloatAsState(
         if (focused) scale else 1f,
         if (Appearance.motion == Motion.Off) tween(1) else tween(110),
         label = "tvFocusScale",
     )
+    val shadow = focused && lift && !Appearance.light && !com.lagradost.desktop.platform.Graphics.isSoftwareRenderer
     return this
+        .zIndex(if (focused) 1f else 0f)
         .graphicsLayer { scaleX = grow; scaleY = grow }
-        .then(if (focused) Modifier.border(2.dp, TvFocusColor, shape) else Modifier)
+        .then(if (focused) Modifier.tvRing(shape, gap) else Modifier)
+        .then(if (shadow) Modifier.shadow(12.dp, shape, clip = false) else Modifier)
+}
+
+/** A chip (edition, season, episode range, watch type): plain text until it is chosen or focused; [jump] is tinted with the accent */
+@Composable
+internal fun TvChip(
+    label: String,
+    focused: Boolean,
+    selected: Boolean,
+    minWidth: Dp = 0.dp,
+    size: Float = 14f,
+    jump: Boolean = false,
+    height: Dp = 30.dp,
+    onClick: () -> Unit,
+) {
+    val c = Fluent.colors
+    // a true pill at any height (30 dp and 40 dp chips alike: the ends are half circles)
+    val shape = RoundedCornerShape(height / 2)
+    Box(
+        Modifier.height(height).widthIn(min = minWidth).tvFocus(focused, shape, TvScale.BUTTON).clip(shape)
+            .background(if (focused) TvTokens.FocusFill else if (jump) c.accent.copy(alpha = 0.18f) else if (selected) TvTokens.Selected else Color.Transparent)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
+            .padding(horizontal = 11.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        TvText(
+            label, size = size, maxLines = 1, softWrap = false,
+            weight = if (focused || selected || jump) FontWeight.Bold else FontWeight.Normal,
+            color = if (focused || selected) c.text else if (jump) lerp(c.accent, Color.White, 0.6f) else c.textSecondary,
+        )
+    }
 }
 
 /** Lines of a vertical list: one item on each */
@@ -183,7 +233,7 @@ internal fun TvRow(
     ) {
         itemsIndexed(ids, key = { _, id -> id }) { index, id ->
             val focused by remember(cursor, row, id, active) { derivedStateOf { active && cursor.isAt(row, id) } }
-            Box(Modifier.width(itemWidth)) { content(index, id, focused) }
+            Box(Modifier.width(itemWidth).zIndex(if (focused) 1f else 0f)) { content(index, id, focused) }
         }
     }
 }
@@ -209,7 +259,7 @@ internal fun TvChipRow(
     val listState = remember(row) { LazyListState(initialIndex, 0) }
     val density = LocalDensity.current
     val startPad = with(density) { startInset.roundToPx() }
-    val ring = with(density) { 6.dp.roundToPx() }
+    val ring = with(density) { 8.dp.roundToPx() }
     val focusIndex by remember(cursor, row, active, ids) {
         derivedStateOf { if (active && cursor.row == row) ids.indexOf(cursor.itemOf(row) ?: "") else -1 }
     }
@@ -429,7 +479,7 @@ object TvOverlays {
 internal fun TvOverlayHost() {
     val overlay = TvOverlays.current ?: return
     key(overlay) {
-        Box(Modifier.fillMaxSize().background(Color(0xBF000000))) {
+        Box(Modifier.fillMaxSize().background(TvTokens.Scrim)) {
             when (overlay) {
                 is TvOverlay.Menu -> TvMenuOverlay(overlay)
                 is TvOverlay.Confirm -> TvConfirmOverlay(overlay)
@@ -468,15 +518,15 @@ private fun TvMenuOverlay(o: TvOverlay.Menu) {
                         o.subtitle?.takeIf { it.isNotBlank() }?.let { TvText(it, size = 12f, color = c.textSecondary, maxLines = 2) }
                     }
                 }
-                LazyColumn(state = state, modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp)) {
+                LazyColumn(state = state, modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp), contentPadding = PaddingValues(vertical = 5.dp)) {
                     itemsIndexed(ids, key = { _, id -> id }) { index, id ->
                         val focused by remember(cursor, id) { derivedStateOf { cursor.isAt("menu:$index", id) } }
                         val item = o.items[index]
-                        val bg = if (focused) Color(0xFF2A2A2A) else Color.Transparent
-                        val fg = if (!item.enabled) c.textDisabled else if (focused) Color.White else c.text.copy(alpha = 0.9f)
+                        val bg = if (focused) TvTokens.FocusFill else Color.Transparent
+                        val fg = if (!item.enabled) c.textDisabled else if (focused) c.text else c.textSecondary
+                        val shape = RoundedCornerShape(10.dp)
                         Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).height(38.dp).clip(RoundedCornerShape(8.dp)).background(bg)
-                                .then(if (focused) Modifier.border(2.dp, TvFocusColor, RoundedCornerShape(8.dp)) else Modifier)
+                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp).height(38.dp).tvFocus(focused, shape, 1f, gap = TvKeyRingGap).clip(shape).background(bg)
                                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
                                     if (item.enabled) { cursor.focus("menu:$index", id); TvOverlays.pick(item) }
                                 }.padding(horizontal = 14.dp),
@@ -537,13 +587,13 @@ private fun TvConfirmOverlay(o: TvOverlay.Confirm) {
                     val primary = id == "confirm"
                     val label = if (primary) o.confirmLabel else o.cancelLabel
                     Box(
-                        Modifier.width(180.dp).height(44.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.04f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (focused) (if (primary) c.button else Color(0xFF3A3A3A)) else (if (primary) c.button.copy(alpha = 0.8f) else c.card))
+                        Modifier.width(180.dp).height(40.dp).tvFocus(focused, RoundedCornerShape(20.dp), TvScale.BUTTON, lift = primary)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(if (primary) c.button else if (focused) TvTokens.FocusFill else TvTokens.Tonal)
                             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus("buttons", id); pick(id) },
                         contentAlignment = Alignment.Center,
                     ) {
-                        TvText(label, size = 15f, weight = FontWeight.SemiBold, color = if (primary) c.onButton else Color.White, maxLines = 1, softWrap = false)
+                        TvText(label, size = 14f, weight = FontWeight.SemiBold, color = if (primary) c.onButton else c.text, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -665,11 +715,12 @@ internal fun TvKeyboardPanel(
         }
     }
     Column(
-        modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)).background(Color(0xF21B1B1B)).padding(horizontal = TvGutter, vertical = 12.dp).testTag("tv-keyboard"),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)).background(TvTokens.Panel)
+            .padding(start = TvGutter, end = TvGutter, top = 14.dp, bottom = 37.dp).testTag("tv-keyboard"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TvText(title, size = 18f, heading = true, weight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
+            TvText(title, size = 18f, heading = true, weight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
             val bridgeConnected by TvPhoneBridge.connected.collectAsState()
             if (bridgeConnected) {
                 TvText(
@@ -678,46 +729,57 @@ internal fun TvKeyboardPanel(
                 )
                 Spacer(Modifier.width(10.dp))
             }
-            TvText(if (password) "Hidden while you type" else "Type here or on a keyboard", size = 11f, color = c.textTertiary, maxLines = 1, softWrap = false)
+            TvText(if (password) "Hidden while you type" else "Type here or on a keyboard", size = 12f, color = c.textTertiary, maxLines = 1, softWrap = false)
         }
         val shown = model.display(password)
         Box(
-            Modifier.fillMaxWidth().height(44.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF262626)).border(2.dp, c.accent, RoundedCornerShape(8.dp)).padding(horizontal = 14.dp),
+            Modifier.fillMaxWidth().height(42.dp).clip(RoundedCornerShape(12.dp)).background(TvTokens.Field)
+                .border(1.5.dp, c.accent.copy(alpha = 0.6f), RoundedCornerShape(12.dp)).padding(horizontal = 16.dp),
             contentAlignment = Alignment.CenterStart,
         ) {
-            if (shown.isEmpty() && hint != null) TvText(hint, size = 16f, color = c.textTertiary, maxLines = 1)
+            if (shown.isEmpty() && hint != null) TvText(hint, size = 17f, color = c.textTertiary, maxLines = 1)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TvText(shown, size = 18f, weight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, modifier = Modifier.weight(1f, fill = false).testTag("tv-keyboard-text"))
                 Box(Modifier.width(2.dp).height(22.dp).background(c.accent))
             }
         }
-        for (line in lines) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (id in line.items) {
-                    val focused by remember(cursor, line.key, id) { derivedStateOf { cursor.isAt(line.key, id) } }
-                    val isAction = line.key == "actions"
-                    val label = model.label(id, doneLabel)
-                    val lit = (id == TvKeyboardKeys.SHIFT && model.shift) || (id == TvKeyboardKeys.SYMBOLS && model.symbols)
-                    val weight = when {
-                        !isAction -> 1f
-                        id == TvKeyboardKeys.SPACE -> 2.2f
-                        id == TvKeyboardKeys.SHIFT || id == TvKeyboardKeys.SYMBOLS || id == TvKeyboardKeys.BACKSPACE -> 1.25f
-                        else -> 1f
-                    }
-                    Box(
-                        Modifier.weight(weight).height(38.dp)
-                            .tvFocus(focused, RoundedCornerShape(7.dp), 1.08f)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(if (focused) c.accent else if (id == TvKeyboardKeys.DONE && isAction) c.accent.copy(alpha = 0.5f) else if (lit) Color(0xFF3D3D3D) else if (isAction) Color(0xFF333333) else Color(0xFF2A2A2A))
-                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(line.key, id); type(id) }
-                            .testTag("tv-key-$id"),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TvText(
-                            label, size = if (isAction) 12f else 16f,
-                            weight = if (focused || id == TvKeyboardKeys.DONE) FontWeight.Bold else FontWeight.Medium,
-                            color = if (focused) Color.White else Color(0xE6FFFFFF), maxLines = 1, softWrap = false, overflow = TextOverflow.Clip,
-                        )
+        // The QWERTY grid (and its action row) is always laid out left to right, also in a right-to-left interface: the cursor's Left and Right
+        // then always move the same way as the focus moves on the screen, whatever the language.
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Column(Modifier.fillMaxWidth().padding(top = 2.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                for (line in lines) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (id in line.items) {
+                            val focused by remember(cursor, line.key, id) { derivedStateOf { cursor.isAt(line.key, id) } }
+                            val isAction = line.key == "actions"
+                            val label = model.label(id, doneLabel)
+                            val lit = (id == TvKeyboardKeys.SHIFT && model.shift) || (id == TvKeyboardKeys.SYMBOLS && model.symbols)
+                            val weight = when {
+                                !isAction -> 1f
+                                id == TvKeyboardKeys.SPACE -> 2.2f
+                                id == TvKeyboardKeys.SHIFT || id == TvKeyboardKeys.SYMBOLS || id == TvKeyboardKeys.BACKSPACE -> 1.25f
+                                else -> 1f
+                            }
+                            val done = id == TvKeyboardKeys.DONE && isAction
+                            val shape = RoundedCornerShape(10.dp)
+                            // no shadow on keys: it would dim the keys next to the focused one
+                            Box(
+                                Modifier.weight(weight).height(36.dp)
+                                    .tvFocus(focused, shape, TvScale.BUTTON, gap = TvKeyRingGap)
+                                    .clip(shape)
+                                    .background(if (focused) TvTokens.FocusFill else if (done) c.accent.copy(alpha = 0.18f) else if (lit) TvTokens.Selected else if (isAction) TvTokens.Tonal else TvTokens.KeyRest)
+                                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus(line.key, id); type(id) }
+                                    .semantics { selected = focused }
+                                    .testTag("tv-key-$id"),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                TvText(
+                                    label, size = if (isAction) 13f else 17f,
+                                    weight = if (focused || done) FontWeight.Bold else if (isAction) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (done && !focused) lerp(c.accent, Color.White, 0.65f) else c.text, maxLines = 1, softWrap = false, overflow = TextOverflow.Clip,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -736,7 +798,7 @@ internal fun TvNotice(title: String, text: String? = null, modifier: Modifier = 
 }
 
 /** Height of the top navigation bar (its items sit inside the top overscan margin) */
-val TvNavHeight: Dp = 46.dp
+val TvNavHeight: Dp = 52.dp
 
 /** Tests and screenshots draw generated pictures here instead of loading the addresses (null in the app: the pictures are loaded) */
 val LocalTvArtwork = androidx.compose.runtime.staticCompositionLocalOf<((String?) -> androidx.compose.ui.graphics.ImageBitmap?)?> { null }

@@ -2,7 +2,14 @@ e-cloudstream is an independent, unofficial fork of CloudStream/cs3d, directed b
 
 This Windows and Linux prerelease is based on cs3d 1.6.1.
 
-## New in Live TV
+## What's new
+- **Profiles:** After you pair a profile in Settings → Sync profiles, the app asks who is watching on startup. Choose Default for local data or select a synced profile. Existing profile shortcuts still work.
+- **E-Cloudstream Sync:** Connect to a compatible self-hosted server to share watch progress, extensions, repositories and playlists across devices. Progress uploads during playback. Pause the first device and reopen the profile on the second device to pick up changes.
+- **Sync server security:** the [E-Cloudstream Sync server](https://github.com/mohamedyassine-benmiled/e-cloudstream-sync) is for home networks only. Do not forward its port on your router or otherwise expose it to the internet; it has not had an independent security review. Use a VPN such as WireGuard or Tailscale to sync from outside your home.
+- **TV controls:** Tap Left or Right to seek 10 seconds, or hold to accelerate. The on-screen keyboard wraps within each row.
+- **Windows:** Improved graphics recovery. Exit supervised profiles before updating. On Linux, use an installed package for profile switching; AppImage switching is unavailable.
+
+## Live TV
 - Browse channels from compatible extensions alongside M3U and Xtream playlists in desktop and TV mode. Extensions must declare live TV support and expose a channel list.
 - Open **Live TV → Sources** to choose which providers appear. Installing, removing or toggling a provider updates Live TV without a restart. Use **Refresh** to reload channels manually.
 - Switch channels within the current source with **Channel Up/Down** on a remote or **Page Up/Down** on desktop. The player requests fresh stream links when you select a channel.

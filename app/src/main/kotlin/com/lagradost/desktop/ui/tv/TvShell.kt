@@ -1,7 +1,6 @@
 package com.lagradost.desktop.ui.tv
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -275,14 +274,14 @@ internal fun TvErrorPage(error: TvErrors.PageError, cursor: com.lagradost.deskto
                     val focused by remember(cursor, id, active) { derivedStateOf { active && cursor.isAt("error", id) } }
                     val primary = id == "reload"
                     Box(
-                        Modifier.height(44.dp).width(180.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.04f).clip(RoundedCornerShape(8.dp))
-                            .background(if (primary) (if (focused) c.button else c.button.copy(alpha = 0.8f)) else if (focused) Color(0xFF3A3A3A) else c.card)
+                        Modifier.height(40.dp).width(180.dp).tvFocus(focused, RoundedCornerShape(20.dp), TvScale.BUTTON, lift = primary).clip(RoundedCornerShape(20.dp))
+                            .background(if (primary) c.button else if (focused) TvTokens.FocusFill else TvTokens.Tonal)
                             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { cursor.focus("error", id); if (primary) onReload() else onHome() }
                             .semantics { selected = focused }
                             .testTag("tv-error-$id"),
                         contentAlignment = Alignment.Center,
                     ) {
-                        TvText(label, size = 15f, weight = FontWeight.SemiBold, color = if (primary) c.onButton else Color.White, maxLines = 1, softWrap = false)
+                        TvText(label, size = 14f, weight = FontWeight.SemiBold, color = if (primary) c.onButton else c.text, maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -364,8 +363,9 @@ internal fun TvNavBar(previewSource: String? = null, previewProfile: String? = n
     val selected = tvNavSelected()
     val sourceLabel = if (previewSource != null) previewSource else navSourceLabel()
     val profileLabel = if (previewProfile != null) previewProfile else navProfileLabel()
+    // 20 dp from the top and inside the side margins; the tabs' own padding puts their text on the page's left edge
     Row(
-        Modifier.fillMaxWidth().height(TvNavHeight).background(if (overBackdrop) Color.Transparent else c.bg).padding(horizontal = TvGutter),
+        Modifier.fillMaxWidth().height(TvNavHeight).background(if (overBackdrop) Color.Transparent else c.bg).padding(start = 36.dp, end = 40.dp, top = 20.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (id in TvNav.items) {
@@ -373,25 +373,27 @@ internal fun TvNavBar(previewSource: String? = null, previewProfile: String? = n
             val isSelected = id == selected
             val focused by remember(id) { derivedStateOf { TvNav.focused && TvNav.cursor.isAt(TvNav.ROW, id) } }
             val label = navLabel(id)
+            val shape = RoundedCornerShape(16.dp)
             Column(
-                Modifier.height(TvNavHeight).padding(end = if (id == "home") 10.dp else 0.dp).clip(RoundedCornerShape(8.dp))
-                    .background(if (focused) c.accent else Color.Transparent)
+                Modifier.height(32.dp).tvFocus(focused, shape, TvScale.BUTTON, gap = TvKeyRingGap).clip(shape)
+                    .background(if (focused) TvTokens.FocusFill else Color.Transparent)
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { TvNav.cursor.focus(TvNav.ROW, id); activateNav(id) }
-                    .padding(horizontal = 14.dp),
+                    .padding(horizontal = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
             ) {
                 TvText(
-                    label, size = 15f, heading = true, maxLines = 1, softWrap = false,
-                    weight = if (focused || isSelected) FontWeight.Bold else FontWeight.Medium,
-                    color = if (focused) Color.White else if (isSelected) Color.White else Color(0xB3FFFFFF),
+                    label, size = 15f, heading = true, maxLines = 1, softWrap = false, lineHeight = 20f,
+                    weight = if (focused || isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                    color = if (focused || isSelected) c.text else c.textSecondary,
                 )
-                Box(Modifier.padding(top = 3.dp).width(if (isSelected && !focused) 22.dp else 0.dp).height(3.dp).background(c.accent, RoundedCornerShape(2.dp)))
+                // the mark of the page in front; the room for it is kept on every tab so the words stay on one line
+                Box(Modifier.padding(top = 2.dp).width(20.dp).height(3.dp).background(if (isSelected) c.accent else Color.Transparent, RoundedCornerShape(2.dp)))
             }
         }
         Spacer(Modifier.weight(1f))
         NavChip("source", "Source: " + sourceLabel, maxWidth = 210.dp)
-        Spacer(Modifier.width(10.dp))
-        NavChip("profile", profileLabel, maxWidth = 130.dp)
+        Spacer(Modifier.width(8.dp))
+        NavChip("profile", profileLabel, maxWidth = 150.dp)
     }
 }
 
@@ -399,21 +401,25 @@ internal fun TvNavBar(previewSource: String? = null, previewProfile: String? = n
 private fun NavChip(id: String, label: String, maxWidth: androidx.compose.ui.unit.Dp) {
     val c = Fluent.colors
     val focused by remember(id) { derivedStateOf { TvNav.focused && TvNav.cursor.isAt(TvNav.ROW, id) } }
-    Box(
-        Modifier.height(30.dp).widthIn(max = maxWidth).clip(RoundedCornerShape(15.dp))
-            .background(if (focused) c.accent else Color(0xFF1F1F1F))
-            .then(if (focused) Modifier.border(2.dp, Color.White, RoundedCornerShape(15.dp)) else Modifier)
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        Modifier.height(32.dp).widthIn(max = maxWidth).tvFocus(focused, shape, TvScale.BUTTON, gap = TvKeyRingGap).clip(shape)
+            .background(if (focused) TvTokens.FocusFill else Color.Transparent)
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
                 TvNav.cursor.focus(TvNav.ROW, id)
                 activateNav(id)
             }
-            .padding(horizontal = 12.dp),
-        contentAlignment = Alignment.Center,
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
     ) {
-        TvText(label, size = 12f, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = Color.White, maxLines = 1, softWrap = false)
+        if (id == "profile") {
+            val account = remember(label) { runCatching { DataStoreHelper.getCurrentAccount() }.getOrNull() }
+            if (account != null) com.lagradost.desktop.ui.shell.ProfileAvatar(account, 26.dp, animated = false)
+        }
+        TvText(label, size = 13f, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) c.text else c.textSecondary, maxLines = 1, softWrap = false)
     }
 }
-
 /** A navigation item was pressed */
 private fun activateNav(id: String) {
     TvNav.leave()

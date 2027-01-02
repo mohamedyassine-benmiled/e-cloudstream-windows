@@ -61,11 +61,23 @@ object MultiInstance {
         }
     }
 
-    /** Is a window of the app other than this one running? (a reset needs the data folder to itself) */
+    /**
+     * Is a window of this data folder other than this one running? (a reset needs the data folder to itself). A listener that explicitly
+     * refuses this folder's token is another program or another copy and does not count; a listener that stays silent still does, because
+     * the reset wipes the folder and silence cannot prove that it is not one of our windows.
+     */
     fun otherWindowsRunning(): Boolean {
         val ports = (1..11).filter { it != number }.map(::portOf)
-        return probePortsConcurrently(ports, SingleInstanceIpc::isRunning)
+        return probePortsConcurrently(ports) { port ->
+            when (SingleInstanceIpc.occupantOf(port)) {
+                SingleInstanceIpc.Occupant.OURS, SingleInstanceIpc.Occupant.UNANSWERED -> true
+                SingleInstanceIpc.Occupant.REFUSED, SingleInstanceIpc.Occupant.FREE -> false
+            }
+        }
     }
+
+    /** What answers on the first window's port: this data folder's window (READY or PENDING) or something that is not ours (UNKNOWN) */
+    internal fun firstWindowStatus(): SingleInstanceIpc.StartupStatus = SingleInstanceIpc.startupStatus(FIRST_PORT)
 
     internal fun isDeepLink(args: Array<String>) = args.any {
         it.contains("://") || it.startsWith("cloudstream", ignoreCase = true) || ShareLinks.isShareOrRedirect(it)
@@ -76,10 +88,39 @@ object MultiInstance {
      * binding ports 52527..52536. True: this process is another window now (its IPC port is bound and system
      * property is set, the data folder is the same) and must go on starting; false: the arguments belong to the first window.
      */
-    fun becomeSecondWindow(args: Array<String>): Boolean {
+    fun becomeSecondWindow(args: Array<String>): Boolean = becomeSecondWindow(args, firstWindowStatus())
+
+    internal fun becomeSecondWindow(args: Array<String>, first: SingleInstanceIpc.StartupStatus): Boolean {
         // the TV launcher pressed again brings the running app back: a second full screen window over the first could not be told apart from it
         if (com.lagradost.desktop.tv.TvMode.ARG_ON in args) return false
         if (isDeepLink(args) || !enabled()) return false
+        // While the primary's startup profile choice is open (PENDING), a second window must not open Default: forward/exit normally instead.
+        // An occupied port that does not answer as this folder's window (UNKNOWN) is not a primary whose choice we can see, so it does not
+        // authorise a second window here; the start falls back to [startBesideOtherOwner] only after forwarding has failed.
+        // Nothing listening on the primary port at all means there is no primary whose choice could be open, so the
+        // second window may start as before. This check is only for the primary; explicit links, disabled multi-window
+        // mode, and TV starts retain their existing paths above.
+        when (first) {
+            SingleInstanceIpc.StartupStatus.READY -> Unit
+            SingleInstanceIpc.StartupStatus.PENDING -> return false
+            SingleInstanceIpc.StartupStatus.UNKNOWN -> if (SingleInstanceIpc.isRunning(FIRST_PORT)) return false
+        }
+        return claimWindow()
+    }
+
+    /**
+     * The primary port is held by something that is not a window of this data folder that answers (another Windows user's app, a copy
+     * with another data folder, a listener that refuses the token or never answers), and forwarding to it failed. Nothing of ours can take
+     * the arguments, so the start opens a window of its own on a secondary slot instead of exiting. Never used while the first window
+     * answers as READY or PENDING: its profile choice (or its window) is ours to respect.
+     */
+    internal fun startBesideOtherOwner(args: Array<String>, first: SingleInstanceIpc.StartupStatus): Boolean {
+        if (first != SingleInstanceIpc.StartupStatus.UNKNOWN) return false
+        Log.w(TAG, "port $FIRST_PORT is held by another program (${args.size} argument(s) could not be forwarded); starting a window of its own")
+        return claimWindow()
+    }
+
+    private fun claimWindow(): Boolean {
         return runCatching {
             val n = claimSlot(2..11) { slot -> SingleInstanceIpc.startServer(portOf(slot)) } ?: return false
             System.setProperty("cloudstream.ipcport", portOf(n).toString())

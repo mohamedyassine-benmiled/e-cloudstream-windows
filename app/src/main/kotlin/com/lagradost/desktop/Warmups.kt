@@ -11,10 +11,93 @@ import com.lagradost.cloudstream3.utils.RESULT_RESUME_WATCHING
 import com.lagradost.cloudstream3.utils.RESULT_SUBSCRIBED_STATE_DATA
 import com.lagradost.cloudstream3.utils.RESULT_WATCH_STATE_DATA
 import com.lagradost.cloudstream3.utils.downloader.DownloadObjects
+import com.lagradost.desktop.platform.StartupPolicy
 import com.lagradost.desktop.runtime.AndroidRuntime
 import com.lagradost.desktop.runtime.SharedPreferencesImpl
 import com.lagradost.desktop.runtime.web.JcefRuntime
+import com.lagradost.desktop.ui.fluent.Upscaler
 import kotlinx.coroutines.delay
+
+/**
+ * Host for [runWarmupWork] so startup gating can be tested without the Android runtime, profiles or real timers.
+ */
+internal interface WarmupHost {
+    val policy: StartupPolicy
+    val usesWebView2: Boolean
+    val multiInstanceNumber: Int
+
+    fun schedule(block: suspend () -> Unit)
+    suspend fun delay(ms: Long)
+    suspend fun awaitEngineReady()
+    suspend fun awaitRevealed()
+
+    fun warmNativeVideo()
+    fun prepareSubtitleFonts()
+    fun warmUpscalingShaders(mode: Upscaler)
+    fun warmResources()
+    fun warmSavedData()
+    suspend fun removeLegacyBrowserFolders()
+    suspend fun adoptUnlistedPlugins(): Int
+    fun startUpdateNotices(aniListDelayMs: Long)
+}
+
+/**
+ * Schedules startup warmups. Work that reads the local profile/data folder or needs the engine
+ * activity waits in the background for [WarmupHost.awaitEngineReady] (which completes only after
+ * the startup profile gate resolved to the local engine, or immediately when no chooser is shown).
+ * Waiting never blocks the window, chooser or first frame.
+ */
+internal fun runWarmupWork(host: WarmupHost) {
+    val policy = host.policy
+    // the bundled Chromium of older versions left about 560 MB in the data folder (its files and its profile); with WebView2 they are unused
+    if (host.usesWebView2) host.schedule {
+        host.delay(20_000)
+        host.awaitEngineReady()
+        host.removeLegacyBrowserFolders()
+    }
+    // the GPU player's video window class gets its black background before the first video (else that opens with a white flash)
+    if (policy.warmNativeVideo) host.schedule {
+        host.delay(2_500)
+        host.warmNativeVideo()
+    }
+    // the subtitle fonts and GLSL shaders are unpacked into the selected profile's data folder, so they wait too
+    if (policy.prepareSubtitleFonts || policy.warmUpscalingShaders) host.schedule {
+        host.awaitEngineReady()
+        // the subtitle fonts (copied out and their family names read from the files): the first video did this on the UI thread, ~30 % of its stall
+        if (policy.prepareSubtitleFonts) host.prepareSubtitleFonts()
+        // the configured upscaler's GLSL shaders (unpacked to disk ahead of the first video)
+        if (policy.warmUpscalingShaders) host.warmUpscalingShaders(policy.effectiveUpscaler)
+    }
+    if (policy.deferResourceAndDataStoreWarmup) {
+        host.schedule {
+            host.awaitEngineReady()
+            host.awaitRevealed()
+            host.delay(policy.deferredWarmupDelayMs)
+            host.warmResources()
+            host.delay(1_500)
+            host.warmSavedData()
+        }
+    } else {
+        host.warmResources()
+        host.schedule {
+            host.awaitEngineReady()
+            host.warmSavedData()
+        }
+    }
+    // extension files that the list of installed extensions lost (see PluginManager.adoptDownloadedPlugins) come back a little after the start
+    host.schedule {
+        host.delay(25_000)
+        host.awaitEngineReady()
+        host.adoptUnlistedPlugins()
+    }
+    // new episodes of the titles with the bell on (looked for after startup reveal, then every few hours)
+    if (host.multiInstanceNumber == 1) host.schedule {
+        host.awaitEngineReady()
+        host.awaitRevealed()
+        val aniListDelay = if (policy.deferAniListRefresh) policy.deferredAniListRefreshDelayMs else 0L
+        host.startUpdateNotices(aniListDelay)
+    }
+}
 
 /**
  * Work that the window's own thread used to do the first time a page needed it, done at the start on a thread of its own instead (measured in a
@@ -33,6 +116,20 @@ object Warmups {
         // Chromium (WebView) starts when an extension first needs a page or cookie (a site behind Cloudflare, for example), and the window pays for it
         // (its message pump runs on the window's thread). Starting it before the window shows when the last run needed it was tried: measured worse
         // than the lazy start (frames over 50 ms: 66 against 32 in the first 25 s), so it is off; -Dcloudstream.jcefearly=true brings it back.
+        // it writes the Default profile's settings, so it waits for the engine (that is, for Default to be chosen)
+        ioSafe { takeLastRunBrowserUse(DesktopBootstrap.engineReady, ::consumeBrowserUse) }
+        ioSafe {
+            com.lagradost.cloudstream3.plugins.PluginLoadGate.awaitFirstFrame()
+            work()
+        }
+    }
+
+    internal suspend fun takeLastRunBrowserUse(engineReady: kotlinx.coroutines.Deferred<Unit>, consume: () -> Unit) {
+        engineReady.await()
+        consume()
+    }
+
+    private fun consumeBrowserUse() {
         runCatching {
             val prefs = PreferenceManager.getDefaultSharedPreferences(AndroidRuntime.context)
             val usedLastRun = prefs.getBoolean(KEY_JCEF_USED, false)
@@ -42,10 +139,6 @@ object Warmups {
                 Log.i(TAG, "Chromium was needed in the last run: starting it now")
                 JcefRuntime.startAsync()
             }
-        }
-        ioSafe {
-            com.lagradost.cloudstream3.plugins.PluginLoadGate.awaitFirstFrame()
-            work()
         }
     }
 
@@ -222,14 +315,14 @@ object Warmups {
         context.getKey<T>(key)
     }
 
-    private fun warmResources() {
+    private fun warmResourcesNow() {
         // the compiled non-style value chunks of the app's strings (skipped in low-end PC mode; styles load lazily on demand)
         if (!com.lagradost.desktop.ui.fluent.Appearance.light) {
             timed("resources") { DesktopBootstrap.resourceIndex().warm(AndroidRuntime.context.resources.configuration) }
         }
     }
 
-    private fun warmSavedData() {
+    private fun warmSavedDataNow() {
         timed("saved data") {
             val account = DataStoreHelper.currentAccount
             runCatching { com.lagradost.cloudstream4.warmAppSettings() }
@@ -244,58 +337,64 @@ object Warmups {
     }
 
     private fun work() {
-        val policy = com.lagradost.desktop.platform.StartupPolicy.current()
-        // the bundled Chromium of older versions left about 560 MB in the data folder (its files and its profile); with WebView2 they are unused
-        if (com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2) ioSafe {
-            delay(20_000)
-            for (name in listOf("jcef", "webview")) {
-                val dir = java.io.File(AndroidRuntime.dataDir, name)
-                if (dir.isDirectory) {
-                    val ok = dir.deleteRecursively()
-                    Log.i(TAG, "old Chromium folder $name removed: $ok")
+        val policy = StartupPolicy.current()
+        runWarmupWork(object : WarmupHost {
+            override val policy: StartupPolicy = policy
+            override val usesWebView2: Boolean get() = com.lagradost.desktop.runtime.web.WebRuntime.usesWebView2
+            override val multiInstanceNumber: Int get() = com.lagradost.desktop.platform.MultiInstance.number
+
+            override fun schedule(block: suspend () -> Unit) {
+                ioSafe { block() }
+            }
+
+            override suspend fun delay(ms: Long) {
+                kotlinx.coroutines.delay(ms)
+            }
+
+            override suspend fun awaitEngineReady() {
+                DesktopBootstrap.engineReady.await()
+            }
+
+            override suspend fun awaitRevealed() {
+                com.lagradost.desktop.ui.Startup.awaitRevealed()
+            }
+
+            override fun warmNativeVideo() {
+                com.lagradost.desktop.ui.screens.player.NativeVideo.warmUp()
+            }
+
+            override fun prepareSubtitleFonts() {
+                timed("subtitle fonts") { com.lagradost.desktop.player.SubtitleStyler.prepareFonts() }
+            }
+
+            override fun warmUpscalingShaders(mode: Upscaler) {
+                timed("upscaling shaders") { com.lagradost.desktop.player.Upscaling.shaders(mode) }
+            }
+
+            override fun warmResources() = warmResourcesNow()
+
+            override fun warmSavedData() = warmSavedDataNow()
+
+            override suspend fun removeLegacyBrowserFolders() {
+                for (name in listOf("jcef", "webview")) {
+                    val dir = java.io.File(AndroidRuntime.dataDir, name)
+                    if (dir.isDirectory) {
+                        val ok = dir.deleteRecursively()
+                        Log.i(TAG, "old Chromium folder $name removed: $ok")
+                    }
                 }
             }
-        }
-        // the GPU player's video window class gets its black background before the first video (else that opens with a white flash)
-        if (policy.warmNativeVideo) ioSafe {
-            delay(2_500)
-            com.lagradost.desktop.ui.screens.player.NativeVideo.warmUp()
-        }
-        // the subtitle fonts (copied out and their family names read from the files): the first video did this on the UI thread, ~30 % of its stall
-        if (policy.prepareSubtitleFonts) {
-            timed("subtitle fonts") { com.lagradost.desktop.player.SubtitleStyler.prepareFonts() }
-        }
-        // the configured upscaler's GLSL shaders (unpacked to disk ahead of the first video)
-        if (policy.warmUpscalingShaders) {
-            timed("upscaling shaders") {
-                com.lagradost.desktop.player.Upscaling.shaders(policy.effectiveUpscaler)
+
+            override suspend fun adoptUnlistedPlugins(): Int {
+                val activity = DesktopBootstrap.activityOrNull() ?: return 0
+                val n = com.lagradost.cloudstream3.plugins.PluginManager.adoptUnlistedPlugins(activity)
+                if (n > 0) Log.i(TAG, "$n extensions taken back into the list of installed ones")
+                return n
             }
-        }
-        if (policy.deferResourceAndDataStoreWarmup) {
-            ioSafe {
-                com.lagradost.desktop.ui.Startup.awaitRevealed()
-                delay(policy.deferredWarmupDelayMs)
-                warmResources()
-                delay(1_500)
-                warmSavedData()
+
+            override fun startUpdateNotices(aniListDelayMs: Long) {
+                runCatching { com.lagradost.desktop.notify.UpdateNotices.start(aniListDelayMs = aniListDelayMs) }
             }
-        } else {
-            warmResources()
-            warmSavedData()
-        }
-        // extension files that the list of installed extensions lost (see PluginManager.adoptDownloadedPlugins) come back a little after the start
-        ioSafe {
-            delay(25_000)
-            val n = com.lagradost.cloudstream3.plugins.PluginManager.adoptUnlistedPlugins(DesktopBootstrap.activity)
-            if (n > 0) Log.i(TAG, "$n extensions taken back into the list of installed ones")
-        }
-        // new episodes of the titles with the bell on (looked for after startup reveal, then every few hours)
-        if (com.lagradost.desktop.platform.MultiInstance.number == 1) {
-            ioSafe {
-                com.lagradost.desktop.ui.Startup.awaitRevealed()
-                val aniListDelay = if (policy.deferAniListRefresh) policy.deferredAniListRefreshDelayMs else 0L
-                runCatching { com.lagradost.desktop.notify.UpdateNotices.start(aniListDelayMs = aniListDelay) }
-            }
-        }
+        })
     }
 }

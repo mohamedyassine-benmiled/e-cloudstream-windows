@@ -1,8 +1,6 @@
 package com.lagradost.desktop.ui.tv
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -35,7 +33,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.border
 import androidx.lifecycle.viewModelScope
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.mvvm.Resource
@@ -76,8 +73,8 @@ import java.io.File
 @Composable
 internal fun TvPageHeading(title: String, subtitle: String? = null) {
     Column(Modifier.fillMaxWidth().padding(start = TvGutter, end = TvGutter, top = 4.dp, bottom = 6.dp)) {
-        TvText(title, size = 26f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 32f)
-        if (!subtitle.isNullOrBlank()) TvText(subtitle, size = 12.5f, color = Fluent.colors.textSecondary, maxLines = 1)
+        TvText(title, size = 28f, heading = true, weight = FontWeight.Bold, maxLines = 1, lineHeight = 34f)
+        if (!subtitle.isNullOrBlank()) TvText(subtitle, size = 13f, color = Fluent.colors.textSecondary, maxLines = 1)
     }
 }
 
@@ -86,12 +83,12 @@ internal fun TvPageHeading(title: String, subtitle: String? = null) {
 internal fun TvButton(label: String, focused: Boolean, primary: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val c = Fluent.colors
     Box(
-        modifier.height(38.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.05f).clip(RoundedCornerShape(8.dp))
-            .background(if (focused) c.button else if (primary) c.button.copy(alpha = 0.75f) else Color(0xFF2B2B2B))
-            .padding(horizontal = 16.dp),
+        modifier.height(40.dp).tvFocus(focused, RoundedCornerShape(20.dp), TvScale.BUTTON, lift = primary).clip(RoundedCornerShape(20.dp))
+            .background(if (primary) c.button else if (focused) TvTokens.FocusFill else TvTokens.Tonal)
+            .padding(horizontal = 18.dp),
         contentAlignment = Alignment.Center,
     ) {
-        TvText(label, size = 13.5f, weight = if (focused || primary) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, softWrap = false, color = if (focused || primary) c.onButton else Color(0xE6FFFFFF))
+        TvText(label, size = 14f, weight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1, softWrap = false, color = if (primary) c.onButton else c.text)
     }
 }
 
@@ -137,18 +134,19 @@ internal fun tvColumns(itemWidth: androidx.compose.ui.unit.Dp = 112.dp, spacing:
 internal fun TvPosterGridCard(card: SearchResponse, focused: Boolean, subtitle: String? = null) {
     val c = Fluent.colors
     Column(Modifier.fillMaxWidth()) {
-        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).tvFocus(focused, TvCardShape, 1.06f).clip(TvCardShape).background(if (focused) Color(0xFF2E2E2E) else c.card)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).tvFocus(focused, TvCardShape, TvScale.CARD, lift = true).clip(TvCardShape).background(TvTokens.Panel)) {
             TvArtwork(card.posterUrl, card.posterHeaders, card.name, Modifier.fillMaxSize())
             card.watchedFraction()?.let { f ->
-                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp).background(Color(0x40FFFFFF))) {
-                    Box(Modifier.fillMaxWidth(f.coerceIn(0f, 1f)).height(3.dp).background(c.accent))
+                val bar = RoundedCornerShape(2.dp)
+                Box(Modifier.align(Alignment.BottomCenter).padding(horizontal = 10.dp, vertical = 8.dp).fillMaxWidth().height(3.dp).clip(bar).background(Color(0x57FFFFFF))) {
+                    Box(Modifier.fillMaxWidth(f.coerceIn(0f, 1f)).height(3.dp).clip(bar).background(c.accent))
                 }
             }
         }
-        Spacer(Modifier.height(5.dp))
-        TvText(card.name, size = 12f, maxLines = 1, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) Color.White else Color(0xCCFFFFFF), lineHeight = 15f)
+        Spacer(Modifier.height(12.dp))
+        TvText(card.name, size = 14f, maxLines = 1, weight = if (focused) FontWeight.SemiBold else FontWeight.Normal, color = if (focused) c.text else c.textSecondary, lineHeight = 18f)
         val sub = subtitle ?: com.lagradost.desktop.ui.fluent.typeLabel(card.type)
-        if (!sub.isNullOrBlank()) TvText(sub, size = 10.5f, color = if (focused) Color(0xE6FFFFFF) else c.textTertiary, maxLines = 1, lineHeight = 13f)
+        if (!sub.isNullOrBlank()) TvText(sub, size = 12f, color = c.textTertiary, maxLines = 1, lineHeight = 16f)
     }
 }
 
@@ -195,7 +193,7 @@ private fun TvCardGridPage(
         if (cards.isEmpty()) {
             if (top == null) TvNotice(emptyTitle, emptyText) else TvNotice(emptyTitle, emptyText, Modifier.padding(top = 12.dp))
         } else {
-            TvGrid(cursor, "cards", ids, columns, active, contentPadding = PaddingValues(start = TvGutter, end = TvGutter, top = if (top != null) 2.dp else 0.dp, bottom = 20.dp)) { index, _, focused ->
+            TvGrid(cursor, "cards", ids, columns, active, contentPadding = PaddingValues(start = TvGutter, end = TvGutter, top = 12.dp, bottom = 20.dp)) { index, _, focused ->
                 cards.getOrNull(index)?.let { card -> TvPosterGridCard(card, focused, if (title == "Continue watching") resumeSubtitle(card) else null) }
             }
         }
@@ -306,22 +304,10 @@ internal fun TvLibrary() {
         },
         top = chipLine?.let {
             {
-                TvChipRow(cursor, "types", chipIds, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 7.dp) { index, _, focused ->
+                TvChipRow(cursor, "types", chipIds, active, modifier = Modifier.padding(vertical = 4.dp), spacing = 6.dp) { index, _, focused ->
                     val chip = chips.getOrNull(index) ?: return@TvChipRow
-                    Box(
-                        Modifier.height(30.dp).tvFocus(focused, RoundedCornerShape(15.dp), 1.07f).clip(RoundedCornerShape(15.dp))
-                            .background(if (focused) Fluent.colors.accent else if (chip.selected) Color(0xFF3A3A3A) else Color(0xFF1F1F1F))
-                            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {
-                                cursor.focus("types", chip.id); vm.loadStoredData(tvToggleWatchType(selected, chip.type))
-                            }
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TvText(
-                            if (chip.selected) "✓ ${chip.label}" else chip.label, size = 12.5f, maxLines = 1, softWrap = false,
-                            weight = if (focused || chip.selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (focused || chip.selected) Color.White else Color(0xCCFFFFFF),
-                        )
+                    TvChip(if (chip.selected) "✓ ${chip.label}" else chip.label, focused, selected = chip.selected) {
+                        cursor.focus("types", chip.id); vm.loadStoredData(tvToggleWatchType(selected, chip.type))
                     }
                 }
             }
@@ -396,20 +382,20 @@ internal fun TvDownloads() {
         if (rows.isEmpty()) {
             TvNotice(if (headers is Resource.Loading) "Loading downloads…" else "No downloads yet", "Downloads you start from a title page appear here.")
         } else {
-            LazyColumn(state = state, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = TvGutter, vertical = 4.dp)) {
+            LazyColumn(state = state, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = TvGutter, vertical = 6.dp)) {
                 itemsIndexed(ids, key = { _, id -> id }) { index, id ->
                     val row = rows.getOrNull(index) ?: return@itemsIndexed
                     val focused by remember(cursor, id) { derivedStateOf { active && cursor.isAt("dl:$index", id) } }
                     val c = Fluent.colors
                     Row(
-                        Modifier.fillMaxWidth().padding(vertical = 2.dp).height(if (row.folder) 54.dp else 44.dp).tvFocus(focused, RoundedCornerShape(8.dp), 1.02f).clip(RoundedCornerShape(8.dp))
-                            .background(if (focused) Color(0xFF2C2C2C) else if (row.folder) Color(0xFF1B1B1B) else Color(0xFF171717))
+                        Modifier.fillMaxWidth().padding(vertical = 3.dp).height(if (row.folder) 54.dp else 44.dp).tvFocus(focused, TvCardShape, TvScale.ROW, gap = TvKeyRingGap).clip(TvCardShape)
+                            .background(if (focused) TvTokens.FocusFill else if (row.folder) TvTokens.Panel else TvTokens.BgLift)
                             .padding(start = if (row.folder) 14.dp else 34.dp, end = 14.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         TvText(if (row.folder) (if (openHeader == row.headerId) "▾" else "▸") else "▸", size = 14f, color = c.textSecondary, maxLines = 1, modifier = Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
-                            TvText(row.title, size = 14.5f, weight = if (focused || row.folder) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, color = if (focused) Color.White else Color(0xE6FFFFFF))
+                            TvText(row.title, size = 14.5f, weight = if (focused || row.folder) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, color = if (focused) c.text else c.textSecondary)
                             row.hint?.let { TvText(it, size = 11f, color = c.textTertiary, maxLines = 1) }
                         }
                         if (!row.folder) TvText("Menu: delete", size = 10.5f, color = c.textTertiary, maxLines = 1, softWrap = false)

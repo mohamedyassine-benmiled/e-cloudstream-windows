@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "entrypoint": "src/launcher.mjs",
+  "files": {
+    "package.json": {
+      "sha256": "0a4b0b37c237a4d5686ef88565167d5502050a15d6810f4d048e8b2be2735add",
+      "size": 169
+    },
+    "src/client.mjs": {
+      "sha256": "6e7d7e68861bf26e70b9d62729acdd35b989887dfbd9dbfe9b37cc5250de2788",
+      "size": 36153
+    },
+    "src/connect.mjs": {
+      "sha256": "780d3c256ef775775d7ed82f4f02546cbafdedcc319d0d47f59786a934ce0d99",
+      "size": 35890
+    },
+    "src/crypto.mjs": {
+      "sha256": "01aa9960c1a6be4bafb112ccd8219602c379952ba415dab9b36828c3ee42d972",
+      "size": 10008
+    },
+    "src/launcher.mjs": {
+      "sha256": "4ed6b9438d1e896cebf8e38cea218aec4defe58111970e2d9ca6c1dfa7a3cad9",
+      "size": 152180
+    },
+    "src/merge.mjs": {
+      "sha256": "7850e08abccbfd3df5bed0430cbb28fe8602aafd460a380e7b12bc65f76aa321",
+      "size": 14254
+    },
+    "src/pairing.mjs": {
+      "sha256": "53d7e8059701d7e3668f2639a362d43e086cbb69d8a327fa4f58ebec7a0cb50d",
+      "size": 24227
+    },
+    "src/prefs.mjs": {
+      "sha256": "570091412ec1dca81e8e07f2359b156cf39022368f96a35597e277caab49a476",
+      "size": 19926
+    },
+    "src/profile.mjs": {
+      "sha256": "9d38cd56938c51fbcc5b74d9d169f36bbc4f06f6d1df1516305a88b114b0a186",
+      "size": 42401
+    },
+    "src/types.mjs": {
+      "sha256": "24b19a47eab9f2abcfad6ae71195bb6635c967ed7b0a024831b578735e02611a",
+      "size": 2159
+    }
+  }
+}
