@@ -10,7 +10,7 @@ import kotlin.test.assertTrue
 
 /** Pre-shutdown refusal rules for supervised/profile launches and E-Cloudstream Sync folder overlap. */
 class UpdateGuardTest {
-    private fun tempDir(name: String): File = Files.createTempDirectory("cs-update-guard-$name-").toFile()
+    private fun tempDir(name: String): File = Files.createTempDirectory("cs-update-guard-$name-").toFile().canonicalFile
 
     @Test
     fun normalDefaultLaunchIsNotBlocked() {

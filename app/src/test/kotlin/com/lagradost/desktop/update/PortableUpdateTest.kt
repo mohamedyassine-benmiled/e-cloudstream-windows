@@ -19,7 +19,7 @@ import kotlin.test.fail
 class PortableUpdateTest {
     private val windows: Boolean = System.getProperty("os.name").lowercase().contains("win")
 
-    private fun tempDir(name: String): File = Files.createTempDirectory("cs-portable-$name-").toFile()
+    private fun tempDir(name: String): File = Files.createTempDirectory("cs-portable-$name-").toFile().canonicalFile
 
     private fun write(path: File, text: String) {
         path.parentFile.mkdirs()
